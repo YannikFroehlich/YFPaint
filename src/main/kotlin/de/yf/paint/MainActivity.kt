@@ -7,6 +7,8 @@ import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
+import android.animation.ArgbEvaluator
+import android.animation.ValueAnimator
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -14,6 +16,7 @@ import android.graphics.BitmapFactory
 import android.graphics.BlendMode
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -21,7 +24,7 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.LayerDrawable
-import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -60,8 +63,8 @@ import android.widget.SeekBar
 import android.widget.Space
 import android.widget.Switch
 import android.widget.TextView
-import android.widget.Toast
 import java.io.File
+import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.hypot
@@ -273,6 +276,7 @@ class MainActivity : Activity() {
     // Colors last painted with, newest first (prefs "recentColors"); recentBar shows recentShown of them.
     private val recentColors = ArrayList<Int>()
     private lateinit var recentBar: LinearLayout
+    private lateinit var recentDivider: View
     private var recentShown = emptyList<Int>()
     // Size and opacity last used per brush name and for the eraser (prefs "brushSizes", "brushOpacities").
     // sizeKey: what the current values belong to.
@@ -361,7 +365,7 @@ class MainActivity : Activity() {
                 result.onSuccess { p -> p?.let { paintView.load(it) } }.onFailure {
                     // Keep the broken file aside (not listed in the gallery) instead of overwriting it on the next autosave.
                     startFile.renameTo(File(picturesDir, "$currentId.yfpaint.defekt"))
-                    Toast.makeText(this, "Letztes Bild konnte nicht geladen werden", Toast.LENGTH_LONG).show()
+                    note("Letztes Bild konnte nicht geladen werden", long = true)
                 }
                 restored = true
             }
@@ -392,7 +396,8 @@ class MainActivity : Activity() {
                 shape = GradientDrawable.OVAL
                 setStroke(dp.toInt().coerceAtLeast(1), BORDER)
             }
-            foreground = ripple(20f)
+            foreground = highlight(20f)
+            springy()
             contentDescription = "Farbe wählen"
             tooltipText = "Farbe"
         }
@@ -414,7 +419,8 @@ class MainActivity : Activity() {
             compoundDrawablePadding = (6 * dp).toInt()
             compoundDrawableTintList = ColorStateList.valueOf(MUTED)
             setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
-            foreground = ripple(10f)
+            foreground = highlight(10f)
+            springy(0.95f)
             tooltipText = "Datei"
         }
         swatchBar = LinearLayout(this).apply {
@@ -424,7 +430,9 @@ class MainActivity : Activity() {
         recentBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+            layoutTransition = Motion.smoothLayout()
         }
+        recentDivider = divider(vertical = true).apply { visibility = View.GONE }
         recentShown = emptyList()
         layerList = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -441,7 +449,7 @@ class MainActivity : Activity() {
             isVerticalScrollBarEnabled = false
             visibility = if (panelOpen) View.VISIBLE else View.GONE
         }
-        val sizeLabel = uiText("${paintView.size.toInt()}", 13f, TEXT, medium = true)
+        val sizeLabel = uiText("${paintView.size.toInt()}", 13f, TEXT, medium = true).apply { gravity = Gravity.CENTER }
         val sizeBar = SeekBar(this).apply {
             min = 1
             max = MAX_SIZE
@@ -467,6 +475,7 @@ class MainActivity : Activity() {
             setPadding((16 * dp).toInt(), (10 * dp).toInt(), (16 * dp).toInt(), (10 * dp).toInt())
             visibility = View.GONE
         }
+        val toolPill = SlidingPill(ACCENT, 10 * dp)
         // Accent = the current tool or mode, raised = switched on (symmetry, selection, guides, layer panel).
         fun refresh() {
             val pv = paintView
@@ -479,16 +488,12 @@ class MainActivity : Activity() {
             refreshRecent()
             (colorChip.background as GradientDrawable).setColor(pv.color)
             for (k in 0 until swatchBar.childCount) {
-                swatchBar.getChildAt(k).background = swatch(palette[k], !pv.eraser && palette[k] == pv.color)
+                setSwatch(swatchBar.getChildAt(k), palette[k], !pv.eraser && palette[k] == pv.color)
             }
             brushChip.text = pv.brush.name
             brushChip.contentDescription = "Pinsel: ${pv.brush.name}"
-            setActive(brushChip, if (pv.tool == Tool.BRUSH && !pv.eraser && !pv.picking) 2 else 0)
-            setActive(eraserButton, if (pv.eraser) 2 else 0)
-            setActive(pipetteButton, if (pv.picking) 2 else 0)
             toolButton.setImageResource(toolIcon(pv.tool))
             toolButton.contentDescription = "Werkzeug: ${pv.tool.label}"
-            setActive(toolButton, if (pv.tool != Tool.BRUSH) 2 else 0)
             symButton.contentDescription = pv.symType?.let {
                 "Symmetrie: ${it.label}" + if (it == SymType.RADIAL || it == SymType.KALEIDO) " ${pv.symN}" else ""
             } ?: "Symmetrie"
@@ -498,17 +503,30 @@ class MainActivity : Activity() {
                 PaintView.Mode.SELECT -> "Auswahl: ${pv.selTool.label}"
                 PaintView.Mode.DRAW, PaintView.Mode.GUIDE -> "Auswahl"
             }
-            setActive(selectButton, when {
+            val selectState = when {
                 pv.mode == PaintView.Mode.SELECT || pv.mode == PaintView.Mode.TRANSFORM -> 2
                 pv.selMask != null -> 1
                 else -> 0
-            })
+            }
             guideButton.contentDescription = if (pv.mode == PaintView.Mode.GUIDE) "Hilfslinien: Fertig" else pv.guide?.type?.label ?: "Hilfslinien und Referenzbild"
-            setActive(guideButton, when {
+            val guideState = when {
                 pv.mode == PaintView.Mode.GUIDE -> 2
                 pv.guide != null || refBitmap != null -> 1
                 else -> 0
-            })
+            }
+            // One accent slides between the drawing tools (toolPill); a second one at the same time (a fill tool while
+            // selecting, say) sits on its own button.
+            val tools = listOf(
+                brushChip to if (pv.tool == Tool.BRUSH && !pv.eraser && !pv.picking) 2 else 0,
+                eraserButton to if (pv.eraser) 2 else 0,
+                pipetteButton to if (pv.picking) 2 else 0,
+                toolButton to if (pv.tool != Tool.BRUSH) 2 else 0,
+                selectButton to selectState,
+                guideButton to guideState,
+            )
+            val lead = tools.firstOrNull { it.second == 2 }?.first
+            for ((v, state) in tools) setActive(v, state, pilled = v == lead)
+            toolPill.moveTo(lead)
             // Layers are created at first layout, after onCreate.
             layerButton.contentDescription = "Ebenen: " + (pv.layers.getOrNull(pv.active)?.name ?: "Ebene 1") +
                 if (pv.editMask && pv.layers.getOrNull(pv.active)?.mask != null) " (Maske)" else ""
@@ -527,8 +545,8 @@ class MainActivity : Activity() {
                 2 -> pv.opacity = (opacity0 + delta / (400 * dp)).coerceIn(0.05f, 1f)
                 else -> adjustFrom = null
             }
-            hud.text = if (axis == 1) "Größe ${pv.size.roundToInt()} px" else "Deckkraft ${(pv.opacity * 100).roundToInt()} %"
-            hud.visibility = if (axis == 0) View.GONE else View.VISIBLE
+            if (axis != 0) hud.text = if (axis == 1) "Größe ${pv.size.roundToInt()} px" else "Deckkraft ${(pv.opacity * 100).roundToInt()} %"
+            hud.reveal(axis != 0)
             refresh()
         }
         paintView.onEdit = {
@@ -595,7 +613,8 @@ class MainActivity : Activity() {
         val logoButton = ImageView(this).apply {
             setImageResource(R.drawable.logo)
             scaleType = ImageView.ScaleType.CENTER
-            foreground = ripple(10f)
+            foreground = highlight(10f)
+            springy()
             contentDescription = "YF Paint: Galerie"
             tooltipText = "Galerie"
             setOnClickListener { gallery() }
@@ -656,6 +675,7 @@ class MainActivity : Activity() {
             addView(divider())
             addView(imageButton)
         }
+        toolPill.attach(middle)
         val right = island().apply {
             addView(undoButton)
             addView(redoButton)
@@ -678,13 +698,19 @@ class MainActivity : Activity() {
         // so the gaps between the toolbars still belong to the canvas.
         val top = object : HorizontalScrollView(this) {
             override fun onTouchEvent(e: MotionEvent) = (canScrollHorizontally(1) || canScrollHorizontally(-1)) && super.onTouchEvent(e)
+
+            // Buttons show their press at once unless the row can scroll.
+            override fun shouldDelayChildPressedState() = canScrollHorizontally(1) || canScrollHorizontally(-1)
         }.apply {
             isFillViewport = true
             isHorizontalScrollBarEnabled = false
             addView(topRow)
         }
-        // Color, recent colors, palette, size. The card scrolls if the window is too short for it.
-        val rail = ScrollView(this).apply {
+        // Color, recent colors, palette, size. The card scrolls if the window is too short for it. Its column
+        // animates changes (a new recent color, the opacity label coming and going).
+        val rail = object : ScrollView(this) {
+            override fun shouldDelayChildPressedState() = canScrollVertically(1) || canScrollVertically(-1)
+        }.apply {
             background = rounded(SURFACE, 16f, BORDER)
             clipToOutline = true
             elevation = 8 * dp
@@ -694,14 +720,17 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt())
+                layoutTransition = Motion.smoothLayout()
                 addView(colorChip, LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()))
                 addView(divider(vertical = true))
                 addView(recentBar)
+                addView(recentDivider)
                 addView(swatchBar)
                 addView(divider(vertical = true))
-                addView(sizeLabel)
+                // Full width, so a new number doesn't change their size (which the layout transition would animate).
+                addView(sizeLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
                 addView(uiText("px", 11f, MUTED))
-                addView(opacityLabel)
+                addView(opacityLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
                 // A SeekBar stood upright: laid out 160 × 40 dp, centered in a 40 × 160 dp box, rotated about its center.
                 addView(FrameLayout(this@MainActivity).apply {
                     addView(sizeBar, FrameLayout.LayoutParams((160 * dp).toInt(), (40 * dp).toInt(), Gravity.CENTER))
@@ -744,8 +773,12 @@ class MainActivity : Activity() {
         if (stroke != 0) setStroke(dp.toInt().coerceAtLeast(1), stroke)
     }
 
-    // Touch feedback over a view; its background shows the state.
-    private fun ripple(radius: Float) = RippleDrawable(ColorStateList.valueOf((TEXT and 0xFFFFFF) or 0x26000000), null, rounded(Color.WHITE, radius))
+    // Touch feedback over a view (its background shows the state): a soft tint while pressed that fades out on
+    // release, instead of the Material ripple.
+    private fun highlight(radius: Float) = StateListDrawable().apply {
+        setExitFadeDuration(300)
+        addState(intArrayOf(android.R.attr.state_pressed), rounded((TEXT and 0xFFFFFF) or 0x1F000000, radius))
+    }
 
     // A toolbar card. Clickable, so touches between its buttons never reach the canvas.
     private fun island() = LinearLayout(this).apply {
@@ -775,7 +808,8 @@ class MainActivity : Activity() {
         imageTintList = ColorStateList.valueOf(ICON)
         contentDescription = label
         tooltipText = label
-        foreground = ripple(10f)
+        foreground = highlight(10f)
+        springy()
         layoutParams = LinearLayout.LayoutParams((size * dp).toInt(), (size * dp).toInt()).apply {
             marginStart = (2 * dp).toInt()
             marginEnd = (2 * dp).toInt()
@@ -791,7 +825,8 @@ class MainActivity : Activity() {
         compoundDrawablePadding = (8 * dp).toInt()
         compoundDrawableTintList = ColorStateList.valueOf(TEXT)
         setPadding((12 * dp).toInt(), 0, (14 * dp).toInt(), 0)
-        foreground = ripple(10f)
+        foreground = highlight(10f)
+        springy(0.95f)
         layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, (44 * dp).toInt()).apply {
             marginStart = (2 * dp).toInt()
             marginEnd = (2 * dp).toInt()
@@ -808,26 +843,51 @@ class MainActivity : Activity() {
         setOnClickListener(onClick)
     }
 
-    // 0 = normal, 1 = switched on (raised), 2 = the current tool or mode (accent).
-    private fun setActive(v: View, state: Int) {
-        v.background = when (state) {
-            2 -> rounded(ACCENT, 10f)
-            1 -> rounded(RAISED, 10f)
-            else -> null
+    // 0 = normal, 1 = switched on (raised), 2 = the current tool or mode (accent). pilled: a SlidingPill behind the
+    // row draws the accent instead of the button. A change fades background and icon color; the same state again
+    // changes nothing.
+    private val activeStates = WeakHashMap<View, Int>()
+
+    private fun setActive(v: View, state: Int, pilled: Boolean = false) {
+        val key = if (pilled && state == 2) 3 else state
+        val old = activeStates.put(v, key) ?: key
+        if (old == key && v.background != null) return
+        val bg = v.background as? GradientDrawable ?: rounded(Color.TRANSPARENT, 10f).also { v.background = it }
+        fun fill(k: Int) = when (k) {
+            2 -> ACCENT
+            1 -> RAISED
+            else -> Color.TRANSPARENT
         }
-        val fg = if (state == 2) ON_ACCENT else ICON
-        if (v is ImageView) v.imageTintList = ColorStateList.valueOf(fg)
-        if (v is TextView) {
-            v.setTextColor(if (state == 2) ON_ACCENT else TEXT)
-            v.compoundDrawableTintList = ColorStateList.valueOf(fg)
+        fun icon(k: Int) = if (k >= 2) ON_ACCENT else ICON
+        // From or to the clear version of the other color, so it doesn't fade through black.
+        val (a, b) = fill(old) to fill(key)
+        Motion.fadeColor(if (a == 0) b and 0xFFFFFF else a, if (b == 0) a and 0xFFFFFF else b) { bg.setColor(it) }
+        Motion.fadeColor(icon(old), icon(key)) {
+            if (v is ImageView) v.imageTintList = ColorStateList.valueOf(it)
+            if (v is TextView) v.compoundDrawableTintList = ColorStateList.valueOf(it)
         }
+        if (v is TextView) Motion.fadeColor(if (old >= 2) ON_ACCENT else TEXT, if (key >= 2) ON_ACCENT else TEXT) { v.setTextColor(it) }
     }
 
-    // Round color swatch; the selected one gets an accent ring.
-    private fun swatch(c: Int, selected: Boolean) = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(c)
-        if (selected) setStroke((3 * dp).toInt(), ACCENT) else setStroke(dp.toInt().coerceAtLeast(1), BORDER)
+    // Makes v a round color swatch; the selected one gets an accent ring, which grows in and shrinks away when that
+    // changes.
+    private fun setSwatch(v: View, c: Int, selected: Boolean) {
+        val d = v.background as? GradientDrawable
+        if (d != null && v.isSelected == selected) return
+        v.isSelected = selected
+        val bg = d ?: GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(c)
+        }.also { v.background = it }
+        val thin = dp.coerceAtLeast(1f)
+        fun ring(t: Float) = bg.setStroke((thin + (3 * dp - thin) * t).roundToInt(), ArgbEvaluator().evaluate(t, BORDER, ACCENT) as Int)
+        if (d == null) return ring(if (selected) 1f else 0f)
+        ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = Motion.FADE_MS
+            interpolator = Motion.EASE
+            addUpdateListener { ring(if (selected) it.animatedFraction else 1 - it.animatedFraction) }
+            start()
+        }
     }
 
     private fun toolIcon(t: Tool) = when {
@@ -845,20 +905,24 @@ class MainActivity : Activity() {
         if (medium) typeface = MEDIUM
     }
 
-    // One choice of several side by side, accent = chosen.
+    // One choice of several side by side; the accent slides to the chosen one.
     private fun segmented(labels: List<String>, selected: Int, onPick: (Int) -> Unit) = LinearLayout(this).apply {
         background = rounded(RAISED, 10f)
+        val pill = SlidingPill(ACCENT, 8 * dp).also { it.attach(this) }
         val p = (3 * dp).toInt()
         setPadding(p, p, p, p)
         val items = labels.map { uiText(it, 13f, TEXT, medium = true) }
-        fun mark(n: Int) = items.forEachIndexed { i, v ->
-            v.background = if (i == n) rounded(ACCENT, 8f) else null
-            v.setTextColor(if (i == n) ON_ACCENT else TEXT)
+        fun mark(n: Int) {
+            items.forEachIndexed { i, v ->
+                val c = if (i == n) ON_ACCENT else TEXT
+                if (v.currentTextColor != c) Motion.fadeColor(v.currentTextColor, c) { v.setTextColor(it) }
+            }
+            pill.moveTo(items[n])
         }
         items.forEachIndexed { i, v ->
             v.gravity = Gravity.CENTER
             v.setSingleLine()
-            v.foreground = ripple(8f)
+            v.foreground = highlight(8f)
             v.setOnClickListener { mark(i); onPick(i) }
             addView(v, LinearLayout.LayoutParams(0, (34 * dp).toInt(), 1f))
         }
@@ -882,6 +946,49 @@ class MainActivity : Activity() {
             addView(sw)
             setOnClickListener { sw.toggle() }
         }
+    }
+
+    // Short messages in a pill below the toolbars, a toast in the app's look. It is a window of its own, so it also
+    // shows over the gallery and other dialogs, and it comes and goes with the card animation. A new one replaces it.
+    private var noteView: View? = null
+    private val hideNote = Runnable {
+        noteView?.let { runCatching { windowManager.removeView(it) } }
+        noteView = null
+    }
+
+    private fun note(text: String, long: Boolean = false) {
+        if (isFinishing || isDestroyed) return
+        window.decorView.removeCallbacks(hideNote)
+        hideNote.run()
+        val pad = (12 * dp).toInt() // room for the shadow
+        val v = FrameLayout(this).apply {
+            setPadding(pad, pad, pad, pad)
+            addView(uiText(text, 14f, TEXT, medium = true).apply {
+                gravity = Gravity.CENTER
+                maxWidth = (520 * dp).toInt()
+                background = rounded(SURFACE, 22f, BORDER)
+                elevation = 6 * dp
+                setPadding((18 * dp).toInt(), (11 * dp).toInt(), (18 * dp).toInt(), (11 * dp).toInt())
+            })
+        }
+        windowManager.addView(v, WindowManager.LayoutParams(
+            WRAP_CONTENT, WRAP_CONTENT, WindowManager.LayoutParams.TYPE_APPLICATION,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = (76 * dp).toInt() - pad // where the three-finger HUD sits, below the toolbars
+            windowAnimations = R.style.YF_CardAnimation
+        })
+        noteView = v
+        window.decorView.postDelayed(hideNote, if (long) 3500 else 2000)
+    }
+
+    override fun onDestroy() {
+        window.decorView.removeCallbacks(hideNote)
+        noteView?.let { runCatching { windowManager.removeViewImmediate(it) } }
+        noteView = null
+        super.onDestroy()
     }
 
     // Shows a card dialog (YF.Dialog: rounded surface with a 16 dp inset), widthDp wide at most.
@@ -917,7 +1024,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding((6 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt())
             if (i == paintView.active) background = rounded(RAISED, 10f)
-            foreground = ripple(10f)
+            foreground = highlight(10f)
             setOnClickListener { paintView.active = i; paintView.onChange() }
             setOnLongClickListener { layerMenu(it, i); true }
         }
@@ -1095,7 +1202,7 @@ class MainActivity : Activity() {
                     presets[group.checkedRadioButtonId - 1].second
                 }
                 if (w !in 16..MAX_SIDE || h !in 16..MAX_SIDE || w.toLong() * h > MAX_PIXELS) {
-                    Toast.makeText(this, "Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", Toast.LENGTH_LONG).show()
+                    note("Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", long = true)
                     return@setPositiveButton
                 }
                 try {
@@ -1105,7 +1212,7 @@ class MainActivity : Activity() {
                     paintView.onEdit()
                     changedSinceVersion = false // no version of the empty canvas
                 } catch (e: OutOfMemoryError) {
-                    Toast.makeText(this, "Nicht genug Speicher für $w × $h", Toast.LENGTH_LONG).show()
+                    note("Nicht genug Speicher für $w × $h", long = true)
                 }
             }
             .setNegativeButton("Abbrechen", null)
@@ -1138,7 +1245,7 @@ class MainActivity : Activity() {
                 setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
                 background = if (selected) rounded(RAISED, 10f).apply { setStroke((2 * dp).toInt(), ACCENT) }
                 else rounded(Color.TRANSPARENT, 10f, BORDER)
-                foreground = ripple(10f)
+                foreground = highlight(10f)
                 contentDescription = "Pinsel ${b.name}"
                 addView(ImageView(this@MainActivity).apply {
                     setImageBitmap(brushPreview(b, paintView.curves, pw, ph, TEXT))
@@ -1182,7 +1289,7 @@ class MainActivity : Activity() {
                 addView(uiText("Stift kalibrieren", 13f, MUTED, medium = true).apply {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
-                    foreground = ripple(10f)
+                    foreground = highlight(10f)
                     setOnClickListener { pop.dismiss(); calibration() }
                 }, LinearLayout.LayoutParams(WRAP_CONTENT, (40 * dp).toInt()))
                 addView(Space(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f))
@@ -1327,7 +1434,7 @@ class MainActivity : Activity() {
                 addView(uiText(name, 14f, MUTED, medium = true).apply {
                     gravity = Gravity.CENTER
                     setPadding((14 * dp).toInt(), 0, (14 * dp).toInt(), 0)
-                    foreground = ripple(8f)
+                    foreground = highlight(8f)
                     setOnClickListener { showTab(i) }
                     tabs += this
                 }, LinearLayout.LayoutParams(WRAP_CONTENT, (40 * dp).toInt()))
@@ -1603,7 +1710,7 @@ class MainActivity : Activity() {
             })
         }
         items += "Auf Auswahl zuschneiden" to {
-            if (!pv.cropToSelection()) Toast.makeText(this, "Erst einen Bereich auswählen", Toast.LENGTH_SHORT).show()
+            if (!pv.cropToSelection()) note("Erst einen Bereich auswählen")
         }
         items += "Größe ändern…" to { resizeDialog() }
         menu(anchor, items)
@@ -1627,7 +1734,7 @@ class MainActivity : Activity() {
             .show()
         paintView.applyFilter(kind, params) { error ->
             wait.dismiss()
-            if (error != null) Toast.makeText(this, "${kind.label} fehlgeschlagen: ${error.message ?: error.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+            if (error != null) note("${kind.label} fehlgeschlagen: ${error.message ?: error.javaClass.simpleName}", long = true)
             paintView.onChange()
         }
     }
@@ -1701,13 +1808,13 @@ class MainActivity : Activity() {
                 val w = wIn.text.toString().toIntOrNull() ?: 0
                 val h = if (keep.isChecked) (w.toLong() * pv.docH / pv.docW).toInt() else hIn.text.toString().toIntOrNull() ?: 0
                 if (w !in 16..MAX_SIDE || h !in 16..MAX_SIDE || w.toLong() * h > MAX_PIXELS) {
-                    Toast.makeText(this, "Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", Toast.LENGTH_LONG).show()
+                    note("Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", long = true)
                     return@setPositiveButton
                 }
                 try {
                     pv.resizeCanvas(w, h)
                 } catch (e: OutOfMemoryError) {
-                    Toast.makeText(this, "Nicht genug Speicher für $w × $h", Toast.LENGTH_LONG).show()
+                    note("Nicht genug Speicher für $w × $h", long = true)
                 }
             }
             .setNegativeButton("Abbrechen", null)
@@ -1789,7 +1896,8 @@ class MainActivity : Activity() {
     private fun refreshSwatches() {
         swatchBar.removeAllViews()
         for (c in palette.take(TOOLBAR_SWATCHES)) swatchBar.addView(View(this).apply {
-            background = swatch(c, false)
+            setSwatch(this, c, false)
+            springy()
             contentDescription = "Farbe #%06X".format(c and 0xFFFFFF)
             setOnClickListener { paintView.color = c; paintView.eraser = false; paintView.onChange() }
         }, LinearLayout.LayoutParams((26 * dp).toInt(), (26 * dp).toInt()).apply {
@@ -1806,23 +1914,31 @@ class MainActivity : Activity() {
 
     // Recent colors in the rail, above the palette: up to RECENT_SHOWN that aren't toolbar swatches already, with a
     // divider below. Painting moves a color to the top; picking one doesn't reorder them. The current one gets the ring.
+    // Swatches of colors that stay are kept (tag = color), so the bar's layout transition fades in only the new one and
+    // slides the others down.
     private fun refreshRecent() {
         val toolbar = palette.take(TOOLBAR_SWATCHES)
         val shown = recentColors.filter { it !in toolbar }.take(RECENT_SHOWN)
         if (shown != recentShown) {
             recentShown = shown
-            recentBar.removeAllViews()
-            for (c in shown) recentBar.addView(View(this).apply {
-                contentDescription = "Zuletzt benutzt: #%06X".format(c and 0xFFFFFF)
-                tooltipText = "Zuletzt benutzt"
-                setOnClickListener { paintView.color = c; paintView.eraser = false; paintView.onChange() }
-            }, LinearLayout.LayoutParams((22 * dp).toInt(), (22 * dp).toInt()).apply {
-                topMargin = (4 * dp).toInt()
-                bottomMargin = (4 * dp).toInt()
-            })
-            if (shown.isNotEmpty()) recentBar.addView(divider(vertical = true))
+            shown.forEachIndexed { i, c ->
+                if (recentBar.getChildAt(i)?.tag == c) return@forEachIndexed
+                (0 until recentBar.childCount).map { recentBar.getChildAt(it) }.find { it.tag == c }?.let { recentBar.removeView(it) }
+                recentBar.addView(View(this).apply {
+                    tag = c
+                    contentDescription = "Zuletzt benutzt: #%06X".format(c and 0xFFFFFF)
+                    tooltipText = "Zuletzt benutzt"
+                    springy()
+                    setOnClickListener { paintView.color = c; paintView.eraser = false; paintView.onChange() }
+                }, i, LinearLayout.LayoutParams((22 * dp).toInt(), (22 * dp).toInt()).apply {
+                    topMargin = (4 * dp).toInt()
+                    bottomMargin = (4 * dp).toInt()
+                })
+            }
+            while (recentBar.childCount > shown.size) recentBar.removeViewAt(shown.size)
+            recentDivider.visibility = if (shown.isEmpty()) View.GONE else View.VISIBLE
         }
-        shown.forEachIndexed { i, c -> recentBar.getChildAt(i).background = swatch(c, !paintView.eraser && c == paintView.color) }
+        shown.forEachIndexed { i, c -> setSwatch(recentBar.getChildAt(i), c, !paintView.eraser && c == paintView.color) }
     }
 
     // Every brush, and the eraser, keeps its own size and opacity: when the current one changes, the values it had
@@ -1989,7 +2105,7 @@ class MainActivity : Activity() {
                     paintView.placeImage(b, x - pad, y - pad, "Text: ${text.lines().first().take(16)}")
                     b.recycle()
                 } catch (e: Throwable) {
-                    Toast.makeText(this, "Text geht nicht: ${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+                    note("Text geht nicht: ${e.message ?: e.javaClass.simpleName}", long = true)
                 }
             }
             .setNegativeButton("Abbrechen", null)
@@ -2015,7 +2131,7 @@ class MainActivity : Activity() {
         } catch (e: ActivityNotFoundException) {
             contentResolver.delete(uri, null, null)
             pendingPhoto = null
-            Toast.makeText(this, "Keine Kamera-App gefunden", Toast.LENGTH_LONG).show()
+            note("Keine Kamera-App gefunden", long = true)
         }
     }
 
@@ -2241,7 +2357,7 @@ class MainActivity : Activity() {
         val start = paintView.historyPos
         val total = paintView.historySize
         if (total == 0) {
-            Toast.makeText(this, "Noch keine Schritte", Toast.LENGTH_SHORT).show()
+            note("Noch keine Schritte")
             return
         }
         val label = TextView(this)
@@ -2303,9 +2419,9 @@ class MainActivity : Activity() {
                         saveAutosave()
                         changedSinceVersion = false
                     }
-                    Toast.makeText(this, "Version vom $label wiederhergestellt", Toast.LENGTH_LONG).show()
+                    note("Version vom $label wiederhergestellt", long = true)
                 }.onFailure {
-                    Toast.makeText(this, "Wiederherstellen fehlgeschlagen: ${it.message ?: it.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+                    note("Wiederherstellen fehlgeschlagen: ${it.message ?: it.javaClass.simpleName}", long = true)
                 }
             }
         }
@@ -2394,7 +2510,7 @@ class MainActivity : Activity() {
             foreground = if (open) GradientDrawable().apply {
                 cornerRadius = 14 * dp
                 setStroke((3 * dp).toInt(), ACCENT)
-            } else ripple(14f)
+            } else highlight(14f)
             addView(ImageView(this@MainActivity).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 setImageBitmap(if (open) paintView.preview(THUMB_SIDE) else BitmapFactory.decodeFile(thumbFile(id).path))
@@ -2410,6 +2526,7 @@ class MainActivity : Activity() {
             contentDescription = if (open) "${name ?: "Bild"} weiterzeichnen" else "${name ?: "Bild ohne Namen"} öffnen"
             setOnClickListener { dialog.dismiss(); openPicture(id) }
             setOnLongClickListener { pictureMenu(it, id, dialog); true }
+            springy(0.97f)
         }
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2453,7 +2570,7 @@ class MainActivity : Activity() {
         },
         danger("Löschen") to {
             if (id == currentId) {
-                Toast.makeText(this@MainActivity, "Das geöffnete Bild lässt sich nicht löschen. Erst ein anderes öffnen.", Toast.LENGTH_LONG).show()
+                note("Das geöffnete Bild lässt sich nicht löschen. Erst ein anderes öffnen.", long = true)
             } else {
                 AlertDialog.Builder(this@MainActivity)
                     .setMessage("Dieses Bild endgültig löschen? Das lässt sich nicht rückgängig machen.")
@@ -2546,7 +2663,7 @@ class MainActivity : Activity() {
                     setCurrent(id)
                     paintView.load(p)
                 }.onFailure {
-                    Toast.makeText(this, "Bild lässt sich nicht öffnen: ${it.message ?: it.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+                    note("Bild lässt sich nicht öffnen: ${it.message ?: it.javaClass.simpleName}", long = true)
                 }
             }
         }
@@ -2577,7 +2694,7 @@ class MainActivity : Activity() {
             } catch (e: Throwable) {
                 "Sichern fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}"
             }
-            runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
+            runOnUiThread { note(message, long = true) }
         }
     }
 
@@ -2629,7 +2746,7 @@ class MainActivity : Activity() {
             } catch (e: Throwable) {
                 "Wiederherstellen fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}"
             }
-            runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
+            runOnUiThread { note(message, long = true) }
         }
     }
 
@@ -2662,10 +2779,10 @@ class MainActivity : Activity() {
     private fun exportTimelapse() {
         val frames = framesDir(currentId).listFiles()?.sortedBy { it.name }.orEmpty()
         if (frames.size < 2) {
-            Toast.makeText(this, "Noch kein Zeitraffer: er wird beim Malen aufgenommen", Toast.LENGTH_LONG).show()
+            note("Noch kein Zeitraffer: er wird beim Malen aufgenommen", long = true)
             return
         }
-        Toast.makeText(this, "Zeitraffer wird erstellt (${frames.size} Bilder)…", Toast.LENGTH_SHORT).show()
+        note("Zeitraffer wird erstellt (${frames.size} Bilder)…")
         background("Zeitraffer gespeichert in Filme/YFPaint", "Video fehlgeschlagen") {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, "yfpaint_${System.currentTimeMillis()}.mp4")
@@ -2778,7 +2895,7 @@ class MainActivity : Activity() {
                 setCompoundDrawablesRelativeWithIntrinsicBounds(icons.getOrNull(i), null, null, null)
                 compoundDrawablePadding = (12 * dp).toInt()
                 setPadding((12 * dp).toInt(), 0, (20 * dp).toInt(), 0)
-                foreground = ripple(8f)
+                foreground = highlight(8f)
                 setOnClickListener { pop.dismiss(); action(); paintView.onChange() }
             }, LinearLayout.LayoutParams(MATCH_PARENT, (44 * dp).toInt()))
         }
@@ -2893,7 +3010,8 @@ class MainActivity : Activity() {
         fun fillPalette() {
             paletteGrid.removeAllViews()
             for (c in palette) paletteGrid.addView(View(this).apply {
-                background = swatch(c, false)
+                setSwatch(this, c, false)
+                springy()
                 contentDescription = "Farbe #%06X".format(c and 0xFFFFFF)
                 setOnClickListener { set(c) }
                 setOnLongClickListener {
@@ -2969,7 +3087,7 @@ class MainActivity : Activity() {
             } catch (e: Throwable) {
                 "$failed: ${e.message ?: e.javaClass.simpleName}"
             }
-            runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
+            runOnUiThread { note(message, long = true) }
         }
     }
 
