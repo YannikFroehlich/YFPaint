@@ -152,7 +152,7 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Einstellungsebenen ignorieren Deckkraft und Mischmodus. Tonwerte, Kurven und Filter gibt es nicht als Einstellungsebene, nur direkt auf einer Ebene.
 - Verflüssigen ignoriert die Auswahl.
 - Symmetrie, gefüllte Formen, Verläufe und Füllen laufen ohne den Front-Buffer.
-- Füllen rechnet auf dem ganzen Bild im Vordergrund. Bei 4096 × 4096 dauert das spürbar.
+- Füllen und Zauberstab rechnen im Hintergrund, auf großen Leinwänden dauert das spürbar (Hinweis „Wird berechnet…“, bei 3840 × 2160 etwa eine halbe Sekunde). Bis das Ergebnis da ist, nehmen sie keinen weiteren Tipp an.
 - Jede Füllung behält ihre Maske für Undo im Speicher (ein Byte pro Pixel der gefüllten Fläche).
 - Kein Lineal und kein Polygon-Werkzeug. Gerade Linien gehen mit dem Werkzeug „Linie“, über die Form-Erkennung oder mit Hilfslinien.
 - Einrasten wirkt nur auf Pinselstriche, nicht auf Linie, Rechteck und Ellipse. Mit Einrasten gibt es keine Form-Erkennung.
