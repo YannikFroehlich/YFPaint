@@ -69,6 +69,7 @@ import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import org.json.JSONArray
+import org.json.JSONObject
 
 private const val REQ_SAVE = 1
 private const val REQ_OPEN = 2
@@ -97,6 +98,11 @@ private const val FRAME_SIDE = 1280
 private const val FRAME_DELAY_MS = 400L
 // Toolbar shows this many palette colors; the color dialog shows all.
 private const val TOOLBAR_SWATCHES = 8
+// Colors last painted with: kept, and shown in the rail at most (without the current color and the toolbar swatches).
+private const val RECENT_KEPT = 8
+private const val RECENT_SHOWN = 4
+// brushSizes key for the eraser; brushes use their name. A brush name can't start with a NUL character.
+private const val ERASER_SIZE_KEY = "\u0000eraser"
 
 private val MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 private val FONTS = listOf("Normal" to "sans-serif", "Serif" to "serif", "Mono" to "monospace", "Locker" to "casual", "Schreibschrift" to "cursive")
@@ -264,6 +270,13 @@ class MainActivity : Activity() {
     // Saved colors: the toolbar shows the first ones, the color dialog all of them.
     private val palette = ArrayList<Int>()
     private lateinit var swatchBar: LinearLayout
+    // Colors last painted with, newest first (prefs "recentColors"); recentBar shows recentShown of them.
+    private val recentColors = ArrayList<Int>()
+    private lateinit var recentBar: LinearLayout
+    private var recentShown = emptyList<Int>()
+    // Size last used per brush name and for the eraser (prefs "brushSizes"). sizeKey: what the current size belongs to.
+    private val brushSizes = HashMap<String, Float>()
+    private var sizeKey = ""
     private lateinit var titleView: TextView
     // Reference picture over the canvas: drag to move, pinch to resize, tap to pick a color from it.
     private lateinit var refView: ImageView
@@ -302,6 +315,21 @@ class MainActivity : Activity() {
             val arr = JSONArray(prefs.getString("palette", null) ?: error("none"))
             List(arr.length()) { arr.getInt(it) or 0xFF000000.toInt() }
         }.getOrElse { COLORS.toList() }
+        runCatching {
+            val arr = JSONArray(prefs.getString("recentColors", "[]"))
+            for (i in 0 until arr.length()) recentColors += arr.getInt(i) or 0xFF000000.toInt()
+            val sizes = JSONObject(prefs.getString("brushSizes", "{}")!!)
+            for (k in sizes.keys()) brushSizes[k] = sizes.getDouble(k).toFloat().coerceIn(1f, MAX_SIZE.toFloat())
+        }
+        sizeKey = paintView.brush.name
+        paintView.onColorUsed = { c ->
+            if (recentColors.firstOrNull() != c) {
+                recentColors.remove(c)
+                recentColors.add(0, c)
+                while (recentColors.size > RECENT_KEPT) recentColors.removeAt(recentColors.lastIndex)
+                prefs.edit().putString("recentColors", JSONArray(recentColors).toString()).apply()
+            }
+        }
         paintView.onText = { x, y -> textDialog(x, y) }
         wet = WetLayer(this)
         paintView.wet = wet
@@ -386,6 +414,11 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
         }
+        recentBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        recentShown = emptyList()
         layerList = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val p = (6 * dp).toInt()
@@ -402,9 +435,23 @@ class MainActivity : Activity() {
             visibility = if (panelOpen) View.VISIBLE else View.GONE
         }
         val sizeLabel = uiText("${paintView.size.toInt()}", 13f, TEXT, medium = true)
+        val sizeBar = SeekBar(this).apply {
+            min = 1
+            max = MAX_SIZE
+            progress = paintView.size.toInt()
+            rotation = 270f
+            progressTintList = ColorStateList.valueOf(ACCENT)
+            thumbTintList = ColorStateList.valueOf(ACCENT)
+            progressBackgroundTintList = ColorStateList.valueOf(BORDER)
+            contentDescription = "Pinselgröße"
+            onChange { paintView.size = it.toFloat(); sizeLabel.text = "$it" }
+        }
         // Accent = the current tool or mode, raised = switched on (symmetry, selection, guides, layer panel).
         fun refresh() {
             val pv = paintView
+            followBrushSize()
+            pv.size.roundToInt().let { if (sizeBar.progress != it) sizeBar.progress = it }
+            refreshRecent()
             (colorChip.background as GradientDrawable).setColor(pv.color)
             for (k in 0 until swatchBar.childCount) {
                 swatchBar.getChildAt(k).background = swatch(palette[k], !pv.eraser && palette[k] == pv.color)
@@ -596,18 +643,7 @@ class MainActivity : Activity() {
             isHorizontalScrollBarEnabled = false
             addView(topRow)
         }
-        val sizeBar = SeekBar(this).apply {
-            min = 1
-            max = MAX_SIZE
-            progress = paintView.size.toInt()
-            rotation = 270f
-            progressTintList = ColorStateList.valueOf(ACCENT)
-            thumbTintList = ColorStateList.valueOf(ACCENT)
-            progressBackgroundTintList = ColorStateList.valueOf(BORDER)
-            contentDescription = "Pinselgröße"
-            onChange { paintView.size = it.toFloat(); sizeLabel.text = "$it" }
-        }
-        // Color, palette, size. The card scrolls if the window is too short for it.
+        // Color, recent colors, palette, size. The card scrolls if the window is too short for it.
         val rail = ScrollView(this).apply {
             background = rounded(SURFACE, 16f, BORDER)
             clipToOutline = true
@@ -620,6 +656,7 @@ class MainActivity : Activity() {
                 setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt())
                 addView(colorChip, LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()))
                 addView(divider(vertical = true))
+                addView(recentBar)
                 addView(swatchBar)
                 addView(divider(vertical = true))
                 addView(sizeLabel)
@@ -1717,6 +1754,37 @@ class MainActivity : Activity() {
         prefs.edit().putString("palette", JSONArray(palette).toString()).apply()
         refreshSwatches()
         paintView.onChange()
+    }
+
+    // Recent colors in the rail, above the palette: up to RECENT_SHOWN that aren't toolbar swatches already, with a
+    // divider below. Painting moves a color to the top; picking one doesn't reorder them. The current one gets the ring.
+    private fun refreshRecent() {
+        val toolbar = palette.take(TOOLBAR_SWATCHES)
+        val shown = recentColors.filter { it !in toolbar }.take(RECENT_SHOWN)
+        if (shown != recentShown) {
+            recentShown = shown
+            recentBar.removeAllViews()
+            for (c in shown) recentBar.addView(View(this).apply {
+                contentDescription = "Zuletzt benutzt: #%06X".format(c and 0xFFFFFF)
+                tooltipText = "Zuletzt benutzt"
+                setOnClickListener { paintView.color = c; paintView.eraser = false; paintView.onChange() }
+            }, LinearLayout.LayoutParams((22 * dp).toInt(), (22 * dp).toInt()).apply {
+                topMargin = (4 * dp).toInt()
+                bottomMargin = (4 * dp).toInt()
+            })
+            if (shown.isNotEmpty()) recentBar.addView(divider(vertical = true))
+        }
+        shown.forEachIndexed { i, c -> recentBar.getChildAt(i).background = swatch(c, !paintView.eraser && c == paintView.color) }
+    }
+
+    // Every brush, and the eraser, keeps its own size: when the current one changes, the size it had last comes back.
+    private fun followBrushSize() {
+        val key = if (paintView.eraser) ERASER_SIZE_KEY else paintView.brush.name
+        if (key == sizeKey) return
+        brushSizes[sizeKey] = paintView.size
+        sizeKey = key
+        brushSizes[key]?.let { paintView.size = it }
+        prefs.edit().putString("brushSizes", JSONObject(brushSizes as Map<*, *>).toString()).apply()
     }
 
     // Perspective/isometric guides, snapping, reference picture.

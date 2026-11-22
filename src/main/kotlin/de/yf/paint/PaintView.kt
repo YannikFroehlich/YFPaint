@@ -209,6 +209,8 @@ class PaintView(context: Context) : View(context) {
     var onChange: () -> Unit = {}
     // Called after every change to the picture, so it can be autosaved.
     var onEdit: () -> Unit = {}
+    // A stroke, fill or gradient was painted with this color (for the recent colors), just before onEdit.
+    var onColorUsed: (Int) -> Unit = {}
     var mode = Mode.DRAW
         private set(v) {
             field = v
@@ -1445,6 +1447,13 @@ class PaintView(context: Context) : View(context) {
         render(op.layer.canvas, op)
         checkpoint(op.layer)
         invalidate()
+        // Painted with a color (smudge strokes and liquify are recorded elsewhere and carry none).
+        when (op) {
+            is Stroke -> if (!op.erase) onColorUsed(op.color)
+            is Fill -> if (!op.erase) onColorUsed(op.color)
+            is Gradient -> if (!op.erase) onColorUsed(op.color)
+            else -> {}
+        }
         onEdit()
     }
 

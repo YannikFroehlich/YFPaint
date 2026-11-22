@@ -29,6 +29,8 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Leinwand:** auf die Auswahl zuschneiden, Größe ändern (mit oder ohne Seitenverhältnis)
 - **Farbwähler:** Farbrad (Farbton, Sättigung), Helligkeit, Hex-Eingabe (`#RRGGBB`), alte und neue Farbe nebeneinander, Pipette
 - **Palette:** eigene Farben sammeln und entfernen, die ersten acht stehen als Schnellfarben in der Farbleiste links
+- **Zuletzt benutzte Farben:** die letzten vier Farben, mit denen gemalt, gefüllt oder ein Verlauf gezogen wurde, stehen kleiner über der Palette in der Farbleiste (ohne die, die schon Schnellfarben sind)
+- **Größe pro Pinsel:** jeder Pinsel und der Radierer merken sich ihre Größe; beim Wechseln kommt die zuletzt benutzte zurück
 - **Hilfslinien:** 1-, 2- und 3-Punkt-Perspektive und isometrisches Raster. Fluchtpunkte lassen sich verschieben, auch außerhalb der Leinwand. Pinselstriche rasten an den Linien ein (abschaltbar). Die Hilfslinien werden mit dem Bild gespeichert.
 - **Text:** mehrzeilig, Größe, fünf Schriften, fett; landet als neue Ebene und lässt sich gleich verschieben, drehen und skalieren
 - **Bilder importieren** aus der Galerie oder direkt von der Kamera, als neue Ebene
@@ -52,7 +54,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 |---|---|
 | Malen | S Pen. Ohne Stift (Emulator, Handy) malt ein Finger. Ob Finger malen, lässt sich in den Einstellungen festlegen. |
 | Radieren | Seitentaste gedrückt halten (einstellbar) oder den Radierer antippen |
-| Größe | Senkrechter Regler unten in der Farbleiste links, darüber die Größe in px |
+| Größe | Senkrechter Regler unten in der Farbleiste links, darüber die Größe in px. Gilt für den aktuellen Pinsel bzw. den Radierer. |
 | Farbe wählen | Runder Farb-Knopf oben in der Farbleiste öffnet daneben Farbrad, Helligkeit, Hex-Feld und Palette. Jede Änderung gilt sofort; „Alt“ antippen nimmt die vorherige Farbe zurück, außerhalb tippen schließt. Palette: antippen = Farbe nehmen, lange drücken = entfernen, „+“ = aktuelle Farbe aufnehmen. Die Schnellfarben darunter antippen = Farbe nehmen. |
 | Hilfslinien | Hilfslinien-Button (Fluchtpunkt-Symbol): Perspektive oder isometrisch wählen, „Punkte verschieben“ (dann die orangen Punkte mit dem Stift ziehen, zum Beenden den nun bernsteinfarbenen Button antippen), „Pinsel rastet an Linien ein“ an/aus, „Hilfslinien aus“. Ein Strich nimmt die Linie, deren Richtung am besten zur ersten Bewegung passt. |
 | Text | Werkzeug „Text“, an die gewünschte Stelle tippen, Text eingeben. Danach verschieben, drehen, skalieren wie beim Transformieren, „Auswahl“ → „Fertig“. Farbe = aktuelle Farbe. |
