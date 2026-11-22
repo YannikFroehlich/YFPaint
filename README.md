@@ -35,7 +35,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Text:** mehrzeilig, Größe, fünf Schriften, fett; landet als neue Ebene und lässt sich gleich verschieben, drehen und skalieren
 - **Bilder importieren** aus der Galerie oder direkt von der Kamera, als neue Ebene
 - **Referenzbild:** ein Bild schwebt über der Leinwand, lässt sich verschieben und mit zwei Fingern skalieren; antippen nimmt die Farbe daraus
-- **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen), Filter, Masken hinzufügen/löschen/anwenden und Einstellungsebenen bearbeiten. Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
+- **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen), Filter, Masken hinzufügen/löschen/anwenden, Einstellungsebenen bearbeiten und die Auswahl (neu, alles, umkehren, weiche Kante, aufheben; Undo eines Transformierens setzt auch die Auswahl zurück). Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
 - **Gesten:** mit zwei Fingern tippen = Undo, mit drei Fingern tippen = Redo; mit drei Fingern hoch/runter ziehen = Pinselgröße, seitwärts = Deckkraft
 - **Verlauf:** Undo lange drücken öffnet einen Schieberegler durch alle Schritte, mit Namen (z. B. „Bleistift · Ebene 1“). Die Leinwand geht live mit; „Abbrechen“ springt zurück.
 - **Versionen:** Jedes Bild bekommt automatisch eine Version, wenn du es verlässt (anderes Bild, App im Hintergrund), und beim Malen höchstens alle 10 Minuten, aber nur wenn sich etwas geändert hat. Dazu kommen Sicherungspunkte mit Namen. Eine Version lässt sich wiederherstellen (der aktuelle Stand wird vorher selbst zur Version, nichts geht verloren) oder als neues Bild öffnen. Die letzten 20 automatischen Versionen bleiben, benannte bis du sie löschst.
@@ -142,7 +142,7 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Den Front-Buffer mit niedriger Latenz nutzen nur deckende Pinsel ohne Körnung und ohne Verwischen. Verwischen, Körnung, Radierer und halbtransparente Pinsel (Marker, Aquarell) laufen über die normale Darstellung.
 - Bei glatten Pinseln (Abstand 0) wirken die Kopf-Einstellungen, Zufall und „Druck → Fluss“ nicht.
 - Verwischen ignoriert „Transparenz sperren“, Symmetrie und die Auswahl.
-- Auswahl-Änderungen selbst (neu, umkehren, weiche Kante) lassen sich nicht rückgängig machen, nur was damit am Bild passiert.
+- Jeder Auswahl-Schritt im Undo-Verlauf hält seine Maske im Speicher (ein Byte pro Pixel des ganzen Bildes, rund 5 MB bei Bildschirmgröße).
 - Transformieren wirkt nur auf die aktive Ebene, nicht auf mehrere gleichzeitig.
 - Die Zwischenablage ist app-intern, nicht die von Android.
 - Filter rechnen beim Anwenden im Hintergrund (mit „Wird berechnet…“), beim Rückgängig machen späterer Schritte aber im Vordergrund. Bei großen Leinwänden und großen Radien kann Undo dann kurz hängen.

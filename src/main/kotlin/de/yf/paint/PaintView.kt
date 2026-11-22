@@ -148,6 +148,10 @@ class PaintView(context: Context) : View(context) {
     }
     // Layer list changes (add, delete, duplicate, merge, reorder, paste). Draws nothing; undo puts the old list back.
     class Structure(layer: Layer, val before: List<Layer>, val after: List<Layer>, val activeBefore: Int, val activeAfter: Int) : Op(layer)
+    // Selection change (new area, all, none, invert, soft edge). Draws nothing; undo puts the old mask back.
+    // Masks are never changed in place, so keeping both references is enough.
+    // ponytail: each step keeps its document-size mask alive (~5 MB at screen size); crop to bounds if memory gets tight.
+    class Select(layer: Layer, val before: Bitmap?, val after: Bitmap?, val label: String) : Op(layer)
 
     // Pixels lifted off their layer, floating until committed.
     private class Floating(val layer: Layer, val mask: Bitmap?, val lifted: Bitmap, val place: Placement)
@@ -974,29 +978,37 @@ class PaintView(context: Context) : View(context) {
 
     // New area combined with the current selection (new, add, subtract); then back to drawing.
     private fun finishSelection(area: Bitmap) {
-        selMask = Masks.combine(selMask, area, selCombine)
+        select(Masks.combine(selMask, area, selCombine), "Auswahl (${selTool.label})")
         selPts = null
         mode = Mode.DRAW
     }
 
+    // Sets the selection as an undo step. Not an edit of the picture (the selection isn't saved), so no onEdit.
+    private fun select(m: Bitmap?, label: String) {
+        if (m == null && selMask == null) return
+        history.add(Select(layers[active], selMask, m, label))
+        redoStack.clear()
+        selMask = m
+    }
+
     fun selectAll() {
         commitSelection()
-        selMask = Masks.full(docW, docH)
+        select(Masks.full(docW, docH), "Alles auswählen")
     }
 
     fun deselect() {
         commitSelection()
-        selMask = null
+        select(null, "Auswahl aufheben")
     }
 
     fun invertSelection() {
         commitSelection()
-        selMask = Masks.invert(selMask ?: return)
+        select(Masks.invert(selMask ?: return), "Auswahl umkehren")
     }
 
     fun featherSelection(radius: Float) {
         commitSelection()
-        selMask = Masks.feather(selMask ?: return, radius)
+        select(Masks.feather(selMask ?: return, radius), "Weiche Kante")
     }
 
     fun fillSelection() {
@@ -1346,8 +1358,8 @@ class PaintView(context: Context) : View(context) {
         if (history.isEmpty()) return
         val op = history.removeAt(history.lastIndex)
         redoStack.add(op)
-        if (op is Structure) setLayers(op.before, op.activeBefore) else rebuild(op.layer)
-        onEdit()
+        if (undoState(op)) rebuild(op.layer)
+        if (op !is Select) onEdit()
         onStep("Rückgängig: " + stepLabel(history.size))
     }
 
@@ -1356,15 +1368,29 @@ class PaintView(context: Context) : View(context) {
         if (redoStack.isEmpty()) return
         val op = redoStack.removeAt(redoStack.lastIndex)
         history.add(op)
-        if (op is Structure) {
-            setLayers(op.after, op.activeAfter)
-        } else {
+        if (redoState(op)) {
             render(op.layer.canvas, op)
             checkpoint(op.layer)
             invalidate()
         }
-        onEdit()
+        if (op !is Select) onEdit()
         onStep("Wiederholen: " + stepLabel(history.size - 1))
+    }
+
+    // What undo and redo change besides layer pixels: the layer list and the selection (a transform moved the
+    // selection along). Returns whether the op's layer needs its pixels rebuilt or redrawn.
+    private fun undoState(op: Op): Boolean = when (op) {
+        is Structure -> { setLayers(op.before, op.activeBefore); false }
+        is Select -> { selMask = op.before; false }
+        is Transform -> { op.mask?.let { selMask = it }; true }
+        else -> true
+    }
+
+    private fun redoState(op: Op): Boolean = when (op) {
+        is Structure -> { setLayers(op.after, op.activeAfter); false }
+        is Select -> { selMask = op.after; false }
+        is Transform -> { op.mask?.let { selMask = transformMask(it, op.place) }; true }
+        else -> true
     }
 
     // Undo steps for the history slider: position = number of done steps, size = done + undone.
@@ -1388,6 +1414,7 @@ class PaintView(context: Context) : View(context) {
             is Filter -> op.kind.label
             is Liquify -> "Verflüssigen"
             is Structure -> return "Ebenen geändert"
+            is Select -> return op.label
         }
         return "$what · ${op.layer.name}"
     }
@@ -1400,15 +1427,13 @@ class PaintView(context: Context) : View(context) {
         while (history.size > n) {
             val op = history.removeAt(history.lastIndex)
             redoStack.add(op)
-            if (op is Structure) setLayers(op.before, op.activeBefore) else touched += op.layer
+            if (undoState(op)) touched += op.layer
         }
         touched.forEach { rebuild(it) }
         while (history.size < n && redoStack.isNotEmpty()) {
             val op = redoStack.removeAt(redoStack.lastIndex)
             history.add(op)
-            if (op is Structure) {
-                setLayers(op.after, op.activeAfter)
-            } else {
+            if (redoState(op)) {
                 render(op.layer.canvas, op)
                 checkpoint(op.layer)
             }
@@ -1755,7 +1780,7 @@ class PaintView(context: Context) : View(context) {
         current = null
     }
 
-    private fun layerOps(l: Layer) = history.filter { it.layer === l && it !is Structure }
+    private fun layerOps(l: Layer) = history.filter { it.layer === l && it !is Structure && it !is Select }
 
     // After an op is drawn into its layer: every CHECKPOINT_EVERY ops keep a copy of the pixels.
     private fun checkpoint(l: Layer) {
@@ -1869,7 +1894,7 @@ class PaintView(context: Context) : View(context) {
                 val w = LiquifyWalker(op.layer.bitmap, op.mode, op.radius, op.strength)
                 for (p in op.points) w.add(p.x, p.y)
             }
-            is Structure -> {}
+            is Structure, is Select -> {}
         }
     }
 }
