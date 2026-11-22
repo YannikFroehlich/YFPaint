@@ -1,0 +1,237 @@
+package de.yf.paint
+
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.BlendMode
+import android.graphics.BlurMaskFilter
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.Shader
+import java.nio.ByteBuffer
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+enum class SelTool(val label: String) {
+    LASSO("Lasso"), RECT("Rechteck"), ELLIPSE("Ellipse"), POLY("Polygon"), WAND("Zauberstab"), RANGE("Farbbereich"),
+}
+
+enum class SelCombine(val label: String) { NEW("Neu"), ADD("Hinzufügen"), SUBTRACT("Abziehen") }
+
+enum class TransformKind(val label: String) { FREE("Transformieren"), DISTORT("Verzerren"), WARP("Verformen") }
+
+// A selection is a document-size ALPHA_8 mask: 255 = selected, 0 = not, in between = soft edge.
+// Masks are never changed once made; every edit makes a new one, so ops can keep a reference.
+object Masks {
+    private val black = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+    private val dstOut = Paint().apply { blendMode = BlendMode.DST_OUT }
+
+    private fun empty(w: Int, h: Int) = Bitmap.createBitmap(w, h, Bitmap.Config.ALPHA_8)
+
+    // Keeps what is on the canvas only where the mask (placed at dx, dy) is: DST_IN, drawn through a shader.
+    // Drawing an ALPHA_8 bitmap directly makes the CPU canvas treat its alpha as coverage, so DST_IN would leave
+    // everything outside the mask untouched instead of clearing it.
+    fun keepInside(canvas: Canvas, mask: Bitmap, dx: Float = 0f, dy: Float = 0f) {
+        val p = Paint().apply {
+            shader = BitmapShader(mask, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+                setLocalMatrix(Matrix().apply { setTranslate(dx, dy) })
+            }
+            blendMode = BlendMode.DST_IN
+        }
+        canvas.drawRect(dx, dy, dx + mask.width, dy + mask.height, p)
+    }
+
+    fun full(w: Int, h: Int) = empty(w, h).also { it.eraseColor(Color.BLACK) }
+
+    fun fromPath(w: Int, h: Int, p: Path) = empty(w, h).also { Canvas(it).drawPath(p, black) }
+
+    // A cropped mask (from flood fill) placed into a document-size one.
+    fun place(w: Int, h: Int, m: Bitmap, left: Int, top: Int) =
+        empty(w, h).also { Canvas(it).drawBitmap(m, left.toFloat(), top.toFloat(), null) }
+
+    fun combine(old: Bitmap?, new: Bitmap, how: SelCombine): Bitmap = when {
+        old == null || how == SelCombine.NEW -> new
+        else -> old.copy(Bitmap.Config.ALPHA_8, true).also {
+            Canvas(it).drawBitmap(new, 0f, 0f, if (how == SelCombine.ADD) null else dstOut)
+        }
+    }
+
+    fun invert(m: Bitmap) = full(m.width, m.height).also { Canvas(it).drawBitmap(m, 0f, 0f, dstOut) }
+
+    fun feather(m: Bitmap, radius: Float): Bitmap {
+        val off = IntArray(2)
+        val blurred = m.extractAlpha(Paint().apply { maskFilter = BlurMaskFilter(radius, BlurMaskFilter.Blur.NORMAL) }, off)
+        return empty(m.width, m.height).also { Canvas(it).drawBitmap(blurred, off[0].toFloat(), off[1].toFloat(), null) }
+    }
+
+    // m ∩ the area of a cropped mask at (left, top), as a new cropped mask.
+    fun intersect(cropped: Bitmap, left: Int, top: Int, m: Bitmap): Bitmap =
+        cropped.copy(Bitmap.Config.ALPHA_8, true).also { keepInside(Canvas(it), m, -left.toFloat(), -top.toFloat()) }
+
+    // Smallest rect holding every non-zero mask pixel; null = empty mask.
+    fun bounds(m: Bitmap): Rect? {
+        val stride = m.rowBytes
+        val bytes = ByteArray(stride * m.height)
+        m.copyPixelsToBuffer(ByteBuffer.wrap(bytes))
+        return scan(m.width, m.height) { x, y -> bytes[y * stride + x].toInt() != 0 }
+    }
+
+    // Smallest rect holding every pixel of a layer that isn't fully transparent; null = empty layer.
+    fun contentBounds(b: Bitmap): Rect? {
+        val px = IntArray(b.width * b.height)
+        b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+        return scan(b.width, b.height) { x, y -> px[y * b.width + x] ushr 24 != 0 }
+    }
+
+    private inline fun scan(w: Int, h: Int, on: (Int, Int) -> Boolean): Rect? {
+        var l = w
+        var t = h
+        var r = -1
+        var b = -1
+        for (y in 0 until h) for (x in 0 until w) if (on(x, y)) {
+            if (x < l) l = x
+            if (x > r) r = x
+            if (y < t) t = y
+            b = y
+        }
+        return if (r < 0) null else Rect(l, t, r + 1, b + 1)
+    }
+
+    // Every pixel whose color is within tolerance of the one at (x, y), connected or not.
+    fun colorRange(src: Bitmap, x: Int, y: Int, tolerance: Float): Bitmap? {
+        val w = src.width
+        val h = src.height
+        if (x !in 0 until w || y !in 0 until h) return null
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val target = px[y * w + x]
+        val tol = (tolerance * 255).roundToInt()
+        for (i in px.indices) {
+            val c = px[i]
+            val near = abs((c ushr 24) - (target ushr 24)) <= tol &&
+                abs((c shr 16 and 255) - (target shr 16 and 255)) <= tol &&
+                abs((c shr 8 and 255) - (target shr 8 and 255)) <= tol &&
+                abs((c and 255) - (target and 255)) <= tol
+            px[i] = if (near) Color.BLACK else 0
+        }
+        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888).extractAlpha()
+    }
+
+    // The pixels of src inside r (and inside the mask, if any), cropped to r.
+    fun lift(src: Bitmap, mask: Bitmap?, r: Rect): Bitmap =
+        Bitmap.createBitmap(r.width(), r.height(), Bitmap.Config.ARGB_8888).also {
+            Canvas(it).apply {
+                drawBitmap(src, -r.left.toFloat(), -r.top.toFloat(), null)
+                if (mask != null) keepInside(this, mask, -r.left.toFloat(), -r.top.toFloat())
+            }
+        }
+}
+
+// Where lifted pixels (from rect r) go. FREE: r moved by a matrix (move, scale, rotate, flip).
+// DISTORT: r's corners to four free points (skew, perspective). WARP: a 4×4 grid over r to free points.
+class Placement(val kind: TransformKind, val r: Rect) {
+    val matrix = Matrix()
+    val poly = floatArrayOf(r.left.f, r.top.f, r.right.f, r.top.f, r.right.f, r.bottom.f, r.left.f, r.bottom.f)
+    val mesh = FloatArray(32).also {
+        for (j in 0..3) for (i in 0..3) {
+            it[(j * 4 + i) * 2] = r.left + r.width() * i / 3f
+            it[(j * 4 + i) * 2 + 1] = r.top + r.height() * j / 3f
+        }
+    }
+    var changed = false
+    private val m = Matrix()
+
+    // Points the pen can drag; FREE has none (move with the pen, scale and rotate with two fingers).
+    val handles: FloatArray get() = when (kind) {
+        TransformKind.FREE -> FloatArray(0)
+        TransformKind.DISTORT -> poly
+        TransformKind.WARP -> mesh
+    }
+
+    fun copy() = Placement(kind, Rect(r)).also {
+        it.matrix.set(matrix)
+        poly.copyInto(it.poly)
+        mesh.copyInto(it.mesh)
+        it.changed = changed
+    }
+
+    // bmp: the lifted pixels, r.width() × r.height().
+    fun draw(canvas: Canvas, bmp: Bitmap, paint: Paint?) {
+        when (kind) {
+            TransformKind.FREE -> {
+                m.setTranslate(r.left.f, r.top.f)
+                m.postConcat(matrix)
+                canvas.drawBitmap(bmp, m, paint)
+            }
+            TransformKind.DISTORT -> {
+                val w = bmp.width.f
+                val h = bmp.height.f
+                m.setPolyToPoly(floatArrayOf(0f, 0f, w, 0f, w, h, 0f, h), 0, poly, 0, 4)
+                canvas.drawBitmap(bmp, m, paint)
+            }
+            TransformKind.WARP -> canvas.drawBitmapMesh(bmp, 3, 3, mesh, 0, null, 0, paint)
+        }
+    }
+
+    // Outline of where the pixels end up, for display.
+    fun outline(): Path = Path().apply {
+        when (kind) {
+            TransformKind.FREE -> {
+                val c = floatArrayOf(r.left.f, r.top.f, r.right.f, r.top.f, r.right.f, r.bottom.f, r.left.f, r.bottom.f)
+                matrix.mapPoints(c)
+                quad(c)
+            }
+            TransformKind.DISTORT -> quad(poly)
+            TransformKind.WARP -> {
+                // Grid lines between the mesh points.
+                for (j in 0..3) {
+                    moveTo(mesh[j * 8], mesh[j * 8 + 1])
+                    for (i in 1..3) lineTo(mesh[(j * 4 + i) * 2], mesh[(j * 4 + i) * 2 + 1])
+                }
+                for (i in 0..3) {
+                    moveTo(mesh[i * 2], mesh[i * 2 + 1])
+                    for (j in 1..3) lineTo(mesh[(j * 4 + i) * 2], mesh[(j * 4 + i) * 2 + 1])
+                }
+            }
+        }
+    }
+
+    private fun Path.quad(c: FloatArray) {
+        moveTo(c[0], c[1])
+        for (k in 1..3) lineTo(c[k * 2], c[k * 2 + 1])
+        close()
+    }
+
+    fun moveAll(dx: Float, dy: Float) {
+        matrix.postTranslate(dx, dy)
+        for (k in poly.indices step 2) { poly[k] += dx; poly[k + 1] += dy }
+        for (k in mesh.indices step 2) { mesh[k] += dx; mesh[k + 1] += dy }
+        changed = true
+    }
+
+    fun moveHandle(i: Int, dx: Float, dy: Float) {
+        val h = handles
+        h[i * 2] += dx
+        h[i * 2 + 1] += dy
+        changed = true
+    }
+
+    // Mirror around the middle of where the pixels are now.
+    fun flip(horizontal: Boolean) {
+        val o = outline()
+        val b = android.graphics.RectF()
+        o.computeBounds(b, true)
+        val sx = if (horizontal) -1f else 1f
+        val sy = if (horizontal) 1f else -1f
+        matrix.postScale(sx, sy, b.centerX(), b.centerY())
+        for (pts in listOf(poly, mesh)) for (k in pts.indices step 2) {
+            if (horizontal) pts[k] = 2 * b.centerX() - pts[k] else pts[k + 1] = 2 * b.centerY() - pts[k + 1]
+        }
+        changed = true
+    }
+
+    private val Int.f get() = toFloat()
+}

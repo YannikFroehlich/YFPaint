@@ -10,6 +10,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.PorterDuff
+import android.graphics.Rect
 import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
@@ -37,9 +38,12 @@ private const val CHECKPOINT_EVERY = 25
 private const val MAX_CHECKPOINTS = 3
 // Holding the pen still this long at the end of a stroke turns it into a line, ellipse or rectangle.
 private const val SHAPE_HOLD_MS = 600L
+// Screen distance within which the pen grabs a transform handle or closes a polygon.
+private const val GRAB_PX = 48f
 
 class PaintView(context: Context) : View(context) {
-    enum class Mode { DRAW, LASSO, TRANSFORM }
+    // DRAW: paint with the current tool. SELECT: draw a selection. TRANSFORM: move/distort/warp floating pixels.
+    enum class Mode { DRAW, SELECT, TRANSFORM }
 
     // p = pressure, tilt = pen tilt (0 upright .. 1 flat), v = speed (0 .. 1 at VELOCITY_FULL), all 0..1.
     class Point(val x: Float, val y: Float, val p: Float, val tilt: Float = 0f, val v: Float = 0f)
@@ -73,33 +77,37 @@ class PaintView(context: Context) : View(context) {
     )
 
     // History entries. Undo replays all ops of a layer, so every op must render the same way every time.
+    // mask (where present): the selection when the op was made; the op only changes pixels inside it.
     sealed class Op(val layer: Layer)
     // seed: stamp randomness, identical on every replay. lockAlpha, curves, sym: as they were when the stroke was drawn.
     // fill: also fill the area inside the points (filled shapes).
     class Stroke(
         layer: Layer, val color: Int, val size: Float, val brush: Brush, val erase: Boolean,
         val seed: Int = Random.nextInt(), val lockAlpha: Boolean = false, val curves: Curves = Curves(),
-        val sym: Symmetry? = null, val fill: Boolean = false,
+        val sym: Symmetry? = null, val fill: Boolean = false, val mask: Bitmap? = null,
     ) : Op(layer) {
         val points = ArrayList<Point>()
 
-        fun emptyCopy() = Stroke(layer, color, size, brush, erase, seed, lockAlpha, curves, sym, fill)
+        fun emptyCopy() = Stroke(layer, color, size, brush, erase, seed, lockAlpha, curves, sym, fill, mask)
+
+        // Same stroke as plain paint: no erasing, no lock, no mask. A masked stroke is drawn like this into an
+        // offscreen layer that then applies erase/lock and the mask in one go.
+        fun plainCopy() = Stroke(layer, color, size, brush, false, seed, false, curves, sym, fill).also { it.points.addAll(points) }
     }
-    class Clear(layer: Layer) : Op(layer)
+    class Clear(layer: Layer, val mask: Bitmap? = null) : Op(layer)
+    // place: where the pixels inside mask (or the whole of place.r) went.
+    class Transform(layer: Layer, val mask: Bitmap?, val place: Placement) : Op(layer)
     // Flood fill: the filled area is computed once and kept as a mask, so replay doesn't depend on other layers.
-    class Fill(layer: Layer, val mask: Bitmap, val left: Int, val top: Int, val color: Int, val erase: Boolean, val lockAlpha: Boolean) : Op(layer)
+    class Fill(layer: Layer, val area: Bitmap, val left: Int, val top: Int, val color: Int, val erase: Boolean, val lockAlpha: Boolean) : Op(layer)
     class Gradient(
         layer: Layer, val type: Tool, val x0: Float, val y0: Float, val x1: Float, val y1: Float,
-        val color: Int, val erase: Boolean, val lockAlpha: Boolean,
+        val color: Int, val erase: Boolean, val lockAlpha: Boolean, val mask: Bitmap? = null,
     ) : Op(layer)
-    class Transform(layer: Layer, val path: Path, val matrix: Matrix) : Op(layer)
-    // Layer list changes (add, delete, duplicate, merge, reorder). Draws nothing; undo puts the old list back.
+    // Layer list changes (add, delete, duplicate, merge, reorder, paste). Draws nothing; undo puts the old list back.
     class Structure(layer: Layer, val before: List<Layer>, val after: List<Layer>, val activeBefore: Int, val activeAfter: Int) : Op(layer)
 
-    // Lasso content lifted off its layer, floating until committed.
-    private class Selection(val layer: Layer, val path: Path, val lifted: Bitmap) {
-        val matrix = Matrix()
-    }
+    // Pixels lifted off their layer, floating until committed.
+    private class Floating(val layer: Layer, val mask: Bitmap?, val lifted: Bitmap, val place: Placement)
 
     // Front-buffered layer for the stroke in progress; null = draw it here (slower, but always exact).
     var wet: WetLayer? = null
@@ -117,7 +125,7 @@ class PaintView(context: Context) : View(context) {
     var picking = false
     var tool = Tool.BRUSH
     var fillTolerance = 0.1f
-    // Fill: true = the area as seen (all visible layers), false = the active layer only.
+    // Fill, wand, color range: true = the picture as seen (all visible layers), false = the active layer only.
     var fillAll = false
     var shapeFill = false
     // 0 = raw pen position, 1 = strongest smoothing (the line trails behind the pen).
@@ -133,7 +141,19 @@ class PaintView(context: Context) : View(context) {
             field = v
             invalidate()
         }
-    // Called when the view changes state on its own (lasso closed, selection committed, project loaded, color picked).
+    // The selection; painting, filling, clearing and transforming only affect what is inside it. null = everything.
+    var selMask: Bitmap? = null
+        private set(v) {
+            field = v
+            invalidate()
+            onChange()
+        }
+    var selTool = SelTool.LASSO
+        private set
+    var selCombine = SelCombine.NEW
+    private var clipboard: Pair<Bitmap, Rect>? = null
+    val hasClipboard get() = clipboard != null
+    // Called when the view changes state on its own (selection made, transform committed, project loaded, color picked).
     var onChange: () -> Unit = {}
     // Called after every change to the picture, so it can be autosaved.
     var onEdit: () -> Unit = {}
@@ -184,8 +204,14 @@ class PaintView(context: Context) : View(context) {
         }
         invalidate()
     }
-    private var lasso: ArrayList<Point>? = null
-    private var selection: Selection? = null
+    // Selection being drawn: lasso or polygon points (polygon: the last one follows the pen), rect/ellipse corner.
+    private var selPts: ArrayList<Point>? = null
+    private var selEndX = 0f
+    private var selEndY = 0f
+    private var selDragging = false
+    private var floating: Floating? = null
+    // Transform handle the pen holds; -1 = moving everything.
+    private var dragHandle = -1
     private var pointerId = -1
     private var stylusSeen = false
     private var smoothP = 0f
@@ -227,12 +253,16 @@ class PaintView(context: Context) : View(context) {
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val layerPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val maskPaint = Paint().apply { blendMode = BlendMode.DST_IN }
+    private val dstOutPaint = Paint().apply { blendMode = BlendMode.DST_OUT }
+    private val stencilPaint = Paint()
     private val opPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val atopPaint = Paint().apply { blendMode = BlendMode.SRC_ATOP }
+    private val selTint = Paint().apply { color = 0x4D2060FF }
     private val guidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = 0x9000A0FF.toInt()
     }
+    private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -270,16 +300,21 @@ class PaintView(context: Context) : View(context) {
         canvas.clipRect(docRect)
         composite(canvas, live = true)
         val zoom = docToScreen.mapRadius(1f)
-        selection?.let {
-            path.set(it.path)
-            path.transform(it.matrix)
-            outline(canvas, path, zoom)
+        // Selection: a blue tint over what is selected.
+        selMask?.takeIf { mode != Mode.TRANSFORM }?.let {
+            canvas.saveLayer(docRect, null)
+            canvas.drawPaint(selTint)
+            Masks.keepInside(canvas, it)
+            canvas.restore()
         }
-        lasso?.let { pts ->
-            path.reset()
-            path.moveTo(pts[0].x, pts[0].y)
-            for (p in pts) path.lineTo(p.x, p.y)
-            outline(canvas, path, zoom)
+        selectionOutline()?.let { outline(canvas, it, zoom) }
+        floating?.let { f ->
+            outline(canvas, f.place.outline(), zoom)
+            val h = f.place.handles
+            handlePaint.color = Color.WHITE
+            for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 9f / zoom, handlePaint)
+            handlePaint.color = 0xFF2060FF.toInt()
+            for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 6f / zoom, handlePaint)
         }
         symType?.let { t ->
             // Symmetry guides: mirror axes as lines, radial segments as rays from the center.
@@ -299,6 +334,26 @@ class PaintView(context: Context) : View(context) {
             canvas.drawCircle(hoverX, hoverY, size / 2, linePaint)
         }
         canvas.restore()
+    }
+
+    // The selection shape being drawn right now, if any.
+    private fun selectionOutline(): Path? {
+        if (mode != Mode.SELECT) return null
+        return when (selTool) {
+            SelTool.RECT, SelTool.ELLIPSE -> if (!selDragging) null else selShapePath()
+            SelTool.LASSO, SelTool.POLY -> selPts?.takeIf { it.isNotEmpty() }?.let { pts ->
+                Path().apply {
+                    moveTo(pts[0].x, pts[0].y)
+                    for (p in pts) lineTo(p.x, p.y)
+                }
+            }
+            else -> null
+        }
+    }
+
+    private fun selShapePath() = Path().apply {
+        val r = RectF(minOf(startX, selEndX), minOf(startY, selEndY), maxOf(startX, selEndX), maxOf(startY, selEndY))
+        if (selTool == SelTool.ELLIPSE) addOval(r, Path.Direction.CW) else addRect(r, Path.Direction.CW)
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -343,18 +398,19 @@ class PaintView(context: Context) : View(context) {
                                 fillAt(pt[0], pt[1], erase, l)
                                 pointerId = -1 // the rest of this touch does nothing
                             }
-                            t.gradient -> preview = Gradient(l, t, startX, startY, startX, startY, color, erase, l.lockAlpha)
+                            t.gradient -> preview = Gradient(l, t, startX, startY, startX, startY, color, erase, l.lockAlpha, selMask)
                             t.shape -> current = Stroke(
                                 l, color, size, brush, erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
-                                fill = shapeFill && t != Tool.LINE,
+                                fill = shapeFill && t != Tool.LINE, mask = selMask,
                             ).apply { points.addAll(shapePoints(t, startX, startY, startX, startY, 1f)) }
                             else -> startBrush(e, i, l, erase)
                         }
                     }
-                    Mode.LASSO -> lasso = arrayListOf(Point(pt[0], pt[1], 0f))
+                    Mode.SELECT -> selectDown(e.getX(i), e.getY(i))
                     Mode.TRANSFORM -> {
                         lastX = pt[0]
                         lastY = pt[1]
+                        dragHandle = nearestHandle(e.getX(i), e.getY(i))
                     }
                 }
             }
@@ -366,7 +422,7 @@ class PaintView(context: Context) : View(context) {
                     Mode.DRAW -> when {
                         tool.gradient -> {
                             toDoc(e.getX(i), e.getY(i))
-                            preview = preview?.let { Gradient(it.layer, it.type, startX, startY, pt[0], pt[1], it.color, it.erase, it.lockAlpha) }
+                            preview = preview?.let { Gradient(it.layer, it.type, startX, startY, pt[0], pt[1], it.color, it.erase, it.lockAlpha, it.mask) }
                         }
                         tool.shape -> {
                             toDoc(e.getX(i), e.getY(i))
@@ -397,13 +453,21 @@ class PaintView(context: Context) : View(context) {
                             }
                         }
                     }
-                    Mode.LASSO -> {
+                    Mode.SELECT -> {
                         toDoc(e.getX(i), e.getY(i))
-                        lasso?.add(Point(pt[0], pt[1], 0f))
+                        when (selTool) {
+                            SelTool.LASSO -> selPts?.add(Point(pt[0], pt[1], 0f))
+                            SelTool.POLY -> selPts?.let { it[it.lastIndex] = Point(pt[0], pt[1], 0f) }
+                            SelTool.RECT, SelTool.ELLIPSE -> {
+                                selEndX = pt[0]
+                                selEndY = pt[1]
+                            }
+                            else -> {}
+                        }
                     }
                     Mode.TRANSFORM -> {
                         toDoc(e.getX(i), e.getY(i))
-                        selection?.matrix?.postTranslate(pt[0] - lastX, pt[1] - lastY)
+                        floating?.place?.let { if (dragHandle >= 0) it.moveHandle(dragHandle, pt[0] - lastX, pt[1] - lastY) else it.moveAll(pt[0] - lastX, pt[1] - lastY) }
                         lastX = pt[0]
                         lastY = pt[1]
                     }
@@ -421,8 +485,8 @@ class PaintView(context: Context) : View(context) {
                         if (smoothing > 0f && tool == Tool.BRUSH && !shaped) s.points.add(Point(rawX, rawY, smoothP, lastTilt, smoothV))
                         finishStroke(s)
                     }
+                    if (mode == Mode.SELECT) selectUp()
                 }
-                lasso?.let { closeLasso(it) }
                 release()
             }
             MotionEvent.ACTION_CANCEL -> {
@@ -465,7 +529,7 @@ class PaintView(context: Context) : View(context) {
         }
     }
 
-    // Two fingers: pan/zoom/rotate the view, or move/scale/rotate a floating selection.
+    // Two fingers: pan/zoom/rotate the view, or move/scale/rotate floating pixels in free transform.
     // Blocked while a pen action runs, so a resting palm cannot move anything.
     private fun twoFingers(e: MotionEvent): Boolean {
         val f = (0 until e.pointerCount).filter { e.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER }
@@ -486,14 +550,15 @@ class PaintView(context: Context) : View(context) {
             t.setTranslate(fx - lastFx, fy - lastFy)
             var rot = angle - lastAngle
             if (rot > 180) rot -= 360 else if (rot < -180) rot += 360
-            val sel = selection
-            if (sel != null) {
+            val place = floating?.place?.takeIf { it.kind == TransformKind.FREE }
+            if (place != null) {
                 t.postScale(span / lastSpan, span / lastSpan, fx, fy)
                 t.postRotate(rot, fx, fy)
-                // The gesture is in screen space, the selection matrix in document space.
-                sel.matrix.postConcat(docToScreen)
-                sel.matrix.postConcat(t)
-                sel.matrix.postConcat(screenToDoc)
+                // The gesture is in screen space, the placement matrix in document space.
+                place.matrix.postConcat(docToScreen)
+                place.matrix.postConcat(t)
+                place.matrix.postConcat(screenToDoc)
+                place.changed = true
             } else {
                 val zoom = docToScreen.mapRadius(1f)
                 val s = (zoom * span / lastSpan).coerceIn(MIN_ZOOM, MAX_ZOOM) / zoom
@@ -520,24 +585,190 @@ class PaintView(context: Context) : View(context) {
         return true
     }
 
-    // DRAW -> LASSO -> (lasso drawn) TRANSFORM -> commit -> DRAW
-    fun toggleSelect() {
-        when (mode) {
-            Mode.DRAW -> mode = Mode.LASSO
-            Mode.LASSO -> mode = Mode.DRAW
-            Mode.TRANSFORM -> commitSelection()
-        }
-        release()
+    // --- Selection ---
+
+    // The next pen touches draw a selection with this tool; when it is done, the view goes back to drawing.
+    fun startSelect(t: SelTool) {
+        commitSelection()
+        selTool = t
+        selPts = null
+        mode = Mode.SELECT
         invalidate()
     }
 
-    fun commitSelection() {
-        val s = selection ?: return
-        selection = null
-        mode = Mode.DRAW
-        if (!s.matrix.isIdentity) push(Transform(s.layer, s.path, s.matrix))
-        s.lifted.recycle()
+    fun cancelSelect() {
+        selPts = null
+        if (mode == Mode.SELECT) mode = Mode.DRAW
         invalidate()
+    }
+
+    private fun selectDown(sx: Float, sy: Float) {
+        when (selTool) {
+            SelTool.LASSO -> selPts = arrayListOf(Point(pt[0], pt[1], 0f))
+            SelTool.RECT, SelTool.ELLIPSE -> {
+                startX = pt[0]
+                startY = pt[1]
+                selEndX = pt[0]
+                selEndY = pt[1]
+                selDragging = true
+            }
+            SelTool.POLY -> {
+                val pts = selPts
+                // Each touch places a corner; it follows the pen until the pen lifts.
+                if (pts == null) {
+                    selPts = arrayListOf(Point(pt[0], pt[1], 0f))
+                } else {
+                    // Touching the first corner closes the polygon (every point so far is a placed corner).
+                    val first = floatArrayOf(pts[0].x, pts[0].y).also { docToScreen.mapPoints(it) }
+                    if (pts.size >= 3 && hypot(first[0] - sx, first[1] - sy) < GRAB_PX) {
+                        finishSelection(Masks.fromPath(docW, docH, polyPath(pts)))
+                    } else {
+                        pts.add(Point(pt[0], pt[1], 0f))
+                    }
+                }
+            }
+            SelTool.WAND -> {
+                val src = if (fillAll) export() else layers[active].bitmap
+                val r = floodFill(src, pt[0].toInt(), pt[1].toInt(), fillTolerance)
+                if (fillAll) src.recycle()
+                if (r != null) finishSelection(Masks.place(docW, docH, r.first, r.second, r.third))
+            }
+            SelTool.RANGE -> {
+                val src = if (fillAll) export() else layers[active].bitmap
+                val m = Masks.colorRange(src, pt[0].toInt(), pt[1].toInt(), fillTolerance)
+                if (fillAll) src.recycle()
+                if (m != null) finishSelection(m)
+            }
+        }
+    }
+
+    private fun selectUp() {
+        when (selTool) {
+            SelTool.LASSO -> selPts?.takeIf { it.size >= 3 }?.let { finishSelection(Masks.fromPath(docW, docH, polyPath(it))) }
+            SelTool.RECT, SelTool.ELLIPSE -> {
+                selDragging = false
+                if (hypot(selEndX - startX, selEndY - startY) > 2) finishSelection(Masks.fromPath(docW, docH, selShapePath()))
+            }
+            else -> {}
+        }
+    }
+
+    private fun polyPath(pts: List<Point>) = Path().apply {
+        moveTo(pts[0].x, pts[0].y)
+        for (q in pts) lineTo(q.x, q.y)
+        close()
+    }
+
+    // New area combined with the current selection (new, add, subtract); then back to drawing.
+    private fun finishSelection(area: Bitmap) {
+        selMask = Masks.combine(selMask, area, selCombine)
+        selPts = null
+        mode = Mode.DRAW
+    }
+
+    fun selectAll() {
+        commitSelection()
+        selMask = Masks.full(docW, docH)
+    }
+
+    fun deselect() {
+        commitSelection()
+        selMask = null
+    }
+
+    fun invertSelection() {
+        commitSelection()
+        selMask = Masks.invert(selMask ?: return)
+    }
+
+    fun featherSelection(radius: Float) {
+        commitSelection()
+        selMask = Masks.feather(selMask ?: return, radius)
+    }
+
+    fun fillSelection() {
+        commitSelection()
+        val m = selMask ?: return
+        val l = layers[active]
+        push(Fill(l, m, 0, 0, color, false, l.lockAlpha))
+    }
+
+    // Selected pixels of the active layer (or the whole layer) to the clipboard.
+    fun copySelection(): Boolean {
+        commitSelection()
+        val l = layers[active]
+        val m = selMask
+        val r = (if (m != null) Masks.bounds(m) else Masks.contentBounds(l.bitmap)) ?: return false
+        clipboard = Masks.lift(l.bitmap, m, r) to r
+        return true
+    }
+
+    fun cutSelection() {
+        if (copySelection()) clear()
+    }
+
+    // The clipboard as a new layer above the active one, at the place it was copied from.
+    fun paste() {
+        commitSelection()
+        val (b, r) = clipboard ?: return
+        val full = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
+        Canvas(full).drawBitmap(b, r.left.toFloat(), r.top.toFloat(), null)
+        val l = Layer("Eingefügt ${++layerCount}", full, full.copy(Bitmap.Config.ARGB_8888, false))
+        restructure(layers.toMutableList().apply { add(active + 1, l) }, active + 1)
+    }
+
+    // --- Transform ---
+
+    // Lifts the selected pixels of the active layer (or all of it) so they can be moved, distorted or warped.
+    fun startTransform(kind: TransformKind) {
+        commitSelection()
+        cancelSelect()
+        val l = layers[active]
+        val m = selMask
+        val r = (if (m != null) Masks.bounds(m) else Masks.contentBounds(l.bitmap)) ?: return
+        floating = Floating(l, m, Masks.lift(l.bitmap, m, r), Placement(kind, r))
+        mode = Mode.TRANSFORM
+        invalidate()
+    }
+
+    fun flipFloating(horizontal: Boolean) {
+        floating?.place?.flip(horizontal)
+        invalidate()
+    }
+
+    // Puts floating pixels down where they are; the selection moves along.
+    fun commitSelection() {
+        val f = floating ?: return
+        floating = null
+        mode = Mode.DRAW
+        if (f.place.changed) {
+            push(Transform(f.layer, f.mask, f.place.copy()))
+            f.mask?.let { selMask = transformMask(it, f.place) }
+        }
+        f.lifted.recycle()
+        invalidate()
+    }
+
+    private fun transformMask(m: Bitmap, place: Placement): Bitmap {
+        val r = place.r
+        val cropped = Bitmap.createBitmap(m, r.left, r.top, r.width(), r.height())
+        return Bitmap.createBitmap(docW, docH, Bitmap.Config.ALPHA_8).also { place.draw(Canvas(it), cropped, bitmapPaint) }
+    }
+
+    private fun nearestHandle(sx: Float, sy: Float): Int {
+        val h = floating?.place?.handles ?: return -1
+        val s = h.copyOf()
+        docToScreen.mapPoints(s)
+        var best = -1
+        var bestD = GRAB_PX
+        for (k in s.indices step 2) {
+            val d = hypot(s[k] - sx, s[k + 1] - sy)
+            if (d < bestD) {
+                bestD = d
+                best = k / 2
+            }
+        }
+        return best
     }
 
     // The picture's color at a document point, as seen (all visible layers on the paper).
@@ -553,6 +784,8 @@ class PaintView(context: Context) : View(context) {
         picking = false
         onChange()
     }
+
+    // --- Layers ---
 
     fun addLayer() {
         val l = Layer("Ebene ${++layerCount}", Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888))
@@ -633,13 +866,15 @@ class PaintView(context: Context) : View(context) {
         onEdit()
     }
 
-    // Undo while a selection floats puts it back where it was.
+    // --- History ---
+
+    // Undo while pixels float puts them back where they were.
     fun undo() {
-        val s = selection
-        if (s != null) {
-            selection = null
+        val f = floating
+        if (f != null) {
+            floating = null
             mode = Mode.DRAW
-            s.lifted.recycle()
+            f.lifted.recycle()
             invalidate()
             return
         }
@@ -665,10 +900,10 @@ class PaintView(context: Context) : View(context) {
         onEdit()
     }
 
-    // Clearing is a history entry, so undo brings the layer back.
+    // Clears the selection of the active layer, or all of it. A history entry, so undo brings it back.
     fun clear() {
         commitSelection()
-        push(Clear(layers[active]))
+        push(Clear(layers[active], selMask))
     }
 
     fun export(): Bitmap {
@@ -687,10 +922,11 @@ class PaintView(context: Context) : View(context) {
     fun newPicture(w: Int, h: Int, paper: Int) =
         load(Project(w, h, listOf(Layer("Ebene 1", Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))), 0, 1, paper))
 
-    // Replaces the picture. Undo history starts empty; loaded pixels are each layer's base.
+    // Replaces the picture. Undo history and selection start empty; loaded pixels are each layer's base.
     fun load(p: Project) {
-        selection?.lifted?.recycle()
-        selection = null
+        floating?.lifted?.recycle()
+        floating = null
+        selPts = null
         release()
         history.clear()
         redoStack.clear()
@@ -702,12 +938,13 @@ class PaintView(context: Context) : View(context) {
         layerCount = p.layerCount
         paper = p.paper
         active = p.active
+        selMask = null
         mode = Mode.DRAW // also notifies onChange
         fit()
     }
 
     // Paper, then every visible layer with its opacity, blend mode and clipping.
-    // live = also the stroke in progress and the floating selection.
+    // live = also the stroke or gradient in progress and floating pixels.
     private fun composite(canvas: Canvas, live: Boolean) {
         canvas.drawColor(paper)
         var base: Layer? = null // bottom layer of the current clipping group
@@ -715,27 +952,31 @@ class PaintView(context: Context) : View(context) {
             if (!l.clip) base = l
             val clipTo = base.takeIf { l.clip && it != null }
             if (!l.visible || clipTo?.visible == false) continue
-            val stroke: Op? = current?.takeIf { live && !wetActive && direct == null && it.layer === l }
+            val liveOp: Op? = current?.takeIf { live && !wetActive && direct == null && it.layer === l }
                 ?: preview?.takeIf { live && it.layer === l }
-            val sel = selection?.takeIf { live && it.layer === l }
+            val fl = floating?.takeIf { live && it.layer === l }
             layerPaint.alpha = (l.opacity * 255).toInt()
             layerPaint.blendMode = l.blend
-            if (stroke == null && sel == null && clipTo == null) {
+            if (liveOp == null && fl == null && clipTo == null) {
                 canvas.drawBitmap(l.bitmap, 0f, 0f, layerPaint)
                 continue
             }
             // Offscreen layer: the eraser cuts only into this layer, and opacity/blend apply to the result.
             canvas.saveLayer(docRect, layerPaint)
-            if (sel != null) {
-                canvas.save()
-                canvas.clipOutPath(sel.path)
-                canvas.drawBitmap(l.bitmap, 0f, 0f, bitmapPaint)
-                canvas.restore()
-                canvas.drawBitmap(sel.lifted, sel.matrix, bitmapPaint)
-            } else {
-                canvas.drawBitmap(l.bitmap, 0f, 0f, bitmapPaint)
+            canvas.drawBitmap(l.bitmap, 0f, 0f, bitmapPaint)
+            if (fl != null) {
+                // Hole where the pixels were lifted, then the pixels where they float now.
+                if (fl.mask != null) {
+                    canvas.drawBitmap(fl.mask, 0f, 0f, dstOutPaint)
+                } else {
+                    canvas.save()
+                    canvas.clipRect(fl.place.r)
+                    canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                    canvas.restore()
+                }
+                fl.place.draw(canvas, fl.lifted, bitmapPaint)
             }
-            stroke?.let { render(canvas, it) }
+            liveOp?.let { render(canvas, it) }
             clipTo?.let { canvas.drawBitmap(it.bitmap, 0f, 0f, maskPaint) }
             canvas.restore()
         }
@@ -751,27 +992,6 @@ class PaintView(context: Context) : View(context) {
         canvas.drawPath(p, linePaint)
     }
 
-    private fun closeLasso(pts: List<Point>) {
-        if (pts.size < 3) return
-        val p = Path().apply {
-            moveTo(pts[0].x, pts[0].y)
-            for (q in pts) lineTo(q.x, q.y)
-            close()
-        }
-        val l = layers[active]
-        selection = Selection(l, p, lift(l, p))
-        mode = Mode.TRANSFORM
-    }
-
-    // Copy of the layer content inside the path.
-    private fun lift(l: Layer, p: Path): Bitmap =
-        Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888).also {
-            Canvas(it).apply {
-                clipPath(p)
-                drawBitmap(l.bitmap, 0f, 0f, null)
-            }
-        }
-
     // Also ends the wet stroke: a finished stroke was pushed into its layer before, so both show up in the same frame.
     // A stroke still in `current` was not finished (palm, pinch, cancel); a smudge stroke is taken out of its layer again.
     private fun release() {
@@ -781,8 +1001,9 @@ class PaintView(context: Context) : View(context) {
         current = null
         preview = null
         shaped = false
+        selDragging = false
+        if (selTool == SelTool.LASSO) selPts = null // a polygon keeps its corners between touches
         removeCallbacks(holdToShape)
-        lasso = null
         pointerId = -1
         if (wetActive) {
             wetActive = false
@@ -814,12 +1035,12 @@ class PaintView(context: Context) : View(context) {
     }
 
     // The wet layer floats above everything, so it is only exact when nothing changes how the stroke looks
-    // in the finished picture: no eraser, no stroke or layer transparency, no grain, no smudge, no blend mode,
-    // no locked transparency, no clipping, no visible layer above.
+    // in the finished picture: no eraser, no stroke or layer transparency, no grain, no smudge, no symmetry,
+    // no filled shape, no selection, no blend mode, no locked transparency, no clipping, no visible layer above.
     private fun wetExact(s: Stroke): Boolean {
         val above = layers.subList(layers.indexOf(s.layer) + 1, layers.size)
         return !s.erase && !s.lockAlpha && s.brush.opacity == 1f && s.brush.grain == 0f && s.brush.smudge == 0f &&
-            s.sym == null && !s.fill &&
+            s.sym == null && !s.fill && s.mask == null &&
             s.layer.opacity == 1f && !s.layer.clip &&
             s.layer.blend == BlendMode.SRC_OVER && above.none { it.visible }
     }
@@ -874,8 +1095,11 @@ class PaintView(context: Context) : View(context) {
 
     private fun startBrush(e: MotionEvent, i: Int, l: Layer, erase: Boolean) {
         val smudge = brush.smudge > 0f && !erase
-        // Smudge works on the layer pixels where the pen is, so it has no symmetric copies.
-        val s = Stroke(l, color, size, brush, erase, lockAlpha = l.lockAlpha, curves = curves, sym = if (smudge) null else currentSym())
+        // Smudge works on the layer pixels where the pen is, so it has no symmetric copies and ignores the selection.
+        val s = Stroke(
+            l, color, size, brush, erase, lockAlpha = l.lockAlpha, curves = curves,
+            sym = if (smudge) null else currentSym(), mask = if (smudge) null else selMask,
+        )
         current = s
         smoothP = e.getPressure(i)
         smoothV = 0f
@@ -899,11 +1123,14 @@ class PaintView(context: Context) : View(context) {
         }
     }
 
+    // Fills the connected area under the point; inside a selection only the part of it that is selected.
     private fun fillAt(x: Float, y: Float, erase: Boolean, l: Layer) {
         val src = if (fillAll) export() else l.bitmap
         val r = floodFill(src, x.toInt(), y.toInt(), fillTolerance)
         if (fillAll) src.recycle()
-        if (r != null) push(Fill(l, r.first, r.second, r.third, color, erase, l.lockAlpha))
+        if (r == null) return
+        val area = selMask?.let { Masks.intersect(r.first, r.second, r.third, it) } ?: r.first
+        push(Fill(l, area, r.second, r.third, color, erase, l.lockAlpha))
     }
 
     // Pen tilt as 0 (upright) .. 1 (flat). h = history index, -1 = current sample. Fingers report 0.
@@ -960,32 +1187,67 @@ class PaintView(context: Context) : View(context) {
         invalidate()
     }
 
+    // An op limited to a selection is drawn as plain paint into an offscreen layer, cut to the mask, and then put
+    // on the layer in one go: normally, with SRC_ATOP for locked transparency, or with DST_OUT to erase.
     private fun render(canvas: Canvas, op: Op) {
+        val mask = when (op) {
+            is Stroke -> op.mask
+            is Gradient -> op.mask
+            else -> null
+        }
+        if (mask == null) {
+            draw(canvas, op, plain = false)
+            return
+        }
+        val erase = op is Stroke && op.erase || op is Gradient && op.erase
+        val lock = op is Stroke && op.lockAlpha || op is Gradient && op.lockAlpha
+        stencilPaint.blendMode = when {
+            erase -> BlendMode.DST_OUT
+            lock -> BlendMode.SRC_ATOP
+            else -> BlendMode.SRC_OVER
+        }
+        canvas.saveLayer(null, stencilPaint)
+        draw(canvas, op, plain = true)
+        Masks.keepInside(canvas, mask)
+        canvas.restore()
+    }
+
+    // plain: ignore erase and lock (the caller applies them).
+    private fun draw(canvas: Canvas, op: Op, plain: Boolean) {
         when (op) {
-            is Clear -> canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-            is Transform -> {
-                val lifted = lift(op.layer, op.path)
-                canvas.save()
-                canvas.clipPath(op.path)
+            is Clear -> if (op.mask == null) {
                 canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-                canvas.restore()
-                canvas.drawBitmap(lifted, op.matrix, bitmapPaint)
+            } else {
+                canvas.drawBitmap(op.mask, 0f, 0f, dstOutPaint)
+            }
+            is Transform -> {
+                val r = op.place.r
+                val lifted = Masks.lift(op.layer.bitmap, op.mask, r)
+                if (op.mask != null) {
+                    canvas.drawBitmap(op.mask, 0f, 0f, dstOutPaint)
+                } else {
+                    canvas.save()
+                    canvas.clipRect(r)
+                    canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                    canvas.restore()
+                }
+                op.place.draw(canvas, lifted, bitmapPaint)
                 lifted.recycle()
             }
-            is Stroke -> strokeRenderer.drawFinished(canvas, op)
+            is Stroke -> strokeRenderer.drawFinished(canvas, if (plain) op.plainCopy() else op)
             is Fill -> {
                 opPaint.shader = null
                 opPaint.color = op.color
                 opPaint.blendMode = if (op.erase) BlendMode.DST_OUT else BlendMode.SRC_OVER
                 val atop = op.lockAlpha && !op.erase
                 if (atop) canvas.saveLayer(null, atopPaint)
-                canvas.drawBitmap(op.mask, op.left.toFloat(), op.top.toFloat(), opPaint)
+                canvas.drawBitmap(op.area, op.left.toFloat(), op.top.toFloat(), opPaint)
                 if (atop) canvas.restore()
             }
             is Gradient -> {
                 opPaint.shader = gradientShader(op.type, op.x0, op.y0, op.x1, op.y1, op.color)
-                opPaint.blendMode = if (op.erase) BlendMode.DST_OUT else BlendMode.SRC_OVER
-                val atop = op.lockAlpha && !op.erase
+                opPaint.blendMode = if (op.erase && !plain) BlendMode.DST_OUT else BlendMode.SRC_OVER
+                val atop = op.lockAlpha && !op.erase && !plain
                 if (atop) canvas.saveLayer(null, atopPaint)
                 canvas.drawPaint(opPaint)
                 if (atop) canvas.restore()
