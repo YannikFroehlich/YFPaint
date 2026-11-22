@@ -11,16 +11,22 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.text.InputType
 import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -33,6 +39,9 @@ private const val REQ_SAVE = 1
 private const val REQ_OPEN = 2
 // Autosave runs this long after the last edit, so a crash loses at most a few seconds of work.
 private const val AUTOSAVE_DELAY_MS = 2000L
+// Largest canvas: 8192 px per side (the file format's limit) and 16.7 MP (~67 MB per layer).
+private const val MAX_SIDE = 8192
+private const val MAX_PIXELS = 4096 * 4096
 
 private val COLORS = intArrayOf(
     Color.BLACK, 0xFFE53935.toInt(), 0xFF1E88E5.toInt(),
@@ -42,10 +51,24 @@ private val COLORS = intArrayOf(
 private val BLENDS = listOf(
     "Normal" to BlendMode.SRC_OVER,
     "Multiplizieren" to BlendMode.MULTIPLY,
+    "Abdunkeln" to BlendMode.DARKEN,
+    "Farbig nachbelichten" to BlendMode.COLOR_BURN,
+    "Aufhellen" to BlendMode.LIGHTEN,
     "Negativ multiplizieren" to BlendMode.SCREEN,
-    "Ineinanderkopieren" to BlendMode.OVERLAY,
+    "Farbig abwedeln" to BlendMode.COLOR_DODGE,
     "Addieren" to BlendMode.PLUS,
+    "Ineinanderkopieren" to BlendMode.OVERLAY,
+    "Weiches Licht" to BlendMode.SOFT_LIGHT,
+    "Hartes Licht" to BlendMode.HARD_LIGHT,
+    "Differenz" to BlendMode.DIFFERENCE,
+    "Ausschluss" to BlendMode.EXCLUSION,
+    "Farbton" to BlendMode.HUE,
+    "Sättigung" to BlendMode.SATURATION,
+    "Farbe" to BlendMode.COLOR,
+    "Luminanz" to BlendMode.LUMINOSITY,
 )
+
+private fun blendName(b: BlendMode) = BLENDS.firstOrNull { it.second == b }?.first ?: b.name
 
 private fun SeekBar.onChange(f: (Int) -> Unit) = setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
     override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) = f(p)
@@ -55,6 +78,8 @@ private fun SeekBar.onChange(f: (Int) -> Unit) = setOnSeekBarChangeListener(obje
 
 class MainActivity : Activity() {
     private lateinit var paintView: PaintView
+    private lateinit var layerPanel: ScrollView
+    private lateinit var layerList: LinearLayout
     private var dp = 1f
     private val autosave by lazy { File(filesDir, "autosave.yfpaint") }
     // One thread, saves run in order: an older snapshot can never overwrite a newer one.
@@ -76,10 +101,6 @@ class MainActivity : Activity() {
         paintView.color = prefs.getInt("color", paintView.color)
         paintView.size = prefs.getFloat("size", paintView.size).coerceIn(1f, 100f)
         paintView.brush = Brush.entries.find { it.name == prefs.getString("brush", null) } ?: paintView.brush
-        paintView.onEdit = {
-            paintView.removeCallbacks(autosaveSoon)
-            paintView.postDelayed(autosaveSoon, AUTOSAVE_DELAY_MS)
-        }
         val bar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
@@ -95,6 +116,7 @@ class MainActivity : Activity() {
                 .apply { marginEnd = (16 * dp).toInt() }
         }
         val eraserButton = Button(this).apply { text = "Radierer" }
+        val pipetteButton = Button(this).apply { text = "Pipette" }
         val brushButton = Button(this)
         val selectButton = Button(this)
         val layerButton = Button(this)
@@ -105,17 +127,33 @@ class MainActivity : Activity() {
                     .apply { marginEnd = (8 * dp).toInt() }
             }
         }
+        layerList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // Layer panel over the right edge of the canvas; clickable, so touches on it never reach the canvas.
+        layerPanel = ScrollView(this).apply {
+            addView(layerList)
+            setBackgroundColor(0xF2FAFAFA.toInt())
+            elevation = 8 * dp
+            isClickable = true
+            visibility = View.GONE
+        }
         fun refresh() {
             (colorChip.background as GradientDrawable).setColor(paintView.color)
             swatches.forEachIndexed { i, v -> v.alpha = if (!paintView.eraser && COLORS[i] == paintView.color) 1f else 0.3f }
             eraserButton.alpha = if (paintView.eraser) 1f else 0.5f
+            pipetteButton.alpha = if (paintView.picking) 1f else 0.5f
             brushButton.text = paintView.brush.label
             selectButton.text = if (paintView.mode == PaintView.Mode.TRANSFORM) "Fertig" else "Auswahl"
             selectButton.alpha = if (paintView.mode == PaintView.Mode.DRAW) 0.5f else 1f
             // Layers are created at first layout, after onCreate.
             layerButton.text = paintView.layers.getOrNull(paintView.active)?.name ?: "Ebene 1"
+            refreshLayers()
         }
         paintView.onChange = { refresh() }
+        paintView.onEdit = {
+            paintView.removeCallbacks(autosaveSoon)
+            paintView.postDelayed(autosaveSoon, AUTOSAVE_DELAY_MS)
+            refresh()
+        }
 
         colorChip.setOnClickListener {
             pickColor(paintView.color) { paintView.color = it; paintView.eraser = false; refresh() }
@@ -127,6 +165,9 @@ class MainActivity : Activity() {
         }
         eraserButton.setOnClickListener { paintView.eraser = !paintView.eraser; refresh() }
         bar.addView(eraserButton)
+        // Pipette: the next touch takes the color from the picture. A long finger press does the same anytime.
+        pipetteButton.setOnClickListener { paintView.picking = !paintView.picking; refresh() }
+        bar.addView(pipetteButton)
 
         brushButton.setOnClickListener { menu(brushButton, Brush.entries.map { b -> b.label to { paintView.brush = b } }) }
         bar.addView(brushButton)
@@ -142,41 +183,9 @@ class MainActivity : Activity() {
             onChange { paintView.size = it.toFloat() }
         }, LinearLayout.LayoutParams((160 * dp).toInt(), WRAP_CONTENT))
 
-        // Layer menu: layers top to bottom (tap = select), then actions on the active layer.
         layerButton.setOnClickListener {
-            val actions = ArrayList<Pair<String, () -> Unit>>()
-            for (i in paintView.layers.indices.reversed()) {
-                val l = paintView.layers[i]
-                val label = (if (i == paintView.active) "▶ " else "     ") + l.name + if (l.visible) "" else " (aus)"
-                actions += label to { paintView.active = i }
-            }
-            val l = paintView.layers[paintView.active]
-            actions += "Neue Ebene" to { paintView.addLayer() }
-            actions += "Deckkraft: ${(l.opacity * 100).roundToInt()} %" to {
-                val slider = SeekBar(this).apply {
-                    setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
-                    max = 100
-                    progress = (l.opacity * 100).roundToInt()
-                    onChange { l.opacity = it / 100f; paintView.invalidate(); paintView.onEdit() }
-                }
-                AlertDialog.Builder(this).setTitle("Deckkraft ${l.name}").setView(slider).setPositiveButton("OK", null).show()
-            }
-            actions += "Modus: ${BLENDS.first { it.second == l.blend }.first}" to {
-                AlertDialog.Builder(this)
-                    .setTitle("Modus ${l.name}")
-                    .setItems(BLENDS.map { it.first }.toTypedArray()) { _, which -> l.blend = BLENDS[which].second; paintView.invalidate(); paintView.onEdit() }
-                    .show()
-            }
-            actions += "Ein-/Ausblenden" to { paintView.toggleVisible() }
-            actions += "Ebene leeren" to { paintView.clear() }
-            if (paintView.layers.size > 1) actions += "Ebene löschen…" to {
-                AlertDialog.Builder(this)
-                    .setMessage("${l.name} löschen? Das lässt sich nicht rückgängig machen.")
-                    .setPositiveButton("Löschen") { _, _ -> paintView.deleteLayer(); refresh() }
-                    .setNegativeButton("Abbrechen", null)
-                    .show()
-            }
-            menu(layerButton, actions)
+            layerPanel.visibility = if (layerPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            refreshLayers()
         }
         bar.addView(layerButton)
 
@@ -185,15 +194,11 @@ class MainActivity : Activity() {
         button("Undo") { paintView.undo() }
         button("Redo") { paintView.redo() }
         button("Einpassen") { paintView.fit() }
+        button("Spiegeln") { paintView.flipView() }
         button("Datei") { anchor ->
             menu(anchor, listOf(
-                "Neues Bild…" to {
-                    AlertDialog.Builder(this)
-                        .setMessage("Neues Bild anfangen? Das aktuelle Bild geht verloren, wenn du es nicht als Projekt gespeichert hast.")
-                        .setPositiveButton("Neues Bild") { _, _ -> paintView.newPicture() }
-                        .setNegativeButton("Abbrechen", null)
-                        .show()
-                },
+                "Neues Bild…" to { newPictureDialog() },
+                "Papierfarbe…" to { pickColor(paintView.paper) { paintView.paper = it; paintView.onEdit() } },
                 "Projekt speichern…" to {
                     startActivityForResult(
                         Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -234,6 +239,7 @@ class MainActivity : Activity() {
             addView(FrameLayout(this@MainActivity).apply {
                 addView(paintView)
                 addView(wet.view)
+                addView(layerPanel, FrameLayout.LayoutParams((280 * dp).toInt(), MATCH_PARENT, Gravity.END))
             }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         })
 
@@ -249,6 +255,188 @@ class MainActivity : Activity() {
                 restored = true
             }
         }
+    }
+
+    // Layers top to bottom. Tap = select, eye = show/hide, ⋯ or long press = options.
+    // ponytail: rebuilds all rows and thumbnails on every change while open; recycle rows if many layers lag.
+    private fun refreshLayers() {
+        if (!::layerPanel.isInitialized || layerPanel.visibility != View.VISIBLE || paintView.docW == 0) return
+        layerList.removeAllViews()
+        layerList.addView(Button(this).apply {
+            text = "+ Neue Ebene"
+            setOnClickListener { paintView.addLayer(); paintView.onChange() }
+        })
+        for (i in paintView.layers.indices.reversed()) layerList.addView(layerRow(i))
+    }
+
+    private fun layerRow(i: Int): View {
+        val l = paintView.layers[i]
+        val tw = (64 * dp).toInt()
+        val th = (tw * paintView.docH / paintView.docW).coerceIn(1, 2 * tw)
+        val row = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            // Clipped layers are indented under their base, like in other painting apps.
+            setPadding(((if (l.clip) 28 else 8) * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+            if (i == paintView.active) setBackgroundColor(0xFFCFE3FF.toInt())
+            setOnClickListener { paintView.active = i; paintView.onChange() }
+            setOnLongClickListener { layerMenu(it, i); true }
+        }
+        row.addView(ImageView(this).apply {
+            setImageBitmap(Bitmap.createScaledBitmap(l.bitmap, tw, th, true))
+            setBackgroundColor(paintView.paper)
+            alpha = if (l.visible) 1f else 0.35f
+        }, LinearLayout.LayoutParams(tw, th))
+        val details = listOfNotNull(
+            "${(l.opacity * 100).roundToInt()} %",
+            blendName(l.blend).takeIf { l.blend != BlendMode.SRC_OVER },
+            "gesperrt".takeIf { l.lockAlpha },
+            "Schnittmaske".takeIf { l.clip },
+        ).joinToString(" · ")
+        row.addView(TextView(this).apply {
+            text = "${l.name}\n$details"
+            setPadding((8 * dp).toInt(), 0, 0, 0)
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        row.addView(Button(this).apply {
+            text = if (l.visible) "An" else "Aus"
+            minWidth = 0
+            setOnClickListener {
+                paintView.commitSelection()
+                l.visible = !l.visible
+                paintView.invalidate()
+                paintView.onEdit()
+            }
+        }, LinearLayout.LayoutParams((56 * dp).toInt(), WRAP_CONTENT))
+        row.addView(Button(this).apply {
+            text = "⋯"
+            minWidth = 0
+            setOnClickListener { layerMenu(it, i) }
+        }, LinearLayout.LayoutParams((48 * dp).toInt(), WRAP_CONTENT))
+        return row
+    }
+
+    // Options for layer i; it becomes the active layer first, since the PaintView actions work on the active one.
+    private fun layerMenu(anchor: View, i: Int) {
+        paintView.active = i
+        val l = paintView.layers[i]
+        val last = paintView.layers.lastIndex
+        menu(anchor, listOfNotNull<Pair<String, () -> Unit>>(
+            "Umbenennen…" to { rename(l) },
+            "Duplizieren" to { paintView.duplicateLayer() },
+            ("Nach oben" to { paintView.moveLayer(1) }).takeIf { i < last },
+            ("Nach unten" to { paintView.moveLayer(-1) }).takeIf { i > 0 },
+            ("Mit unterer zusammenführen" to { paintView.mergeDown() }).takeIf { i > 0 },
+            "Deckkraft: ${(l.opacity * 100).roundToInt()} %" to {
+                val slider = SeekBar(this).apply {
+                    setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
+                    max = 100
+                    progress = (l.opacity * 100).roundToInt()
+                    onChange { l.opacity = it / 100f; paintView.invalidate(); paintView.onEdit() }
+                }
+                AlertDialog.Builder(this).setTitle("Deckkraft ${l.name}").setView(slider).setPositiveButton("OK", null).show()
+            },
+            "Modus: ${blendName(l.blend)}" to {
+                AlertDialog.Builder(this)
+                    .setTitle("Modus ${l.name}")
+                    .setItems(BLENDS.map { it.first }.toTypedArray()) { _, which ->
+                        l.blend = BLENDS[which].second
+                        paintView.invalidate()
+                        paintView.onEdit()
+                    }
+                    .show()
+            },
+            (if (l.lockAlpha) "✓ " else "") + "Transparenz sperren" to { l.lockAlpha = !l.lockAlpha; paintView.onEdit() },
+            (if (l.clip) "✓ " else "") + "Schnittmaske (an Ebene darunter)" to { l.clip = !l.clip; paintView.invalidate(); paintView.onEdit() },
+            "Ebene leeren" to { paintView.clear() },
+            ("Ebene löschen" to { paintView.deleteLayer() }).takeIf { last > 0 },
+        ))
+    }
+
+    private fun rename(l: PaintView.Layer) {
+        val input = EditText(this).apply {
+            setText(l.name)
+            setSingleLine()
+            selectAll()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Ebene umbenennen")
+            .setView(padded(input))
+            .setPositiveButton("OK") { _, _ ->
+                input.text.toString().trim().takeIf { it.isNotEmpty() }?.let { l.name = it; paintView.onEdit() }
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    // Canvas size (presets or custom) and paper color. Replaces the current picture.
+    private fun newPictureDialog() {
+        val presets = listOf(
+            "Bildschirm (${paintView.width} × ${paintView.height})" to (paintView.width to paintView.height),
+            "Quadrat (2048 × 2048)" to (2048 to 2048),
+            "A4 hoch, 300 dpi (2480 × 3508)" to (2480 to 3508),
+            "A4 quer, 300 dpi (3508 × 2480)" to (3508 to 2480),
+            "Full HD (1920 × 1080)" to (1920 to 1080),
+            "4K (3840 × 2160)" to (3840 to 2160),
+        )
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(TextView(this).apply {
+            text = "Das aktuelle Bild wird ersetzt. Was nicht als Projekt gespeichert ist, geht verloren."
+        })
+        val group = RadioGroup(this)
+        presets.forEachIndexed { i, (label, _) -> group.addView(RadioButton(this).apply { id = i + 1; text = label }) }
+        val customId = presets.size + 1
+        group.addView(RadioButton(this).apply { id = customId; text = "Eigene Größe" })
+        group.check(1)
+        box.addView(group)
+        fun number(hint: String) = EditText(this).apply {
+            this.hint = hint
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setOnFocusChangeListener { _, focused -> if (focused) group.check(customId) }
+        }
+        val wIn = number("Breite")
+        val hIn = number("Höhe")
+        box.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(wIn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(TextView(this@MainActivity).apply { text = " × " })
+            addView(hIn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        })
+        var paper = paintView.paper
+        val paperButton = Button(this).apply { text = "Papierfarbe" }
+        fun showPaper() {
+            paperButton.setBackgroundColor(paper)
+            paperButton.setTextColor(if (Color.luminance(paper) > 0.5f) Color.BLACK else Color.WHITE)
+        }
+        showPaper()
+        paperButton.setOnClickListener { pickColor(paper) { paper = it; showPaper() } }
+        box.addView(paperButton)
+
+        AlertDialog.Builder(this)
+            .setTitle("Neues Bild")
+            .setView(ScrollView(this).apply { addView(padded(box)) })
+            .setPositiveButton("Erstellen") { _, _ ->
+                val (w, h) = if (group.checkedRadioButtonId == customId) {
+                    (wIn.text.toString().toIntOrNull() ?: 0) to (hIn.text.toString().toIntOrNull() ?: 0)
+                } else {
+                    presets[group.checkedRadioButtonId - 1].second
+                }
+                if (w !in 16..MAX_SIDE || h !in 16..MAX_SIDE || w.toLong() * h > MAX_PIXELS) {
+                    Toast.makeText(this, "Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                try {
+                    paintView.newPicture(w, h, paper)
+                    paintView.onEdit()
+                } catch (e: OutOfMemoryError) {
+                    Toast.makeText(this, "Nicht genug Speicher für $w × $h", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    private fun padded(v: View) = FrameLayout(this).apply {
+        setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), 0)
+        addView(v)
     }
 
     // Also save when the app leaves the screen; Android may kill it any time after onStop.
