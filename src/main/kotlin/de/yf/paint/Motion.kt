@@ -47,8 +47,9 @@ object Motion {
         }
     }
 
-    // Children of a container fade and grow in or shrink away, and the others slide to their new places, all at
-    // the same time. CHANGING is on too, so a child that changes size moves its siblings smoothly; keep the size of
+    // Children of a container fade and grow in or shrink away, and the others slide to their new places. A new child
+    // waits a moment until the others made room, and the others close a gap once the leaving child mostly faded,
+    // so they don't overlap. CHANGING is on too, so a child that changes size moves its siblings smoothly; keep the size of
     // children whose text changes often fixed (MATCH_PARENT), or every change starts an animation.
     fun smoothLayout() = LayoutTransition().apply {
         enableTransitionType(LayoutTransition.CHANGING)
@@ -60,6 +61,8 @@ object Motion {
             setStartDelay(t, 0)
             setInterpolator(t, EASE)
         }
+        setStartDelay(LayoutTransition.APPEARING, 100)
+        setStartDelay(LayoutTransition.CHANGE_DISAPPEARING, 80)
         setAnimator(LayoutTransition.APPEARING, ObjectAnimator.ofPropertyValuesHolder(
             null as Any?,
             PropertyValuesHolder.ofFloat(View.SCALE_X, 0.5f, 1f),
@@ -114,6 +117,22 @@ fun View.reveal(show: Boolean) {
         animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(Motion.ENTER_MS).setInterpolator(Spring())
     } else if (visibility == View.VISIBLE) {
         animate().alpha(0f).scaleX(0.96f).scaleY(0.96f).setDuration(Motion.EXIT_MS).setInterpolator(Motion.EXIT)
+            .withEndAction { visibility = View.GONE }
+    }
+}
+
+// Slides a side panel in from the end of the screen with a spring, or out again (then GONE). distance: how far it
+// travels, its width plus the margin to the edge.
+fun View.slideFromEnd(show: Boolean, distance: Float) {
+    if (show) {
+        if (visibility != View.VISIBLE) {
+            visibility = View.VISIBLE
+            translationX = distance
+            alpha = 0f
+        }
+        animate().translationX(0f).alpha(1f).setDuration(Motion.ENTER_MS).setInterpolator(Spring())
+    } else if (visibility == View.VISIBLE) {
+        animate().translationX(distance).alpha(0f).setDuration(Motion.EXIT_MS + 60).setInterpolator(Motion.EXIT)
             .withEndAction { visibility = View.GONE }
     }
 }

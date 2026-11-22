@@ -202,6 +202,8 @@ class MainActivity : Activity() {
     private lateinit var paintView: PaintView
     private lateinit var layerPanel: ScrollView
     private lateinit var layerList: LinearLayout
+    // The layer panel is open (or opening); while it slides out it is still visible but no longer open.
+    private var layersOpen = false
     private var dp = 1f
     // UI colors from res/values(-night)/colors.xml, read on use, so the toolbars follow the dark mode setting.
     // One accent: the current tool or mode and main actions.
@@ -381,7 +383,6 @@ class MainActivity : Activity() {
     // Toolbars, rail and layer panel over the canvas. Called again when dark mode changes: the picture view, the
     // wet layer and the reference picture are kept and moved into the new layout.
     private fun buildUi() {
-        val panelOpen = ::layerPanel.isInitialized && layerPanel.visibility == View.VISIBLE
         builtNight = night()
         window.setBackgroundDrawable(ColorDrawable(BG))
         window.statusBarColor = BG
@@ -438,6 +439,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             val p = (6 * dp).toInt()
             setPadding(p, p, p, p)
+            layoutTransition = Motion.smoothLayout()
         }
         // Layer panel: a card over the right edge of the canvas; clickable, so touches on it never reach the canvas.
         layerPanel = ScrollView(this).apply {
@@ -447,7 +449,7 @@ class MainActivity : Activity() {
             elevation = 8 * dp
             isClickable = true
             isVerticalScrollBarEnabled = false
-            visibility = if (panelOpen) View.VISIBLE else View.GONE
+            visibility = if (layersOpen) View.VISIBLE else View.GONE
         }
         val sizeLabel = uiText("${paintView.size.toInt()}", 13f, TEXT, medium = true).apply { gravity = Gravity.CENTER }
         val sizeBar = SeekBar(this).apply {
@@ -530,7 +532,7 @@ class MainActivity : Activity() {
             // Layers are created at first layout, after onCreate.
             layerButton.contentDescription = "Ebenen: " + (pv.layers.getOrNull(pv.active)?.name ?: "Ebene 1") +
                 if (pv.editMask && pv.layers.getOrNull(pv.active)?.mask != null) " (Maske)" else ""
-            setActive(layerButton, if (layerPanel.visibility == View.VISIBLE) 1 else 0)
+            setActive(layerButton, if (layersOpen) 1 else 0)
             refreshLayers()
         }
         paintView.onChange = { refresh() }
@@ -600,7 +602,8 @@ class MainActivity : Activity() {
         }
         imageButton.setOnClickListener { imageMenu(imageButton) }
         layerButton.setOnClickListener {
-            layerPanel.visibility = if (layerPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            layersOpen = !layersOpen
+            layerPanel.slideFromEnd(layersOpen, (288 + 16) * dp)
             refresh()
         }
         // Long press: slider through all undo steps.
@@ -1003,31 +1006,58 @@ class MainActivity : Activity() {
     }
 
     // Layers top to bottom. Tap = select, eye = show/hide, ⋯ or long press = options.
-    // ponytail: rebuilds all rows and thumbnails on every change while open; recycle rows if many layers lag.
+    // Every layer keeps its row (layerRows), so the list's layout transition animates rows that come and go, and
+    // rows that move: they are put in order with bringChildToFront, which the transition sees as a layout change
+    // (CHANGING, the rows slide) instead of a removal and an addition.
+    // ponytail: refills all rows and thumbnails on every change while open; refill only changed rows if many layers lag.
+    private val layerRows = HashMap<PaintView.Layer, LinearLayout>()
+
     private fun refreshLayers() {
-        if (!::layerPanel.isInitialized || layerPanel.visibility != View.VISIBLE || paintView.docW == 0) return
-        layerList.removeAllViews()
-        layerList.addView(LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((10 * dp).toInt(), 0, 0, (4 * dp).toInt())
-            addView(uiText("Ebenen", 14f, TEXT, medium = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(iconButton(R.drawable.ic_plus, "Neue Ebene", 36) { paintView.addLayer(); paintView.onChange() })
-        })
-        for (i in paintView.layers.indices.reversed()) layerList.addView(layerRow(i))
+        if (!::layerPanel.isInitialized || !layersOpen || paintView.docW == 0) return
+        // A new list (first opening, or the UI was built again): fill it without animating every row in.
+        val transition = layerList.layoutTransition
+        if (layerList.childCount == 0) {
+            layerRows.clear()
+            layerList.layoutTransition = null
+            layerList.addView(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((10 * dp).toInt(), 0, 0, (4 * dp).toInt())
+                addView(uiText("Ebenen", 14f, TEXT, medium = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(iconButton(R.drawable.ic_plus, "Neue Ebene", 36) { paintView.addLayer(); paintView.onChange() })
+            })
+        }
+        val layers = paintView.layers
+        layerRows.keys.filter { it !in layers }.forEach { layerList.removeView(layerRows.remove(it)) }
+        val rows = layers.indices.reversed().mapIndexed { k, i ->
+            layerRows.getOrPut(layers[i]) {
+                LinearLayout(this).also { layerList.addView(it, minOf(k + 1, layerList.childCount)) }
+            }.also { fillLayerRow(it, i) }
+        }
+        if ((1 until layerList.childCount).map { layerList.getChildAt(it) } != rows) rows.forEach { layerList.bringChildToFront(it) }
+        layerList.layoutTransition = transition
     }
 
-    private fun layerRow(i: Int): View {
+    private fun fillLayerRow(row: LinearLayout, i: Int) {
         val l = paintView.layers[i]
         val tw = (48 * dp).toInt()
         val th = (tw * paintView.docH / paintView.docW).coerceIn(1, 2 * tw)
-        val row = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((6 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt())
-            if (i == paintView.active) background = rounded(RAISED, 10f)
-            foreground = highlight(10f)
-            setOnClickListener { paintView.active = i; paintView.onChange() }
-            setOnLongClickListener { layerMenu(it, i); true }
+        row.removeAllViews()
+        val bg = row.background as? GradientDrawable ?: rounded(Color.TRANSPARENT, 10f).also {
+            row.background = it
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding((6 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt())
+            row.foreground = highlight(10f)
         }
+        // The active layer's row is raised; a change fades (tag = whether it was active).
+        val active = i == paintView.active
+        if (row.tag != active) {
+            val clear = RAISED and 0xFFFFFF
+            if (row.tag == null) bg.setColor(if (active) RAISED else clear)
+            else Motion.fadeColor(if (active) clear else RAISED, if (active) RAISED else clear) { bg.setColor(it) }
+            row.tag = active
+        }
+        row.setOnClickListener { paintView.active = i; paintView.onChange() }
+        row.setOnLongClickListener { layerMenu(it, i); true }
         // Clipped layers are indented under their base with an arrow, like in other painting apps.
         if (l.clip) row.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_clip)
@@ -1074,7 +1104,6 @@ class MainActivity : Activity() {
         row.addView(iconButton(R.drawable.ic_more, "Optionen für ${l.name}", 36) { layerMenu(it, i) }.apply {
             imageTintList = ColorStateList.valueOf(MUTED)
         })
-        return row
     }
 
     // Options for layer i; it becomes the active layer first, since the PaintView actions work on the active one.
