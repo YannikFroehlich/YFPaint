@@ -8,9 +8,11 @@ import android.animation.PropertyValuesHolder
 import android.animation.StateListAnimator
 import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.ColorFilter
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.graphics.RectF
@@ -172,6 +174,55 @@ class Pop(private val pivot: PointF? = null) : Visibility() {
             interpolator = Motion.EXIT
         }
     }
+}
+
+// A picture flying from its gallery card to its place on the canvas (an overlay drawable, f = 0..1 and beyond for
+// the spring). At the start it looks like the card: the bitmap cropped to the card's rounded rect (like
+// CENTER_CROP); on the way the crop opens up and the corners straighten until the whole picture fills target.
+class Flyer(private val bmp: Bitmap, private val card: RectF, private val radius: Float, private val target: RectF) : Drawable() {
+    var f = 0f
+        set(v) {
+            field = v
+            invalidateSelf()
+        }
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val start = RectF() // the whole bitmap, scaled to cover the card
+    private val img = RectF()
+    private val clip = RectF()
+    private val path = Path()
+
+    init {
+        val s = maxOf(card.width() / bmp.width, card.height() / bmp.height)
+        start.set(card.centerX() - bmp.width * s / 2, card.centerY() - bmp.height * s / 2,
+            card.centerX() + bmp.width * s / 2, card.centerY() + bmp.height * s / 2)
+    }
+
+    private fun blend(a: RectF, b: RectF, out: RectF) = out.set(
+        a.left + (b.left - a.left) * f, a.top + (b.top - a.top) * f,
+        a.right + (b.right - a.right) * f, a.bottom + (b.bottom - a.bottom) * f,
+    )
+
+    override fun draw(canvas: Canvas) {
+        blend(start, target, img)
+        blend(card, target, clip)
+        val r = radius * (1 - f).coerceIn(0f, 1f)
+        path.reset()
+        path.addRoundRect(clip, r, r, Path.Direction.CW)
+        canvas.save()
+        canvas.clipPath(path)
+        canvas.drawBitmap(bmp, null, img, paint)
+        canvas.restore()
+    }
+
+    override fun setAlpha(alpha: Int) {
+        paint.alpha = alpha
+        invalidateSelf()
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {}
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity() = PixelFormat.TRANSLUCENT
 }
 
 // The accent behind the selected child of a row (the current tool, the chosen segment). It slides to the next one
