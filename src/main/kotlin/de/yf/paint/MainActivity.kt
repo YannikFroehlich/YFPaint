@@ -33,6 +33,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.text.Editable
 import android.text.InputType
@@ -45,6 +47,7 @@ import android.view.MotionEvent
 import android.util.Log
 import android.view.Gravity
 import android.view.View
+import android.view.PixelCopy
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -379,9 +382,40 @@ class MainActivity : Activity() {
     }
 
     // Dark mode switched (system setting or the gallery's design menu): same picture and undo history, new toolbars.
+    // A dark mode switch builds the UI again. The old look lies over the new one as a picture and fades out, so the
+    // colors blend instead of jumping. The picture is a PixelCopy of the window as shown (a software draw of the views
+    // fails on the hardware-only canvas overlay); the rebuild waits for it, a frame at most.
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (night() != builtNight) buildUi()
+        if (night() == builtNight) return
+        val decor = window.decorView
+        if (decor.width == 0 || !ValueAnimator.areAnimatorsEnabled()) return buildUi()
+        val old = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
+        PixelCopy.request(window, old, { result ->
+            // A second switch before the copy came back was built already.
+            if (night() == builtNight) return@request old.recycle()
+            buildUi()
+            if (result != PixelCopy.SUCCESS) return@request old.recycle()
+            fadeOut(old)
+        }, Handler(Looper.getMainLooper()))
+    }
+
+    private fun fadeOut(old: Bitmap) {
+        val decor = window.decorView
+        val shot = BitmapDrawable(resources, old).apply { setBounds(0, 0, old.width, old.height) }
+        decor.overlay.add(shot)
+        ValueAnimator.ofInt(255, 0).apply {
+            duration = 350
+            interpolator = Motion.EASE
+            addUpdateListener { shot.alpha = it.animatedValue as Int }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(a: Animator) {
+                    decor.overlay.remove(shot)
+                    old.recycle()
+                }
+            })
+            start()
+        }
     }
 
     // Toolbars, rail and layer panel over the canvas. Called again when dark mode changes: the picture view, the
@@ -543,6 +577,7 @@ class MainActivity : Activity() {
         // Three-finger drag: up = bigger, down = smaller (double or half every 150 dp); right = more opaque, left = less
         // (100 % over 400 dp). Measured from the values when the gesture started.
         var adjustFrom: Pair<Float, Float>? = null
+        paintView.onStep = { note(it) }
         paintView.onAdjust = { axis, delta ->
             val pv = paintView
             val (size0, opacity0) = adjustFrom ?: (pv.size to pv.opacity).also { adjustFrom = it }
@@ -966,7 +1001,12 @@ class MainActivity : Activity() {
     private fun note(text: String, long: Boolean = false) {
         if (isFinishing || isDestroyed) return
         window.decorView.removeCallbacks(hideNote)
-        hideNote.run()
+        // One already showing just takes the new text (quick undos would otherwise flicker in and out).
+        (noteView as? ViewGroup)?.let {
+            (it.getChildAt(0) as TextView).text = text
+            window.decorView.postDelayed(hideNote, if (long) 3500 else 2000)
+            return
+        }
         val pad = (12 * dp).toInt() // room for the shadow
         val v = FrameLayout(this).apply {
             setPadding(pad, pad, pad, pad)
