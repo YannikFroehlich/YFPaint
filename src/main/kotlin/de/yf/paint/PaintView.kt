@@ -49,6 +49,11 @@ private const val FLING_MIN_SPEED = 0.3f
 private const val FLING_MAX_GAP_MS = 50L
 // A finger tap (2 fingers = undo, 3 = redo) is shorter than this and does not move.
 private const val TAP_MS = 250L
+// Three-finger drag (size up/down, opacity left/right): a direction counts once it is this many times the other
+// (1.7 = within about 30° of the axis), and the other one may still take over until the drag is this many touch
+// slops long. Tuned by feel.
+private const val ADJUST_LEAD = 1.7f
+private const val ADJUST_SWITCH_SLOPS = 12
 // Undo replays at most this many ops of a layer, starting from the newest checkpoint.
 private const val CHECKPOINT_EVERY = 25
 // ponytail: checkpoints are full-size bitmap copies (~18 MB each); fewer per layer = less memory, slower deep undo.
@@ -343,11 +348,14 @@ class PaintView(context: Context) : View(context) {
     private val screenToDoc = Matrix()
     private val pt = FloatArray(2)
     private var navIds: List<Int>? = null
-    // Three-finger adjust (onAdjust): three fingers were down in this touch; the gesture runs; its axis
-    // (0 = not decided, 1 = vertical, 2 = horizontal); where the fingers' center started.
+    // Three-finger adjust (onAdjust): three fingers were down in this touch; its axis (0 = not decided,
+    // 1 = vertical, 2 = horizontal); the drag so far (adjDx/adjDy); the fingers it is measured with (null = measure
+    // again from the next three) and where their center would have been without the drag (adjX/adjY).
     private var threeSeen = false
-    private var adjusting = false
     private var adjAxis = 0
+    private var adjDx = 0f
+    private var adjDy = 0f
+    private var adjIds: List<Int>? = null
     private var adjX = 0f
     private var adjY = 0f
     private var lastFx = 0f
@@ -917,6 +925,22 @@ class PaintView(context: Context) : View(context) {
         }
     }
 
+    // Three-finger axis: past 3 slops, the direction that leads by ADJUST_LEAD; a diagonal drag waits until 8 slops,
+    // then the larger one wins. A hand rarely starts straight, so until ADJUST_SWITCH_SLOPS a clear lead of the other
+    // direction still switches (the first value goes back to where it started).
+    private fun adjustAxis() {
+        val ax = abs(adjDx)
+        val ay = abs(adjDy)
+        val dist = hypot(adjDx, adjDy)
+        var lead = if (ay > ADJUST_LEAD * ax) 1 else if (ax > ADJUST_LEAD * ay) 2 else 0
+        if (adjAxis == 0 && lead == 0 && dist > 8 * slop) lead = if (ay > ax) 1 else 2
+        if (dist > 3 * slop && lead != 0 && lead != adjAxis && (adjAxis == 0 || dist < ADJUST_SWITCH_SLOPS * slop)) {
+            if (adjAxis != 0) onAdjust(adjAxis, 0f)
+            adjAxis = lead
+        }
+        if (adjAxis == 1) onAdjust(1, adjDy) else if (adjAxis == 2) onAdjust(2, adjDx)
+    }
+
     // Two fingers: pan/zoom/rotate the view, or move/scale/rotate floating pixels in free transform.
     // Three fingers take over the whole touch (threeSeen) for onAdjust instead, so lifting them unevenly doesn't pan.
     // Blocked while a pen action runs, so a resting palm cannot move anything.
@@ -924,10 +948,11 @@ class PaintView(context: Context) : View(context) {
         val f = (0 until e.pointerCount).filter { e.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER }
         val a0 = e.actionMasked
         if (a0 == MotionEvent.ACTION_DOWN) threeSeen = false
-        // Any finger lifting (or a fourth landing) ends the adjust gesture.
-        if (adjusting && (a0 == MotionEvent.ACTION_POINTER_UP || a0 == MotionEvent.ACTION_UP || a0 == MotionEvent.ACTION_CANCEL || f.size != 3)) {
-            adjusting = false
+        // The adjust gesture ends only with the touch. A finger that skips while the hand slides (or a palm as a
+        // fourth) just pauses it; the next three fingers carry on where it was.
+        if (threeSeen && (a0 == MotionEvent.ACTION_UP || a0 == MotionEvent.ACTION_CANCEL)) {
             if (adjAxis != 0) onAdjust(0, 0f)
+            adjAxis = 0
         }
         if (f.size < 2 || a0 == MotionEvent.ACTION_CANCEL || (activePen && pointerId != -1)) {
             endNav(false)
@@ -935,20 +960,29 @@ class PaintView(context: Context) : View(context) {
         }
         if (f.size == 3 && !threeSeen) {
             threeSeen = true
-            adjusting = true
             adjAxis = 0
-            adjX = f.map { e.getX(it) }.average().toFloat()
-            adjY = f.map { e.getY(it) }.average().toFloat()
+            adjDx = 0f
+            adjDy = 0f
+            adjIds = null
         }
         if (threeSeen) {
             endNav(false)
-            if (adjusting && a0 == MotionEvent.ACTION_MOVE) {
-                val dx = f.map { e.getX(it) }.average().toFloat() - adjX
-                val dy = f.map { e.getY(it) }.average().toFloat() - adjY
-                // The direction is decided once, after the fingers moved clearly; then only that axis counts.
-                if (adjAxis == 0 && hypot(dx, dy) > 3 * slop) adjAxis = if (abs(dy) > abs(dx)) 1 else 2
-                if (adjAxis == 1) onAdjust(1, dy) else if (adjAxis == 2) onAdjust(2, dx)
+            if (f.size != 3 || a0 == MotionEvent.ACTION_POINTER_UP) {
+                adjIds = null
+                return true
             }
+            val cx = f.map { e.getX(it) }.average().toFloat()
+            val cy = f.map { e.getY(it) }.average().toFloat()
+            // Other fingers (or the same ids on new fingers, after a lift): their center differs, so measure from it.
+            val ids = f.map { e.getPointerId(it) }
+            if (ids != adjIds || a0 == MotionEvent.ACTION_POINTER_DOWN) {
+                adjIds = ids
+                adjX = cx - adjDx
+                adjY = cy - adjDy
+            }
+            adjDx = cx - adjX
+            adjDy = cy - adjY
+            if (a0 == MotionEvent.ACTION_MOVE) adjustAxis()
             return true
         }
         // One of the two fingers lifts: the gesture ends here, before the other one lifts too (which comes a few

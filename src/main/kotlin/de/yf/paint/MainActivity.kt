@@ -6,6 +6,7 @@ import android.app.Dialog
 import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
@@ -16,8 +17,10 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BlendMode
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.graphics.Typeface
@@ -48,6 +51,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.PixelCopy
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -74,6 +78,7 @@ import java.io.File
 import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.pow
@@ -204,6 +209,77 @@ private fun SeekBar.onChange(f: (Int) -> Unit) = setOnSeekBarChangeListener(obje
     override fun onStartTrackingTouch(sb: SeekBar) {}
     override fun onStopTrackingTouch(sb: SeekBar) {}
 })
+
+// Size or opacity in the rail: a round button like the color chip that shows its value inside (level 0..1: size as
+// a dot that grows, opacity as a pie slice). Dragging up or down on it changes the value (onDrag: px moved down since
+// the drag began, null = let go); a tap without dragging clicks it.
+private class Dial(
+    context: Context, private val pie: Boolean, private val ring: Int, ink: Int, private val track: Int,
+    private val onDrag: (Float?) -> Unit,
+) : View(context) {
+    var level = 0f
+        set(v) {
+            if (field != v) invalidate()
+            field = v
+        }
+    // Color of the dot or slice (opacity: the current color).
+    var ink = ink
+        set(v) {
+            if (field != v) invalidate()
+            field = v
+        }
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private var downY = 0f
+    private var dragging = false
+
+    override fun onDraw(c: Canvas) {
+        val d = resources.displayMetrics.density
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = minOf(cx, cy) - d / 2
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = d
+        paint.color = ring
+        c.drawCircle(cx, cy, r, paint)
+        paint.style = Paint.Style.FILL
+        val inner = r - 4 * d
+        if (pie) {
+            paint.color = track
+            c.drawCircle(cx, cy, inner, paint)
+            paint.color = ink
+            c.drawArc(cx - inner, cy - inner, cx + inner, cy + inner, -90f, 360f * level, true, paint)
+        } else {
+            paint.color = ink
+            c.drawCircle(cx, cy, maxOf(1.5f * d, inner * level), paint)
+        }
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downY = e.rawY
+                dragging = false
+                isPressed = true
+                // The rail scrolls when the window is short; this drag belongs to the dial.
+                parent.requestDisallowInterceptTouchEvent(true)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                // Measured from where the drag began, so the value doesn't jump by the slop.
+                if (!dragging && abs(e.rawY - downY) > slop) {
+                    dragging = true
+                    downY = e.rawY
+                }
+                if (dragging) onDrag(e.rawY - downY)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                isPressed = false
+                if (dragging) onDrag(null) else if (e.actionMasked == MotionEvent.ACTION_UP) performClick()
+            }
+        }
+        return true
+    }
+}
 
 class MainActivity : Activity() {
     private lateinit var paintView: PaintView
@@ -429,7 +505,7 @@ class MainActivity : Activity() {
         // decorView (not window.insetsController, which throws before setContentView created the decor).
         window.decorView.windowInsetsController?.setSystemBarsAppearance(if (builtNight) 0 else lightBars, lightBars)
         // Floating toolbars over the canvas: picture (left), drawing tools (middle), history, view and layers (right),
-        // and a rail with color, palette and size along the left edge.
+        // and a rail with color, palette, size and opacity along the left edge.
         val colorChip = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -489,25 +565,31 @@ class MainActivity : Activity() {
             isVerticalScrollBarEnabled = false
             visibility = if (layersOpen) View.VISIBLE else View.GONE
         }
-        val sizeLabel = uiText("${paintView.size.toInt()}", 13f, TEXT, medium = true).apply { gravity = Gravity.CENTER }
-        val sizeBar = SeekBar(this).apply {
-            min = 1
-            max = MAX_SIZE
-            progress = paintView.size.toInt()
-            rotation = 270f
-            progressTintList = ColorStateList.valueOf(ACCENT)
-            thumbTintList = ColorStateList.valueOf(ACCENT)
-            progressBackgroundTintList = ColorStateList.valueOf(BORDER)
-            contentDescription = "Pinselgröße"
-            onChange { paintView.size = it.toFloat(); sizeLabel.text = "$it" }
+        // Size and opacity: round dials under the palette, the number below each. Dragging up on one = more; it goes
+        // through onAdjust like the three-finger drag, at twice the speed. Tap on opacity = back to 100 %.
+        fun dial(pie: Boolean, tip: String, axis: Int, sign: Float) = Dial(this, pie, BORDER, TEXT, BORDER) { dy ->
+            paintView.onAdjust(if (dy == null) 0 else axis, sign * 2 * (dy ?: 0f))
+        }.apply {
+            foreground = highlight(20f)
+            springy()
+            tooltipText = tip
         }
-        // Opacity below the size, only while it is under 100 %. Tap = back to 100 %.
-        val opacityLabel = uiText("", 11f, MUTED, medium = true).apply {
+        val sizeDial = dial(false, "Größe (nach oben oder unten ziehen)", 1, 1f)
+        sizeDial.setOnClickListener { note("Größe: nach oben oder unten ziehen") }
+        val opacityDial = dial(true, "Deckkraft (ziehen, antippen = 100 %)", 2, -1f)
+        opacityDial.setOnClickListener {
+            if (paintView.opacity < 1f) {
+                paintView.opacity = 1f
+                paintView.onChange()
+            } else note("Deckkraft: nach oben oder unten ziehen")
+        }
+        fun dialLabel() = uiText("", 11f, MUTED, medium = true).apply {
             gravity = Gravity.CENTER
-            setPadding(0, (6 * dp).toInt(), 0, (2 * dp).toInt())
-            tooltipText = "Deckkraft (antippen = 100 %)"
-            setOnClickListener { paintView.opacity = 1f; paintView.onChange() }
+            setSingleLine()
+            setPadding(0, (2 * dp).toInt(), 0, (6 * dp).toInt())
         }
+        val sizeLabel = dialLabel()
+        val opacityLabel = dialLabel()
         // Shows size or opacity while three fingers change it.
         hud = uiText("", 15f, TEXT, medium = true).apply {
             background = rounded(SURFACE, 12f, BORDER)
@@ -520,11 +602,17 @@ class MainActivity : Activity() {
         fun refresh() {
             val pv = paintView
             followBrush()
-            pv.size.roundToInt().let { if (sizeBar.progress != it) sizeBar.progress = it }
+            // The dot grows with the logarithm of the size, so small brushes still differ visibly.
+            val px = pv.size.roundToInt()
+            sizeDial.level = ln(pv.size.coerceAtLeast(1f)) / ln(MAX_SIZE.toFloat())
+            sizeLabel.text = "$px px"
+            sizeDial.contentDescription = "Pinselgröße $px px, nach oben oder unten ziehen"
             val pct = (pv.opacity * 100).roundToInt()
+            opacityDial.level = pv.opacity
+            // The slice in the current color, so it doesn't look like the size dot; the eraser has none.
+            opacityDial.ink = if (pv.eraser) TEXT else pv.color or 0xFF000000.toInt()
             opacityLabel.text = "$pct %"
-            opacityLabel.contentDescription = "Deckkraft $pct %, antippen für 100 %"
-            opacityLabel.visibility = if (pct < 100) View.VISIBLE else View.GONE
+            opacityDial.contentDescription = "Deckkraft $pct %, nach oben oder unten ziehen, antippen für 100 %"
             refreshRecent()
             (colorChip.background as GradientDrawable).setColor(pv.color)
             for (k in 0 until swatchBar.childCount) {
@@ -748,8 +836,8 @@ class MainActivity : Activity() {
             isHorizontalScrollBarEnabled = false
             addView(topRow)
         }
-        // Color, recent colors, palette, size. The card scrolls if the window is too short for it. Its column
-        // animates changes (a new recent color, the opacity label coming and going).
+        // Color, recent colors, palette, size and opacity. The card scrolls if the window is too short for it. Its
+        // column animates changes (a new recent color).
         val rail = object : ScrollView(this) {
             override fun shouldDelayChildPressedState() = canScrollVertically(1) || canScrollVertically(-1)
         }.apply {
@@ -769,14 +857,11 @@ class MainActivity : Activity() {
                 addView(recentDivider)
                 addView(swatchBar)
                 addView(divider(vertical = true))
-                // Full width, so a new number doesn't change their size (which the layout transition would animate).
+                // Labels full width, so a new number doesn't change their size (which the layout transition would animate).
+                addView(sizeDial, LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()))
                 addView(sizeLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-                addView(uiText("px", 11f, MUTED))
+                addView(opacityDial, LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()))
                 addView(opacityLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-                // A SeekBar stood upright: laid out 160 × 40 dp, centered in a 40 × 160 dp box, rotated about its center.
-                addView(FrameLayout(this@MainActivity).apply {
-                    addView(sizeBar, FrameLayout.LayoutParams((160 * dp).toInt(), (40 * dp).toInt(), Gravity.CENTER))
-                }, LinearLayout.LayoutParams((40 * dp).toInt(), (160 * dp).toInt()))
             })
         }
 
