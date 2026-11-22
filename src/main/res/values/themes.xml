@@ -1,7 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Dark graphite theme; dialogs and popup menus follow it with rounded cards. -->
-    <style name="YF" parent="@android:style/Theme.Material.NoActionBar">
+    <!-- Light and dark only differ in the platform parents (values-night/themes.xml) and the colors. -->
+    <style name="YF.Base" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+    <style name="YF.DialogBase" parent="@android:style/Theme.Material.Light.Dialog.Alert" />
+    <style name="YF.PopupBase" parent="@android:style/Widget.Material.Light.PopupMenu" />
+
+    <!-- Dialogs and popup menus follow the theme with rounded cards. -->
+    <style name="YF" parent="YF.Base">
         <item name="android:windowBackground">@color/bg</item>
         <item name="android:colorBackground">@color/surface</item>
         <item name="android:colorPrimary">@color/surface</item>
@@ -15,7 +23,7 @@
         <item name="android:alertDialogTheme">@style/YF.Dialog</item>
         <item name="android:popupMenuStyle">@style/YF.Popup</item>
     </style>
-    <style name="YF.Dialog" parent="@android:style/Theme.Material.Dialog.Alert">
+    <style name="YF.Dialog" parent="YF.DialogBase">
         <item name="android:windowBackground">@drawable/dialog_bg</item>
         <item name="android:colorBackground">@color/surface</item>
         <item name="android:colorAccent">@color/accent</item>
@@ -23,7 +31,7 @@
         <item name="android:textColorPrimary">@color/text</item>
         <item name="android:textColorSecondary">@color/muted</item>
     </style>
-    <style name="YF.Popup" parent="@android:style/Widget.Material.PopupMenu">
+    <style name="YF.Popup" parent="YF.PopupBase">
         <item name="android:popupBackground">@drawable/popup_bg</item>
     </style>
 </resources>
