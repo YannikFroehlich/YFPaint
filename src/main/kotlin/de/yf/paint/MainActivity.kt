@@ -16,7 +16,9 @@ import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
@@ -28,6 +30,7 @@ import android.text.InputType
 import android.text.SpannableString
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.view.MotionEvent
 import android.util.Log
@@ -182,6 +185,7 @@ class MainActivity : Activity() {
     private val MUTED get() = getColor(R.color.muted)
     private val ACCENT get() = getColor(R.color.accent)
     private val ON_ACCENT get() = getColor(R.color.on_accent)
+    private val DANGER get() = getColor(R.color.danger)
     private fun night() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     // Dark mode the toolbars were built for; onConfigurationChanged rebuilds them when it changes.
     private var builtNight = false
@@ -502,6 +506,18 @@ class MainActivity : Activity() {
                 "Exportieren…" to { exportMenu(anchor) },
                 "Galerie sichern (ZIP)…" to { requestBackup() },
                 "Galerie wiederherstellen…" to { requestRestore() },
+            ), icons = listOf(
+                menuIcon(R.drawable.ic_pencil),
+                menuIcon(R.drawable.ic_file_plus),
+                menuIcon(R.drawable.ic_folder),
+                menuIcon(R.drawable.ic_history),
+                // The paper color itself, as a small square the size of the line icons.
+                InsetDrawable(rounded(paintView.paper, 4f, MUTED).apply { setSize((16 * dp).toInt(), (16 * dp).toInt()) }, (2 * dp).toInt()),
+                menuIcon(R.drawable.ic_image_plus),
+                menuIcon(R.drawable.ic_camera),
+                menuIcon(R.drawable.ic_upload),
+                menuIcon(R.drawable.ic_archive),
+                menuIcon(R.drawable.ic_archive_restore),
             ))
         }
         refresh()
@@ -1923,7 +1939,7 @@ class MainActivity : Activity() {
                     menu(anchor, listOf(
                         "Galerie sichern (ZIP)…" to { dialog.dismiss(); requestBackup() },
                         "Galerie wiederherstellen…" to { dialog.dismiss(); requestRestore() },
-                    ))
+                    ), icons = listOf(menuIcon(R.drawable.ic_archive), menuIcon(R.drawable.ic_archive_restore)))
                 }.apply {
                     background = rounded(Color.TRANSPARENT, 10f, BORDER)
                     layoutParams = (layoutParams as LinearLayout.LayoutParams).apply { marginStart = (8 * dp).toInt(); marginEnd = 0 }
@@ -2013,7 +2029,7 @@ class MainActivity : Activity() {
                 runOnUiThread { gallery() }
             }
         },
-        "Löschen" to {
+        danger("Löschen") to {
             if (id == currentId) {
                 Toast.makeText(this@MainActivity, "Das geöffnete Bild lässt sich nicht löschen. Erst ein anderes öffnen.", Toast.LENGTH_LONG).show()
             } else {
@@ -2034,6 +2050,11 @@ class MainActivity : Activity() {
                     .show()
             }
         },
+    ), icons = listOf(
+        menuIcon(R.drawable.ic_pencil),
+        menuIcon(R.drawable.ic_history),
+        menuIcon(R.drawable.ic_copy),
+        menuIcon(R.drawable.ic_trash, DANGER),
     ))
 
     // The name is written on the save queue, after any pending save of that picture.
@@ -2302,11 +2323,20 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun menu(anchor: View, actions: List<Pair<String, () -> Unit>>) = PopupMenu(this, anchor).apply {
-        actions.forEachIndexed { id, (title, _) -> menu.add(0, id, id, title) }
-        setOnMenuItemClickListener { actions[it.itemId].second(); paintView.onChange(); true }
-        show()
-    }
+    // icons: one per action, in the same order; then they show left of the labels.
+    private fun menu(anchor: View, actions: List<Pair<CharSequence, () -> Unit>>, icons: List<Drawable> = emptyList()) =
+        PopupMenu(this, anchor).apply {
+            actions.forEachIndexed { id, (title, _) -> menu.add(0, id, id, title).icon = icons.getOrNull(id) }
+            setForceShowIcon(icons.isNotEmpty())
+            setOnMenuItemClickListener { actions[it.itemId].second(); paintView.onChange(); true }
+            show()
+        }
+
+    // A line icon for a menu, in the muted color (or the given one).
+    private fun menuIcon(res: Int, color: Int = MUTED) = getDrawable(res)!!.mutate().apply { setTint(color) }
+
+    // Red label for menu entries that delete something.
+    private fun danger(label: String) = SpannableString(label).apply { setSpan(ForegroundColorSpan(DANGER), 0, length, 0) }
 
     // Color wheel (hue, saturation) with brightness slider, hex field and the palette.
     // Palette: tap = take the color, long press = remove it, + = add the current color.
