@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
@@ -59,6 +60,11 @@ class PaintView(context: Context) : View(context) {
         var lockAlpha = false
         // Clipping mask: only visible where the next unclipped layer below has pixels.
         var clip = false
+        // Layer mask: the layer shows where the mask's alpha is. The mask is a Layer of its own (not in the layer
+        // list), so painting on it, undo and checkpoints work exactly like on a normal layer.
+        var mask: Layer? = null
+        // Adjustment layer: has no pixels of its own, applies a color filter to everything below it.
+        var adjust: Adjust? = null
         // (number of this layer's ops drawn, pixels after them)
         val checkpoints = ArrayList<Pair<Int, Bitmap>>()
 
@@ -68,8 +74,11 @@ class PaintView(context: Context) : View(context) {
             blend = from.blend
             lockAlpha = from.lockAlpha
             clip = from.clip
+            adjust = from.adjust
         }
     }
+
+    class Adjust(val kind: FilterKind, val params: FloatArray)
 
     class Project(
         val w: Int, val h: Int, val layers: List<Layer>, val active: Int, val layerCount: Int,
@@ -103,6 +112,12 @@ class PaintView(context: Context) : View(context) {
         layer: Layer, val type: Tool, val x0: Float, val y0: Float, val x1: Float, val y1: Float,
         val color: Int, val erase: Boolean, val lockAlpha: Boolean, val mask: Bitmap? = null,
     ) : Op(layer)
+    // A filter applied to the layer's pixels (inside mask, if any). Recomputed from the pixels on replay.
+    class Filter(layer: Layer, val kind: FilterKind, val params: FloatArray, val mask: Bitmap?) : Op(layer)
+    // Liquify stroke: the pen points; replay walks them again with the same dabs.
+    class Liquify(layer: Layer, val mode: LiquifyMode, val radius: Float, val strength: Float) : Op(layer) {
+        val points = ArrayList<PointF>()
+    }
     // Layer list changes (add, delete, duplicate, merge, reorder, paste). Draws nothing; undo puts the old list back.
     class Structure(layer: Layer, val before: List<Layer>, val after: List<Layer>, val activeBefore: Int, val activeAfter: Int) : Op(layer)
 
@@ -136,6 +151,12 @@ class PaintView(context: Context) : View(context) {
             invalidate()
         }
     var symN = 6
+    var liquifyMode = LiquifyMode.PUSH
+    var liquifyStrength = 0.5f
+    // Paint on the active layer's mask instead of its pixels (paint shows, eraser hides).
+    var editMask = false
+    private var liquify: Liquify? = null
+    private var liquifyWalker: LiquifyWalker? = null
     var paper = Color.WHITE
         set(v) {
             field = v
@@ -388,12 +409,21 @@ class PaintView(context: Context) : View(context) {
                     Mode.DRAW -> {
                         val sideButton = e.buttonState and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_SECONDARY) != 0
                         val erase = eraser || sideButton || tool == MotionEvent.TOOL_TYPE_ERASER
-                        val l = layers[active].also { it.visible = true }
+                        val layer = layers[active].also { it.visible = true }
+                        // Editing the mask: everything below paints on the mask layer instead.
+                        val l = if (editMask) layer.mask ?: layer else layer
                         startX = pt[0]
                         startY = pt[1]
                         // this.tool: the local `tool` here is the pointer's tool type.
                         val t = this.tool
                         when {
+                            l.adjust != null -> pointerId = -1 // an adjustment layer has no pixels to paint on
+                            t == Tool.LIQUIFY -> {
+                                val op = Liquify(l, liquifyMode, size, liquifyStrength)
+                                liquify = op
+                                liquifyWalker = LiquifyWalker(l.bitmap, op.mode, op.radius, op.strength)
+                                liquifyAdd(pt[0], pt[1])
+                            }
                             t == Tool.FILL -> {
                                 fillAt(pt[0], pt[1], erase, l)
                                 pointerId = -1 // the rest of this touch does nothing
@@ -420,6 +450,14 @@ class PaintView(context: Context) : View(context) {
                 if (i < 0) return true
                 when (mode) {
                     Mode.DRAW -> when {
+                        tool == Tool.LIQUIFY -> {
+                            for (h in 0 until e.historySize) {
+                                toDoc(e.getHistoricalX(i, h), e.getHistoricalY(i, h))
+                                liquifyAdd(pt[0], pt[1])
+                            }
+                            toDoc(e.getX(i), e.getY(i))
+                            liquifyAdd(pt[0], pt[1])
+                        }
                         tool.gradient -> {
                             toDoc(e.getX(i), e.getY(i))
                             preview = preview?.let { Gradient(it.layer, it.type, startX, startY, pt[0], pt[1], it.color, it.erase, it.lockAlpha, it.mask) }
@@ -479,6 +517,15 @@ class PaintView(context: Context) : View(context) {
                 removeCallbacks(holdToShape)
                 // FLAG_CANCELED: the system decided this pointer was a palm after all; release() drops the stroke.
                 if (e.flags and MotionEvent.FLAG_CANCELED == 0) {
+                    liquify?.let {
+                        // Already applied to the layer while the pen moved; just record it.
+                        history.add(it)
+                        redoStack.clear()
+                        checkpoint(it.layer)
+                        onEdit()
+                        liquify = null
+                        liquifyWalker = null
+                    }
                     preview?.let { if (hypot(it.x1 - it.x0, it.y1 - it.y0) > 2) push(it) }
                     current?.let { s ->
                         // Smoothing trails behind the pen: let the stroke end where the pen lifted.
@@ -717,6 +764,103 @@ class PaintView(context: Context) : View(context) {
         restructure(layers.toMutableList().apply { add(active + 1, l) }, active + 1)
     }
 
+    // --- Image ---
+
+    // Small copy for filter previews: the whole picture, or just the layer the filter would change.
+    fun previewSource(whole: Boolean, maxW: Int): Bitmap {
+        val src = if (whole) export() else target().bitmap
+        val s = minOf(1f, maxW.toFloat() / docW)
+        return Bitmap.createScaledBitmap(src, maxOf(1, (docW * s).toInt()), maxOf(1, (docH * s).toInt()), true)
+            .also { if (whole) src.recycle() }
+    }
+
+    // The layer that painting and filters work on: the active layer, or its mask while the mask is edited.
+    fun target(): Layer {
+        val l = layers[active]
+        return if (editMask) l.mask ?: l else l
+    }
+
+    fun applyFilter(kind: FilterKind, params: FloatArray) {
+        commitSelection()
+        val l = target()
+        if (l.adjust != null) return
+        push(Filter(l, kind, params.copyOf(), selMask))
+    }
+
+    // A color filter as its own layer above the active one: changes everything below it, can be edited or removed.
+    fun addAdjustment(kind: FilterKind, params: FloatArray) {
+        commitSelection()
+        val l = Layer(kind.label, Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)).apply { adjust = Adjust(kind, params.copyOf()) }
+        restructure(layers.toMutableList().apply { add(active + 1, l) }, active + 1)
+    }
+
+    fun setAdjust(l: Layer, params: FloatArray) {
+        val a = l.adjust ?: return
+        l.adjust = Adjust(a.kind, params.copyOf())
+        invalidate()
+        onEdit()
+    }
+
+    // New mask for the active layer: everything shown, or only the selection. Then the mask is edited.
+    fun addMask(fromSelection: Boolean) {
+        commitSelection()
+        val l = layers[active]
+        if (l.adjust != null || l.mask != null) return
+        val b = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
+        val sel = selMask
+        if (fromSelection && sel != null) Canvas(b).drawBitmap(sel, 0f, 0f, Paint()) else b.eraseColor(Color.BLACK)
+        l.mask = Layer("Maske", b, b.copy(Bitmap.Config.ARGB_8888, false))
+        editMask = true
+        invalidate()
+        onEdit()
+        onChange()
+    }
+
+    fun deleteMask() {
+        commitSelection()
+        layers[active].mask = null
+        editMask = false
+        invalidate()
+        onEdit()
+        onChange()
+    }
+
+    // Bakes the mask into the pixels. Undoable: the layer is replaced by a new one.
+    fun applyMask() {
+        commitSelection()
+        val l = layers[active]
+        val m = l.mask ?: return
+        val b = l.bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        Canvas(b).drawBitmap(m.bitmap, 0f, 0f, maskPaint)
+        val n = Layer(l.name, b, b.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l)
+        editMask = false
+        restructure(layers.toMutableList().apply { set(active, n) }, active)
+    }
+
+    // Crop and resize start a new history: every layer becomes a new one with the changed pixels as its base.
+    fun cropToSelection(): Boolean {
+        val r = selMask?.let { Masks.bounds(it) } ?: return false
+        remap(r.width(), r.height()) { Bitmap.createBitmap(it, r.left, r.top, r.width(), r.height()) }
+        return true
+    }
+
+    fun resizeCanvas(w: Int, h: Int) = remap(w, h) { Bitmap.createScaledBitmap(it, w, h, true) }
+
+    private fun remap(w: Int, h: Int, f: (Bitmap) -> Bitmap) {
+        commitSelection()
+        val out = layers.map { l ->
+            val px = f(l.bitmap).copy(Bitmap.Config.ARGB_8888, true)
+            Layer(l.name, px, px.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also { n ->
+                l.mask?.let { m ->
+                    val mp = f(m.bitmap).copy(Bitmap.Config.ARGB_8888, true)
+                    n.mask = Layer(m.name, mp, mp.copy(Bitmap.Config.ARGB_8888, false))
+                }
+            }
+        }
+        load(Project(w, h, out, active, layerCount, paper))
+        onEdit()
+    }
+
     // --- Transform ---
 
     // Lifts the selected pixels of the active layer (or all of it) so they can be moved, distorted or warped.
@@ -808,6 +952,7 @@ class PaintView(context: Context) : View(context) {
         val l = layers[active]
         val copy = Layer("${l.name} Kopie", l.bitmap.copy(Bitmap.Config.ARGB_8888, true), l.bitmap.copy(Bitmap.Config.ARGB_8888, false))
             .copyProps(l)
+        l.mask?.let { copy.mask = Layer(it.name, it.bitmap.copy(Bitmap.Config.ARGB_8888, true), it.bitmap.copy(Bitmap.Config.ARGB_8888, false)) }
         restructure(layers.toMutableList().apply { add(active + 1, copy) }, active + 1)
     }
 
@@ -824,22 +969,27 @@ class PaintView(context: Context) : View(context) {
         commitSelection()
         val upper = layers[active]
         val lower = layers[active - 1]
-        val merged = lower.bitmap.copy(Bitmap.Config.ARGB_8888, true)
-        if (upper.visible) Canvas(merged).apply {
+        if (lower.adjust != null) return // nothing to merge into
+        val ua = upper.adjust
+        // An adjustment merged down is applied to the pixels below.
+        val merged = if (ua != null && upper.visible) Filters.apply(lower.bitmap, ua.kind, ua.params) else lower.bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        if (ua == null && upper.visible) Canvas(merged).apply {
             val p = Paint(Paint.FILTER_BITMAP_FLAG).apply {
                 alpha = (upper.opacity * 255).toInt()
                 blendMode = upper.blend
             }
-            if (upper.clip) {
+            val um = upper.mask
+            if (upper.clip || um != null) {
                 saveLayer(null, p)
                 drawBitmap(upper.bitmap, 0f, 0f, null)
-                drawBitmap(lower.bitmap, 0f, 0f, maskPaint)
+                um?.let { drawBitmap(it.bitmap, 0f, 0f, maskPaint) }
+                if (upper.clip) drawBitmap(lower.bitmap, 0f, 0f, maskPaint)
                 restore()
             } else {
                 drawBitmap(upper.bitmap, 0f, 0f, p)
             }
         }
-        val l = Layer(lower.name, merged, merged.copy(Bitmap.Config.ARGB_8888, false)).copyProps(lower)
+        val l = Layer(lower.name, merged, merged.copy(Bitmap.Config.ARGB_8888, false)).copyProps(lower).also { it.mask = lower.mask }
         restructure(layers.toMutableList().apply { set(active - 1, l); removeAt(active) }, active - 1)
     }
 
@@ -914,7 +1064,11 @@ class PaintView(context: Context) : View(context) {
     // Copies of all layers, safe to write on a background thread while drawing goes on.
     fun snapshot(): Project {
         commitSelection()
-        val copies = layers.map { l -> Layer(l.name, l.bitmap.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l) }
+        val copies = layers.map { l ->
+            Layer(l.name, l.bitmap.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also { n ->
+                l.mask?.let { n.mask = Layer(it.name, it.bitmap.copy(Bitmap.Config.ARGB_8888, false)) }
+            }
+        }
         return Project(docW, docH, copies, active, layerCount, paper)
     }
 
@@ -938,26 +1092,38 @@ class PaintView(context: Context) : View(context) {
         layerCount = p.layerCount
         paper = p.paper
         active = p.active
+        editMask = false
         selMask = null
         mode = Mode.DRAW // also notifies onChange
         fit()
     }
 
-    // Paper, then every visible layer with its opacity, blend mode and clipping.
+    // Paper, then every visible layer with its opacity, blend mode, clipping and mask.
     // live = also the stroke or gradient in progress and floating pixels.
+    // Adjustment layers: one offscreen layer per adjustment is opened up front (the topmost outermost), and each
+    // is closed where its adjustment layer sits, so its color filter applies to the paper and everything below.
     private fun composite(canvas: Canvas, live: Boolean) {
+        for (a in layers.filter { it.adjust != null && it.visible }.asReversed()) {
+            val adj = a.adjust!!
+            canvas.saveLayer(docRect, Paint().apply { colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params)) })
+        }
         canvas.drawColor(paper)
+        val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: preview
         var base: Layer? = null // bottom layer of the current clipping group
         for (l in layers) {
+            if (l.adjust != null) {
+                if (l.visible) canvas.restore()
+                continue
+            }
             if (!l.clip) base = l
             val clipTo = base.takeIf { l.clip && it != null }
             if (!l.visible || clipTo?.visible == false) continue
-            val liveOp: Op? = current?.takeIf { live && !wetActive && direct == null && it.layer === l }
-                ?: preview?.takeIf { live && it.layer === l }
+            val m = l.mask
+            val liveOp = cur?.takeIf { live && (it.layer === l || (m != null && it.layer === m)) }
             val fl = floating?.takeIf { live && it.layer === l }
             layerPaint.alpha = (l.opacity * 255).toInt()
             layerPaint.blendMode = l.blend
-            if (liveOp == null && fl == null && clipTo == null) {
+            if (liveOp == null && fl == null && clipTo == null && m == null) {
                 canvas.drawBitmap(l.bitmap, 0f, 0f, layerPaint)
                 continue
             }
@@ -976,7 +1142,18 @@ class PaintView(context: Context) : View(context) {
                 }
                 fl.place.draw(canvas, fl.lifted, bitmapPaint)
             }
-            liveOp?.let { render(canvas, it) }
+            if (liveOp != null && liveOp.layer === l) render(canvas, liveOp)
+            if (m != null) {
+                if (liveOp != null && liveOp.layer === m) {
+                    // Painting on the mask: the mask with the stroke in progress, applied as one.
+                    canvas.saveLayer(docRect, maskPaint)
+                    canvas.drawBitmap(m.bitmap, 0f, 0f, bitmapPaint)
+                    render(canvas, liveOp)
+                    canvas.restore()
+                } else {
+                    canvas.drawBitmap(m.bitmap, 0f, 0f, maskPaint)
+                }
+            }
             clipTo?.let { canvas.drawBitmap(it.bitmap, 0f, 0f, maskPaint) }
             canvas.restore()
         }
@@ -997,6 +1174,10 @@ class PaintView(context: Context) : View(context) {
     private fun release() {
         val c = current
         if (direct != null && c != null) rebuild(c.layer)
+        // An unfinished liquify stroke is already in the layer too.
+        liquify?.let { rebuild(it.layer) }
+        liquify = null
+        liquifyWalker = null
         direct = null
         current = null
         preview = null
@@ -1092,6 +1273,12 @@ class PaintView(context: Context) : View(context) {
     }
 
     private fun currentSym() = symType?.let { Symmetry(it, symN, docW / 2f, docH / 2f) }
+
+    private fun liquifyAdd(x: Float, y: Float) {
+        liquify?.points?.add(PointF(x, y))
+        liquifyWalker?.add(x, y)
+        invalidate()
+    }
 
     private fun startBrush(e: MotionEvent, i: Int, l: Layer, erase: Boolean) {
         val smudge = brush.smudge > 0f && !erase
@@ -1252,6 +1439,26 @@ class PaintView(context: Context) : View(context) {
                 canvas.drawPaint(opPaint)
                 if (atop) canvas.restore()
                 opPaint.shader = null
+            }
+            is Filter -> {
+                val out = Filters.apply(op.layer.bitmap, op.kind, op.params)
+                if (op.mask == null) {
+                    canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                    canvas.drawBitmap(out, 0f, 0f, null)
+                } else {
+                    // Inside the selection the filtered pixels, outside the old ones (soft edges blend).
+                    canvas.drawBitmap(op.mask, 0f, 0f, dstOutPaint)
+                    canvas.saveLayer(null, null)
+                    canvas.drawBitmap(out, 0f, 0f, null)
+                    Masks.keepInside(canvas, op.mask)
+                    canvas.restore()
+                }
+                out.recycle()
+            }
+            is Liquify -> {
+                // Works on the layer bitmap directly, like smudge; canvas is that layer's canvas.
+                val w = LiquifyWalker(op.layer.bitmap, op.mode, op.radius, op.strength)
+                for (p in op.points) w.add(p.x, p.y)
             }
             is Structure -> {}
         }

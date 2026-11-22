@@ -19,7 +19,7 @@ import kotlin.math.sqrt
 enum class Tool(val label: String) {
     BRUSH("Pinsel"), FILL("Füllen"),
     LINEAR("Verlauf linear"), RADIAL("Verlauf radial"), SWEEP("Verlauf kreisförmig"),
-    LINE("Linie"), RECT("Rechteck"), ELLIPSE("Ellipse");
+    LINE("Linie"), RECT("Rechteck"), ELLIPSE("Ellipse"), LIQUIFY("Verflüssigen");
 
     val gradient get() = this == LINEAR || this == RADIAL || this == SWEEP
     val shape get() = this == LINE || this == RECT || this == ELLIPSE

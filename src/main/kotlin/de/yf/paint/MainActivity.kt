@@ -202,7 +202,8 @@ class MainActivity : Activity() {
             }
             selectButton.alpha = if (paintView.mode == PaintView.Mode.DRAW && paintView.selMask == null) 0.5f else 1f
             // Layers are created at first layout, after onCreate.
-            layerButton.text = paintView.layers.getOrNull(paintView.active)?.name ?: "Ebene 1"
+            layerButton.text = (paintView.layers.getOrNull(paintView.active)?.name ?: "Ebene 1") +
+                if (paintView.editMask && paintView.layers.getOrNull(paintView.active)?.mask != null) " (Maske)" else ""
             refreshLayers()
         }
         paintView.onChange = { refresh() }
@@ -263,6 +264,7 @@ class MainActivity : Activity() {
             bar.addView(Button(this).apply { text = label; setOnClickListener { action(this); refresh() } })
         button("Undo") { paintView.undo() }
         button("Redo") { paintView.redo() }
+        button("Bild") { anchor -> imageMenu(anchor) }
         button("Einpassen") { paintView.fit() }
         button("Spiegeln") { paintView.flipView() }
         button("Datei") { anchor ->
@@ -361,6 +363,8 @@ class MainActivity : Activity() {
             blendName(l.blend).takeIf { l.blend != BlendMode.SRC_OVER },
             "gesperrt".takeIf { l.lockAlpha },
             "Schnittmaske".takeIf { l.clip },
+            l.mask?.let { if (paintView.editMask && i == paintView.active) "Maske (wird bearbeitet)" else "Maske" },
+            l.adjust?.let { "Einstellung: ${it.kind.label}" },
         ).joinToString(" · ")
         row.addView(TextView(this).apply {
             text = "${l.name}\n$details"
@@ -418,7 +422,26 @@ class MainActivity : Activity() {
             (if (l.clip) "✓ " else "") + "Schnittmaske (an Ebene darunter)" to { l.clip = !l.clip; paintView.invalidate(); paintView.onEdit() },
             "Ebene leeren" to { paintView.clear() },
             ("Ebene löschen" to { paintView.deleteLayer() }).takeIf { last > 0 },
-        ))
+        ) + maskItems(l))
+    }
+
+    // Mask entries for a normal layer, "edit settings" for an adjustment layer.
+    private fun maskItems(l: PaintView.Layer): List<Pair<String, () -> Unit>> {
+        val pv = paintView
+        val a = l.adjust
+        if (a != null) {
+            return if (a.kind.params.isEmpty()) emptyList()
+            else listOf("Einstellung bearbeiten…" to { filterDialog(a.kind, whole = true, start = a.params) { pv.setAdjust(l, it) } })
+        }
+        if (l.mask == null) return listOfNotNull(
+            "Maske hinzufügen" to { pv.addMask(fromSelection = false) },
+            ("Maske aus Auswahl" to { pv.addMask(fromSelection = true) }).takeIf { pv.selMask != null },
+        )
+        return listOf(
+            (if (pv.editMask) "✓ " else "") + "Maske bearbeiten (Malen zeigt, Radierer verbirgt)" to { pv.editMask = !pv.editMask },
+            "Maske anwenden" to { pv.applyMask() },
+            "Maske löschen" to { pv.deleteMask() },
+        )
     }
 
     private fun rename(l: PaintView.Layer) {
@@ -739,6 +762,110 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // Adjustments and filters on the active layer (or its mask), adjustment layers, crop and resize.
+    private fun imageMenu(anchor: View) {
+        val pv = paintView
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        for (k in FilterKind.entries) items += (k.label + if (k.params.isEmpty()) "" else "…") to {
+            if (k.params.isEmpty()) pv.applyFilter(k, FloatArray(0)) else filterDialog(k, whole = false, start = k.defaults()) { pv.applyFilter(k, it) }
+        }
+        items += "Einstellungsebene…" to {
+            menu(anchor, FilterKind.entries.filter { it.matrix }.map { k ->
+                k.label to {
+                    if (k.params.isEmpty()) pv.addAdjustment(k, FloatArray(0))
+                    else filterDialog(k, whole = true, start = k.defaults()) { pv.addAdjustment(k, it) }
+                }
+            })
+        }
+        items += "Auf Auswahl zuschneiden" to {
+            if (!pv.cropToSelection()) Toast.makeText(this, "Erst einen Bereich auswählen", Toast.LENGTH_SHORT).show()
+        }
+        items += "Größe ändern…" to { resizeDialog() }
+        menu(anchor, items)
+    }
+
+    // Sliders for the filter's settings with a small preview. whole = preview the whole picture (adjustment layers).
+    private fun filterDialog(kind: FilterKind, whole: Boolean, start: FloatArray, onOk: (FloatArray) -> Unit) {
+        val values = start.copyOf()
+        val src = paintView.previewSource(whole, (320 * dp).toInt())
+        val scale = src.width.toFloat() / paintView.docW
+        val preview = ImageView(this).apply {
+            if (!whole) setBackgroundColor(paintView.paper)
+            adjustViewBounds = true
+        }
+        fun update() {
+            val ps = FloatArray(values.size) { i -> if (kind.params[i].spatial) maxOf(1f, values[i] * scale) else values[i] }
+            preview.setImageBitmap(Filters.apply(src, kind, ps))
+        }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(preview, LinearLayout.LayoutParams(src.width, src.height))
+        kind.params.forEachIndexed { i, p ->
+            val label = TextView(this)
+            fun show() { label.text = "${p.label}: ${"%.1f".format(values[i])}" }
+            show()
+            box.addView(label)
+            box.addView(SeekBar(this).apply {
+                max = 200
+                progress = ((values[i] - p.min) / (p.max - p.min) * 200).roundToInt()
+                onChange {
+                    values[i] = p.min + (p.max - p.min) * it / 200f
+                    show()
+                    update()
+                }
+            })
+        }
+        update()
+        AlertDialog.Builder(this)
+            .setTitle(kind.label)
+            .setView(ScrollView(this).apply { addView(padded(box)) })
+            .setPositiveButton("OK") { _, _ -> onOk(values) }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    private fun resizeDialog() {
+        val pv = paintView
+        fun number(v: Int) = EditText(this).apply {
+            setText(v.toString())
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        val wIn = number(pv.docW)
+        val hIn = number(pv.docH)
+        val keep = CheckBox(this).apply {
+            text = "Seitenverhältnis behalten (Höhe aus der Breite)"
+            isChecked = true
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(this@MainActivity).apply { text = "Alle Ebenen werden skaliert. Der Undo-Verlauf beginnt danach neu." })
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(wIn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(TextView(this@MainActivity).apply { text = " × " })
+                addView(hIn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            })
+            addView(keep)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Größe ändern")
+            .setView(padded(box))
+            .setPositiveButton("OK") { _, _ ->
+                val w = wIn.text.toString().toIntOrNull() ?: 0
+                val h = if (keep.isChecked) (w.toLong() * pv.docH / pv.docW).toInt() else hIn.text.toString().toIntOrNull() ?: 0
+                if (w !in 16..MAX_SIDE || h !in 16..MAX_SIDE || w.toLong() * h > MAX_PIXELS) {
+                    Toast.makeText(this, "Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                try {
+                    pv.resizeCanvas(w, h)
+                } catch (e: OutOfMemoryError) {
+                    Toast.makeText(this, "Nicht genug Speicher für $w × $h", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
     // Settings for fill, shapes and stroke smoothing.
     private fun toolOptions() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -765,6 +892,17 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, on -> paintView.shapeFill = on }
         })
         slider("Strich-Glättung", paintView.smoothing) { paintView.smoothing = it }
+        box.addView(TextView(this).apply {
+            text = "Verflüssigen (Größe = Pinselgröße):"
+            setPadding(0, (12 * dp).toInt(), 0, 0)
+        })
+        box.addView(RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            LiquifyMode.entries.forEachIndexed { i, m -> addView(RadioButton(this@MainActivity).apply { id = i + 1; text = m.label }) }
+            check(paintView.liquifyMode.ordinal + 1)
+            setOnCheckedChangeListener { _, id -> paintView.liquifyMode = LiquifyMode.entries[id - 1] }
+        })
+        slider("Verflüssigen: Stärke", paintView.liquifyStrength) { paintView.liquifyStrength = it.coerceAtLeast(0.05f) }
         box.addView(TextView(this).apply {
             text = "Tipp: Am Ende eines Strichs den Stift kurz ruhig halten macht eine gerade Linie, Ellipse oder ein Rechteck daraus."
             setPadding(0, (12 * dp).toInt(), 0, 0)

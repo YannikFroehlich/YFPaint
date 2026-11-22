@@ -20,18 +20,26 @@ fun writeProject(out: OutputStream, p: PaintView.Project) {
     val layers = JSONArray()
     ZipOutputStream(out).use { zip ->
         p.layers.forEachIndexed { i, l ->
-            layers.put(
-                JSONObject()
-                    .put("name", l.name)
-                    .put("visible", l.visible)
-                    .put("opacity", l.opacity.toDouble())
-                    .put("blend", l.blend.name)
-                    .put("lockAlpha", l.lockAlpha)
-                    .put("clip", l.clip)
-            )
+            val o = JSONObject()
+                .put("name", l.name)
+                .put("visible", l.visible)
+                .put("opacity", l.opacity.toDouble())
+                .put("blend", l.blend.name)
+                .put("lockAlpha", l.lockAlpha)
+                .put("clip", l.clip)
+                .put("mask", l.mask != null)
+            l.adjust?.let { a ->
+                o.put("adjust", a.kind.name).put("adjustParams", JSONArray(a.params.map { it.toDouble() }))
+            }
+            layers.put(o)
             zip.putNextEntry(ZipEntry("layer$i.png"))
             l.bitmap.compress(Bitmap.CompressFormat.PNG, 100, zip)
             zip.closeEntry()
+            l.mask?.let {
+                zip.putNextEntry(ZipEntry("mask$i.png"))
+                it.bitmap.compress(Bitmap.CompressFormat.PNG, 100, zip)
+                zip.closeEntry()
+            }
         }
         val json = JSONObject()
             .put("version", 1)
@@ -57,22 +65,37 @@ fun readProject(input: InputStream): PaintView.Project {
     require(w in 1..MAX_SIDE && h in 1..MAX_SIDE) { "ungültige Bildgröße ${w}×$h" }
     val arr = json.getJSONArray("layers")
     require(arr.length() > 0) { "keine Ebenen" }
-    val layers = (0 until arr.length()).map { i ->
-        val o = arr.getJSONObject(i)
-        val png = files["layer$i.png"] ?: error("layer$i.png fehlt")
+    // A PNG of exactly the image size, as an editable layer with the loaded pixels as its base.
+    fun layer(name: String, file: String): PaintView.Layer {
+        val png = files[file] ?: error("$file fehlt")
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(png, 0, png.size, bounds)
-        require(bounds.outWidth == w && bounds.outHeight == h) { "Ebene $i hat falsche Größe" }
-        val base = BitmapFactory.decodeByteArray(png, 0, png.size) ?: error("Ebene $i unlesbar")
+        require(bounds.outWidth == w && bounds.outHeight == h) { "$file hat falsche Größe" }
+        val base = BitmapFactory.decodeByteArray(png, 0, png.size) ?: error("$file unlesbar")
         // setHasAlpha: a PNG without alpha channel would otherwise turn erased pixels black.
         val pixels = base.copy(Bitmap.Config.ARGB_8888, true).apply { setHasAlpha(true) }
-        PaintView.Layer(o.getString("name"), pixels, base).apply {
+        return PaintView.Layer(name, pixels, base)
+    }
+    val layers = (0 until arr.length()).map { i ->
+        val o = arr.getJSONObject(i)
+        layer(o.getString("name"), "layer$i.png").apply {
             visible = o.getBoolean("visible")
             opacity = o.getDouble("opacity").toFloat().coerceIn(0f, 1f)
             blend = BlendMode.valueOf(o.getString("blend"))
             // Optional: files from before these settings existed don't have them.
             lockAlpha = o.optBoolean("lockAlpha")
             clip = o.optBoolean("clip")
+            if (o.optBoolean("mask")) mask = layer("Maske", "mask$i.png")
+            if (o.has("adjust")) {
+                val kind = FilterKind.valueOf(o.getString("adjust"))
+                require(kind.matrix) { "Einstellungsebene ${kind.name} gibt es nicht" }
+                val ps = o.getJSONArray("adjustParams")
+                require(ps.length() == kind.params.size) { "Einstellungsebene $i: falsche Werte" }
+                adjust = PaintView.Adjust(kind, FloatArray(ps.length()) { k ->
+                    val p = kind.params[k]
+                    ps.getDouble(k).toFloat().coerceIn(p.min, p.max)
+                })
+            }
         }
     }
     val paper = json.optInt("paper", Color.WHITE) or 0xFF000000.toInt()

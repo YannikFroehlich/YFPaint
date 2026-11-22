@@ -19,6 +19,12 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Auswahl:** Lasso, Rechteck, Ellipse, Polygon, Zauberstab, Farbbereich; neu, hinzufügen oder abziehen; alles auswählen, umkehren, weiche Kante, aufheben. Malen, Füllen, Verläufe und Leeren wirken nur innerhalb der Auswahl.
 - **Transformieren:** frei (verschieben, mit zwei Fingern skalieren und drehen), spiegeln, verzerren (vier Ecken, auch Perspektive), verformen (4 × 4 Gitter). Ohne Auswahl die ganze Ebene. Die Auswahl wandert mit.
 - **Kopieren, Ausschneiden, Einfügen:** Einfügen legt eine neue Ebene an derselben Stelle an.
+- **Anpassungen:** Helligkeit/Kontrast, Farbton/Sättigung, Tonwerte, Kurven, Invertieren, Graustufen, Sepia, Posterisieren, jeweils mit Vorschau und innerhalb der Auswahl
+- **Filter:** Weichzeichnen, Schärfen, Bewegungsunschärfe, Rauschen, Pixel
+- **Einstellungsebenen:** Helligkeit/Kontrast, Farbton/Sättigung, Invertieren, Graustufen, Sepia als eigene Ebene, die alles darunter verändert und sich später bearbeiten lässt
+- **Ebenenmasken:** neu oder aus der Auswahl; Malen zeigt, Radierer verbirgt; anwenden oder löschen
+- **Verflüssigen:** Schieben, Aufblähen, Zusammenziehen, Wirbeln
+- **Leinwand:** auf die Auswahl zuschneiden, Größe ändern (mit oder ohne Seitenverhältnis)
 - **Farbwähler** (Farbton, Sättigung, Helligkeit) plus sechs Schnellfarben, Pipette
 - **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen). Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
 - **Gesten:** mit zwei Fingern tippen = Undo, mit drei Fingern tippen = Redo
@@ -34,6 +40,9 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Malen | S Pen. Ohne Stift (Emulator, Handy) malt ein Finger. |
 | Radieren | Seitentaste gedrückt halten oder „Radierer“ antippen |
 | Werkzeug | Werkzeug-Button: Pinsel, Füllen, Verläufe, Linie, Rechteck, Ellipse, „Optionen…“ (Toleranz, Bild als Ganzes füllen, Formen gefüllt, Glättung). Verlauf und Formen: mit dem Stift ziehen. Füllen: antippen. |
+| Anpassungen, Filter, Leinwand | „Bild“: Anpassung oder Filter wählen (wirkt auf die aktive Ebene oder ihre Maske), „Einstellungsebene…“, „Auf Auswahl zuschneiden“, „Größe ändern…“ |
+| Ebenenmaske | Ebenen-Panel → „⋯“ → „Maske hinzufügen“ oder „Maske aus Auswahl“. Danach wird die Maske bearbeitet (Ebenen-Button zeigt „(Maske)“): Malen zeigt, Radierer verbirgt. Umschalten mit „Maske bearbeiten“. |
+| Verflüssigen | Werkzeug „Verflüssigen“, Art und Stärke unter „Optionen…“, Größe über den Größen-Regler |
 | Symmetrie | Symmetrie-Button: Aus, Vertikal, Horizontal, Vertikal + horizontal, Radial…, Kaleidoskop… |
 | Pinsel wählen, bearbeiten | Pinsel-Button (zeigt den Namen des aktuellen Pinsels): Pinsel antippen, „Bearbeiten…“ für den aktuellen, „Stift-Kalibrierung…“. Eine Vorlage bearbeiten speichert einen neuen eigenen Pinsel. Eigene Pinsel lassen sich überschreiben und löschen. |
 | Zoomen, verschieben, drehen | Zwei Finger. Sobald der Stift einmal benutzt wurde, malen Finger nicht mehr. |
@@ -102,6 +111,11 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Auswahl-Änderungen selbst (neu, umkehren, weiche Kante) lassen sich nicht rückgängig machen, nur was damit am Bild passiert.
 - Transformieren wirkt nur auf die aktive Ebene, nicht auf mehrere gleichzeitig.
 - Die Zwischenablage ist app-intern, nicht die von Android.
+- Filter rechnen im Vordergrund auf dem ganzen Bild. Bei großen Leinwänden und großen Radien dauert das einige Sekunden.
+- Zuschneiden und Größe ändern beginnen einen neuen Undo-Verlauf.
+- Maske hinzufügen und löschen sowie Einstellungen von Einstellungsebenen ändern lassen sich nicht rückgängig machen. „Maske anwenden“ schon.
+- Einstellungsebenen ignorieren Deckkraft und Mischmodus. Tonwerte, Kurven und Filter gibt es nicht als Einstellungsebene, nur direkt auf einer Ebene.
+- Verflüssigen ignoriert die Auswahl.
 - Symmetrie, gefüllte Formen, Verläufe und Füllen laufen ohne den Front-Buffer.
 - Füllen rechnet auf dem ganzen Bild im Vordergrund. Bei 4096 × 4096 dauert das spürbar.
 - Jede Füllung behält ihre Maske für Undo im Speicher (ein Byte pro Pixel der gefüllten Fläche).
