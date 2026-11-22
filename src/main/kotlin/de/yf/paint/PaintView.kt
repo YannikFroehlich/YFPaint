@@ -1142,6 +1142,18 @@ class PaintView(context: Context) : View(context) {
         return Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888).also { composite(Canvas(it), live = false) }
     }
 
+    // Small picture as seen, for gallery thumbnails and timelapse frames. Unlike export() it leaves a floating
+    // selection alone (it shows where it was lifted from).
+    fun preview(maxSide: Int): Bitmap {
+        val s = minOf(1f, maxSide.toFloat() / maxOf(docW, docH))
+        return Bitmap.createBitmap(maxOf(1, (docW * s).toInt()), maxOf(1, (docH * s).toInt()), Bitmap.Config.ARGB_8888).also {
+            Canvas(it).apply {
+                scale(s, s)
+                composite(this, live = false)
+            }
+        }
+    }
+
     // Copies of all layers, safe to write on a background thread while drawing goes on.
     fun snapshot(): Project {
         commitSelection()
