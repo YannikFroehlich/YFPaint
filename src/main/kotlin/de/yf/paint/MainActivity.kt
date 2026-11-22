@@ -293,6 +293,11 @@ class MainActivity : Activity() {
         paintView.shapeFill = prefs.getBoolean("shapeFill", paintView.shapeFill)
         paintView.smoothing = prefs.getFloat("smoothing", paintView.smoothing)
         paintView.snap = prefs.getBoolean("snap", true)
+        paintView.fingerDrag = FingerDrag.entries.find { it.name == prefs.getString("fingerDrag", null) } ?: paintView.fingerDrag
+        paintView.fingerPick = prefs.getBoolean("fingerPick", paintView.fingerPick)
+        paintView.fingerRotate = prefs.getBoolean("fingerRotate", paintView.fingerRotate)
+        paintView.tapGestures = prefs.getBoolean("tapGestures", paintView.tapGestures)
+        paintView.penButton = PenButton.entries.find { it.name == prefs.getString("penButton", null) } ?: paintView.penButton
         palette += runCatching {
             val arr = JSONArray(prefs.getString("palette", null) ?: error("none"))
             List(arr.length()) { arr.getInt(it) or 0xFF000000.toInt() }
@@ -526,6 +531,7 @@ class MainActivity : Activity() {
                 "Exportieren…" to { exportMenu(anchor) },
                 "Galerie sichern (ZIP)…" to { requestBackup() },
                 "Galerie wiederherstellen…" to { requestRestore() },
+                "Einstellungen…" to { settings() },
             ), icons = listOf(
                 menuIcon(R.drawable.ic_pencil),
                 menuIcon(R.drawable.ic_file_plus),
@@ -538,7 +544,8 @@ class MainActivity : Activity() {
                 menuIcon(R.drawable.ic_upload),
                 menuIcon(R.drawable.ic_archive),
                 menuIcon(R.drawable.ic_archive_restore),
-            ), groupStarts = setOf(5, 8)) // picture | import and export | gallery backup
+                menuIcon(R.drawable.ic_settings),
+            ), groupStarts = setOf(5, 8, 10)) // picture | import and export | gallery backup | settings
         }
         refresh()
 
@@ -755,6 +762,56 @@ class MainActivity : Activity() {
         textSize = size
         setTextColor(color)
         if (medium) typeface = MEDIUM
+    }
+
+    // One choice of several side by side, accent = chosen.
+    private fun segmented(labels: List<String>, selected: Int, onPick: (Int) -> Unit) = LinearLayout(this).apply {
+        background = rounded(RAISED, 10f)
+        val p = (3 * dp).toInt()
+        setPadding(p, p, p, p)
+        val items = labels.map { uiText(it, 13f, TEXT, medium = true) }
+        fun mark(n: Int) = items.forEachIndexed { i, v ->
+            v.background = if (i == n) rounded(ACCENT, 8f) else null
+            v.setTextColor(if (i == n) ON_ACCENT else TEXT)
+        }
+        items.forEachIndexed { i, v ->
+            v.gravity = Gravity.CENTER
+            v.setSingleLine()
+            v.foreground = ripple(8f)
+            v.setOnClickListener { mark(i); onPick(i) }
+            addView(v, LinearLayout.LayoutParams(0, (34 * dp).toInt(), 1f))
+        }
+        mark(selected)
+    }
+
+    // Label (and optional hint below) with a switch at the end; tapping the row toggles it.
+    private fun switchRow(label: String, on: Boolean, hint: String = "", onChange: (Boolean) -> Unit): LinearLayout {
+        val sw = Switch(this).apply {
+            isChecked = on
+            contentDescription = label
+            setOnCheckedChangeListener { _, v -> onChange(v) }
+        }
+        return LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(uiText(label, 14f, TEXT))
+                if (hint.isNotEmpty()) addView(uiText(hint, 12f, MUTED))
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(sw)
+            setOnClickListener { sw.toggle() }
+        }
+    }
+
+    // Shows a card dialog (YF.Dialog: rounded surface with a 16 dp inset), widthDp wide at most.
+    private fun showCard(dialog: Dialog, content: View, widthDp: Int) {
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setContentView(content)
+        dialog.window?.apply {
+            setLayout(minOf((widthDp * dp).toInt(), resources.displayMetrics.widthPixels), WRAP_CONTENT)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+        dialog.show()
     }
 
     // Layers top to bottom. Tap = select, eye = show/hide, ⋯ or long press = options.
@@ -1109,41 +1166,17 @@ class MainActivity : Activity() {
             setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
         }
 
-        // Tip shape as a segmented control, accent = chosen.
-        val tipViews = ArrayList<TextView>()
-        fun refreshTips() = tipViews.forEachIndexed { i, v ->
-            val on = Tip.entries[i] == edited.tip
-            v.background = if (on) rounded(ACCENT, 8f) else null
-            v.setTextColor(if (on) ON_ACCENT else TEXT)
-        }
         val tipRow = column().apply {
             addView(uiText("Form", 14f, TEXT))
-            addView(LinearLayout(this@MainActivity).apply {
-                background = rounded(RAISED, 10f)
-                val p = (3 * dp).toInt()
-                setPadding(p, p, p, p)
-                for (t in Tip.entries) addView(uiText(t.label, 13f, TEXT, medium = true).apply {
-                    gravity = Gravity.CENTER
-                    foreground = ripple(8f)
-                    contentDescription = "Form ${t.label}"
-                    setOnClickListener { edited = edited.copy(tip = t); refreshTips(); update() }
-                    tipViews += this
-                }, LinearLayout.LayoutParams(0, (34 * dp).toInt(), 1f))
+            addView(segmented(Tip.entries.map { it.label }, edited.tip.ordinal) {
+                edited = edited.copy(tip = Tip.entries[it])
+                update()
             }, gap(8))
         }
-        refreshTips()
         rows += tipRow to TIPPED
-
-        val follow = Switch(this).apply {
-            isChecked = edited.followStroke
-            contentDescription = "Winkel folgt der Strichrichtung"
-            setOnCheckedChangeListener { _, on -> edited = edited.copy(followStroke = on); update() }
-        }
-        val followRow = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(uiText("Winkel folgt der Strichrichtung", 14f, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(follow)
-            setOnClickListener { follow.toggle() }
+        val followRow = switchRow("Winkel folgt der Strichrichtung", edited.followStroke) {
+            edited = edited.copy(followStroke = it)
+            update()
         }
         rows += followRow to TIPPED
 
@@ -1271,14 +1304,99 @@ class MainActivity : Activity() {
         }
         showTab(0)
         update()
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dialog.setContentView(card)
-        dialog.window?.apply {
-            // dialog_bg has a 16 dp inset on each side: 528 dp card.
-            setLayout(minOf((560 * dp).toInt(), resources.displayMetrics.widthPixels), WRAP_CONTENT)
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        showCard(dialog, card, 560)
+    }
+
+    // App settings: what fingers and the pen's side button do, pen calibration, light or dark. Every change applies
+    // and is saved at once. over: a dialog under this one (the gallery), closed too when the design changes.
+    private fun settings(over: Dialog? = null) {
+        val dialog = Dialog(this, R.style.YF_Dialog)
+        val pv = paintView
+        fun gap(top: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (top * dp).toInt() }
+        fun section(title: String) = uiText(title.uppercase(), 11f, MUTED, medium = true).apply { letterSpacing = 0.08f }
+        val fingerHint = uiText("", 12f, MUTED)
+        fun showFingerHint() {
+            fingerHint.text = when (pv.fingerDrag) {
+                FingerDrag.AUTO -> "Malt, bis der Stift einmal benutzt wurde. Danach malt nur noch der Stift."
+                FingerDrag.DRAW -> "Finger malen wie der Stift. Dann kann auch der Handballen malen."
+                FingerDrag.PAN -> "Ein Finger verschiebt das Bild, gemalt wird nur mit dem Stift."
+                FingerDrag.NONE -> "Ein Finger macht nichts, gemalt wird nur mit dem Stift."
+            }
         }
-        dialog.show()
+        showFingerHint()
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(section("Finger"), gap(20))
+            addView(uiText("Mit einem Finger ziehen", 14f, TEXT), gap(10))
+            addView(segmented(FingerDrag.entries.map { it.label }, pv.fingerDrag.ordinal) {
+                pv.fingerDrag = FingerDrag.entries[it]
+                prefs.edit().putString("fingerDrag", pv.fingerDrag.name).apply()
+                showFingerHint()
+            }, gap(8))
+            addView(fingerHint, gap(6))
+            addView(switchRow("Lange drücken nimmt die Farbe auf", pv.fingerPick, "Wenn ein Finger nicht malt") {
+                pv.fingerPick = it
+                prefs.edit().putBoolean("fingerPick", it).apply()
+            }, gap(14))
+            addView(switchRow("Mit zwei Fingern drehen", pv.fingerRotate, "Verschieben und Zoomen gehen immer") {
+                pv.fingerRotate = it
+                prefs.edit().putBoolean("fingerRotate", it).apply()
+            }, gap(12))
+            addView(switchRow("Mit zwei Fingern tippen: Rückgängig", pv.tapGestures, "Mit drei Fingern: Wiederholen") {
+                pv.tapGestures = it
+                prefs.edit().putBoolean("tapGestures", it).apply()
+            }, gap(12))
+
+            addView(section("Stift"), gap(24))
+            addView(uiText("Seitentaste beim Malen", 14f, TEXT), gap(10))
+            addView(segmented(PenButton.entries.map { it.label }, pv.penButton.ordinal) {
+                pv.penButton = PenButton.entries[it]
+                prefs.edit().putString("penButton", pv.penButton.name).apply()
+            }, gap(8))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(uiText("Kalibrierung", 14f, TEXT))
+                    addView(uiText("Wie Druck, Neigung und Tempo wirken, für alle Pinsel", 12f, MUTED))
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(pill("Kalibrieren", R.drawable.ic_sliders, primary = false) { dialog.dismiss(); calibration() })
+            }, gap(14))
+
+            // Light or dark for this app only (Android 12+); the system keeps the choice, our prefs only mark it.
+            if (Build.VERSION.SDK_INT >= 31) {
+                val modes = listOf(UiModeManager.MODE_NIGHT_AUTO, UiModeManager.MODE_NIGHT_NO, UiModeManager.MODE_NIGHT_YES)
+                val chosen = prefs.getInt("nightMode", UiModeManager.MODE_NIGHT_AUTO)
+                addView(section("Design"), gap(24))
+                addView(segmented(listOf("Wie Android", "Hell", "Dunkel"), modes.indexOf(chosen).coerceAtLeast(0)) {
+                    if (modes[it] == chosen) return@segmented
+                    prefs.edit().putInt("nightMode", modes[it]).apply()
+                    // Open cards keep their colors, so close them; the toolbars are rebuilt (onConfigurationChanged).
+                    dialog.dismiss()
+                    over?.dismiss()
+                    getSystemService(UiModeManager::class.java).setApplicationNightMode(modes[it])
+                }, gap(10))
+            }
+            setPadding(0, 0, 0, (8 * dp).toInt())
+        }
+
+        showCard(dialog, LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = (20 * dp).toInt()
+            setPadding(p, p, p, (16 * dp).toInt())
+            addView(uiText("Einstellungen", 18f, TEXT, medium = true))
+            addView(uiText("Änderungen gelten sofort und bleiben gespeichert.", 12f, MUTED), gap(2))
+            // Shrinks and scrolls when the window is too low.
+            addView(ScrollView(this@MainActivity).apply {
+                isVerticalScrollBarEnabled = false
+                addView(box)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.END
+                addView(pill("Fertig", 0, primary = true) { dialog.dismiss() })
+            }, gap(12))
+        }, 560)
     }
 
     private fun uniqueBrushName(name: String, except: Brush?): String {
@@ -2112,21 +2230,7 @@ class MainActivity : Activity() {
                     setPadding((12 * dp).toInt(), 0, 0, 0)
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 addView(pill("Öffnen", R.drawable.ic_folder, primary = false) { dialog.dismiss(); openDocument() })
-                // Light or dark for this app only (Android 12+); the system keeps the choice. The ✓ comes from our prefs.
-                if (Build.VERSION.SDK_INT >= 31) addView(iconButton(R.drawable.ic_theme, "Design: hell oder dunkel") { anchor ->
-                    val chosen = prefs.getInt("nightMode", UiModeManager.MODE_NIGHT_AUTO)
-                    menu(anchor, listOf(
-                        "Wie Android" to UiModeManager.MODE_NIGHT_AUTO,
-                        "Hell" to UiModeManager.MODE_NIGHT_NO,
-                        "Dunkel" to UiModeManager.MODE_NIGHT_YES,
-                    ).map { (label, mode) ->
-                        (if (mode == chosen) "✓ " else "") + label to {
-                            prefs.edit().putInt("nightMode", mode).apply()
-                            dialog.dismiss()
-                            getSystemService(UiModeManager::class.java).setApplicationNightMode(mode)
-                        }
-                    })
-                }.apply {
+                addView(iconButton(R.drawable.ic_settings, "Einstellungen") { settings(over = dialog) }.apply {
                     background = rounded(Color.TRANSPARENT, 10f, BORDER)
                     layoutParams = (layoutParams as LinearLayout.LayoutParams).apply { marginStart = (8 * dp).toInt(); marginEnd = 0 }
                 })

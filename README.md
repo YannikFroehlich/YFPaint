@@ -5,8 +5,9 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 
 ## Funktionen
 
-- **Oberfläche:** helles oder dunkles Grafit-Design (folgt dem Android-Dunkelmodus, in der Galerie umschaltbar) mit schwebenden Werkzeugleisten über der Leinwand: oben links Logo (Galerie) und Bildname (Datei-Menü), in der Mitte die Malwerkzeuge, rechts Verlauf, Ansicht und Ebenen, am linken Rand Farbe, Palette und Größe. Das aktive Werkzeug ist bernsteinfarben hinterlegt, eingeschaltete Funktionen (Symmetrie, Auswahl, Hilfslinien, Ebenen-Panel) grau. Lange drücken auf einen Knopf zeigt seinen Namen.
-- **S Pen:** Strichbreite folgt dem Druck, Seitentaste radiert, Hover zeigt Pinselgröße und Farbe, Handballen werden ignoriert
+- **Oberfläche:** helles oder dunkles Grafit-Design (folgt dem Android-Dunkelmodus, in den Einstellungen umschaltbar) mit schwebenden Werkzeugleisten über der Leinwand: oben links Logo (Galerie) und Bildname (Datei-Menü), in der Mitte die Malwerkzeuge, rechts Verlauf, Ansicht und Ebenen, am linken Rand Farbe, Palette und Größe. Das aktive Werkzeug ist bernsteinfarben hinterlegt, eingeschaltete Funktionen (Symmetrie, Auswahl, Hilfslinien, Ebenen-Panel) grau. Lange drücken auf einen Knopf zeigt seinen Namen.
+- **S Pen:** Strichbreite folgt dem Druck, Seitentaste radiert (oder nimmt Farbe auf), Hover zeigt Pinselgröße und Farbe, Handballen werden ignoriert
+- **Einstellungen:** was ein Finger beim Ziehen macht (automatisch, zeichnen, Bild verschieben, nichts), Farbe aufnehmen per langem Druck, Drehen mit zwei Fingern, Tipp-Gesten für Undo/Redo, Funktion der Stift-Seitentaste, Stift-Kalibrierung, hell oder dunkel. Alles gilt sofort und bleibt gespeichert.
 - **Pinsel:** 21 Vorlagen (Stifte, Marker, Bleistifte, Kohle, Kreide, Airbrush, weiche und harte Pinsel, Aquarell, Tusche, Kalligraphie, Spritzer, Sprühdose, Verwischen), Auswahl mit Vorschau
 - **Pinsel-Editor:** Form (rund, körnig, Kreide, Spritzer), Härte, Rundheit, Winkel (auch der Strichrichtung folgend), Abstand, Streuung, Zufall für Größe, Winkel und Fluss, Deckkraft, Fluss, Papierkörnung, Verwischen, Dynamik über Druck, Neigung und Tempo. Eigene Pinsel werden gespeichert. Name und Live-Vorschau bleiben oben, die Einstellungen liegen in Tabs (Kopf, Strich, Farbe, Dynamik), Werte stehen in Prozent oder Grad. Regler, die beim aktuellen Pinsel nichts bewirken (z. B. der Kopf bei Abstand 0), sind ausgegraut.
 - **Stift-Kalibrierung:** Kurven für Druck, Neigung und Tempo, gelten für alle Pinsel
@@ -49,8 +50,8 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 
 | Was | Wie |
 |---|---|
-| Malen | S Pen. Ohne Stift (Emulator, Handy) malt ein Finger. |
-| Radieren | Seitentaste gedrückt halten oder den Radierer antippen |
+| Malen | S Pen. Ohne Stift (Emulator, Handy) malt ein Finger. Ob Finger malen, lässt sich in den Einstellungen festlegen. |
+| Radieren | Seitentaste gedrückt halten (einstellbar) oder den Radierer antippen |
 | Größe | Senkrechter Regler unten in der Farbleiste links, darüber die Größe in px |
 | Farbe wählen | Runder Farb-Knopf oben in der Farbleiste öffnet daneben Farbrad, Helligkeit, Hex-Feld und Palette. Jede Änderung gilt sofort; „Alt“ antippen nimmt die vorherige Farbe zurück, außerhalb tippen schließt. Palette: antippen = Farbe nehmen, lange drücken = entfernen, „+“ = aktuelle Farbe aufnehmen. Die Schnellfarben darunter antippen = Farbe nehmen. |
 | Hilfslinien | Hilfslinien-Button (Fluchtpunkt-Symbol): Perspektive oder isometrisch wählen, „Punkte verschieben“ (dann die orangen Punkte mit dem Stift ziehen, zum Beenden den nun bernsteinfarbenen Button antippen), „Pinsel rastet an Linien ein“ an/aus, „Hilfslinien aus“. Ein Strich nimmt die Linie, deren Richtung am besten zur ersten Bewegung passt. |
@@ -63,7 +64,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Verflüssigen | Werkzeug „Verflüssigen“, Art und Stärke unter „Optionen…“, Größe über den Größen-Regler |
 | Symmetrie | Symmetrie-Button: Aus, Vertikal, Horizontal, Vertikal + horizontal, Radial…, Kaleidoskop… |
 | Pinsel wählen, bearbeiten | Pinsel-Button (zeigt den Namen des aktuellen Pinsels). Ist gerade Radierer, Pipette oder ein anderes Werkzeug aktiv, schaltet der erste Tipp zurück auf den Pinsel, der nächste öffnet die Auswahl; lange drücken öffnet sie immer (auch für Formen, die mit dem Pinsel gezeichnet werden). Die Auswahl klappt unter dem Knopf auf, als Raster mit Probestrich: Pinsel antippen, „Bearbeiten“ für den aktuellen, „Stift kalibrieren“. Eine Vorlage bearbeiten speichert einen neuen eigenen Pinsel. Eigene Pinsel lassen sich überschreiben und löschen. |
-| Zoomen, verschieben, drehen | Zwei Finger. Sobald der Stift einmal benutzt wurde, malen Finger nicht mehr. |
+| Zoomen, verschieben, drehen | Zwei Finger. Sobald der Stift einmal benutzt wurde, malen Finger nicht mehr. Einstellungen: ein Finger kann stattdessen immer malen, das Bild verschieben oder nichts tun; Drehen lässt sich abschalten. |
 | Undo, Redo | Mit zwei bzw. drei Fingern kurz tippen, oder die Buttons. Undo lange drücken = Verlauf-Schieberegler |
 | Versionen | Bildname oben links → „Versionen…“ (oder in der Galerie „⋯“ → „Versionen…“): Version antippen = wiederherstellen, als neues Bild öffnen, benennen (dann bleibt sie) oder löschen. „Sicherungspunkt…“ sichert den jetzigen Stand mit Namen. |
 | Farbe aus dem Bild nehmen | Pipette und dann ins Bild tippen, oder mit einem Finger lange drücken (sobald der Stift benutzt wurde) |
@@ -73,7 +74,8 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Transformieren | Auswahl-Button → Transformieren, Verzerren oder Verformen. Mit dem Stift ziehen = verschieben, blaue Punkte ziehen = verzerren/verformen, zwei Finger = skalieren und drehen (nur Transformieren). Menü: Fertig, spiegeln, Abbrechen. Undo bricht ebenfalls ab. |
 | Ebenen | Ebenen-Button (rechts oben) öffnet das Panel. Zeile antippen = Ebene wählen, Auge = ein-/ausblenden, „+“ = neue Ebene, „⋯“ oder lange drücken = Optionen. Ebenen mit Schnittmaske sind mit einem Pfeil eingerückt. |
 | Galerie | Logo oben links: Bild antippen = öffnen, „⋯“ oder lange drücken = umbenennen, Versionen, duplizieren oder löschen. Oben „Öffnen“, Sichern/Wiederherstellen und „Neues Bild“. Das aktuelle Bild hat einen bernsteinfarbenen Rahmen, antippen führt zurück; es lässt sich nicht löschen. Zurück-Geste schließt die Galerie. |
-| Hell oder dunkel | Galerie → Design-Knopf (halber Kreis): „Wie Android“, „Hell“ oder „Dunkel“ (ab Android 12). Das Bild und der Undo-Verlauf bleiben beim Umschalten erhalten. |
+| Einstellungen | Datei-Menü (Bildname) → „Einstellungen…“ oder Galerie → Zahnrad |
+| Hell oder dunkel | Einstellungen → Design: „Wie Android“, „Hell“ oder „Dunkel“ (ab Android 12). Das Bild und der Undo-Verlauf bleiben beim Umschalten erhalten. |
 | Speichern, öffnen, exportieren | Bildname oben links: Umbenennen, Neues Bild (Größe, Papierfarbe), Öffnen (`.yfpaint`, `.psd`), Versionen, Papierfarbe, Bild importieren, Foto aufnehmen, „Exportieren…“ (PNG, JPEG, WebP, PSD, Ebenen als ZIP, Projekt, Zeitraffer-Video), „Galerie sichern (ZIP)…“, „Galerie wiederherstellen…“ |
 
 ## Bauen und installieren
