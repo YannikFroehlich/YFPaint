@@ -55,6 +55,8 @@ private const val CHECKPOINT_EVERY = 25
 private const val MAX_CHECKPOINTS = 3
 // Holding the pen still this long at the end of a stroke turns it into a line, ellipse or rectangle.
 private const val SHAPE_HOLD_MS = 600L
+// A flood fill still running after this long says so in a note.
+private const val FILL_NOTE_MS = 300L
 // Screen distance within which the pen grabs a transform handle or closes a polygon.
 private const val GRAB_PX = 48f
 // Screen distance the pen moves before a snapping stroke picks the guide line it follows.
@@ -236,8 +238,9 @@ class PaintView(context: Context) : View(context) {
     // Three fingers dragged: axis 1 = vertical (dy), 2 = horizontal (dx), screen px from where they started;
     // axis 0 = the gesture ended.
     var onAdjust: (axis: Int, delta: Float) -> Unit = { _, _ -> }
-    // Undo or redo (button or finger tap) took back or brought back a step; the text names it.
-    var onStep: (String) -> Unit = {}
+    // A short message for the user: which step undo or redo (button or finger tap) took back or brought back,
+    // a fill that takes a while.
+    var onNote: (String) -> Unit = {}
     var mode = Mode.DRAW
         private set(v) {
             field = v
@@ -944,11 +947,9 @@ class PaintView(context: Context) : View(context) {
                     }
                 }
             }
-            SelTool.WAND -> {
-                val src = if (fillAll) export() else layers[active].bitmap
-                val r = floodFill(src, pt[0].toInt(), pt[1].toInt(), fillTolerance)
-                if (fillAll) src.recycle()
-                if (r != null) finishSelection(Masks.place(docW, docH, r.first, r.second, r.third))
+            SelTool.WAND -> floodLater(pt[0], pt[1], layers[active]) { r ->
+                // Dropped if the selection tool was left meanwhile.
+                if (mode == Mode.SELECT) finishSelection(Masks.place(docW, docH, r.first, r.second, r.third))
             }
             SelTool.RANGE -> {
                 val src = if (fillAll) export() else layers[active].bitmap
@@ -1360,7 +1361,7 @@ class PaintView(context: Context) : View(context) {
         redoStack.add(op)
         if (undoState(op)) rebuild(op.layer)
         if (op !is Select) onEdit()
-        onStep("Rückgängig: " + stepLabel(history.size))
+        onNote("Rückgängig: " + stepLabel(history.size))
     }
 
     fun redo() {
@@ -1374,7 +1375,7 @@ class PaintView(context: Context) : View(context) {
             invalidate()
         }
         if (op !is Select) onEdit()
-        onStep("Wiederholen: " + stepLabel(history.size - 1))
+        onNote("Wiederholen: " + stepLabel(history.size - 1))
     }
 
     // What undo and redo change besides layer pixels: the layer list and the selection (a transform moved the
@@ -1744,13 +1745,51 @@ class PaintView(context: Context) : View(context) {
     }
 
     // Fills the connected area under the point; inside a selection only the part of it that is selected.
+    // Color, selection and lock are taken at the tap, not when the fill is done.
     private fun fillAt(x: Float, y: Float, erase: Boolean, l: Layer) {
+        val c = color
+        val sel = selMask
+        val lock = l.lockAlpha
+        floodLater(x, y, l) { r ->
+            // Floating pixels go down first, so the fill lands after the transform in the history as on screen.
+            commitSelection()
+            val area = sel?.let { Masks.intersect(r.first, r.second, r.third, it) } ?: r.first
+            push(Fill(l, area, r.second, r.third, c, erase, lock))
+        }
+    }
+
+    private var flooding = false
+
+    // Flood fill for the fill tool and the magic wand. The pixels are read here (drawing goes on meanwhile and must
+    // not change them under the fill), the fill runs on a thread, and apply() gets the result back on the UI thread,
+    // unless layer l is gone by then (deleted, other picture). One at a time; taps meanwhile are ignored. A fill
+    // that takes a while shows a note. The result is a stored mask, so a stroke drawn meanwhile can't change it.
+    private fun floodLater(x: Float, y: Float, l: Layer, apply: (Triple<Bitmap, Int, Int>) -> Unit) {
+        if (flooding) return
         val src = if (fillAll) export() else l.bitmap
-        val r = floodFill(src, x.toInt(), y.toInt(), fillTolerance)
-        if (fillAll) src.recycle()
-        if (r == null) return
-        val area = selMask?.let { Masks.intersect(r.first, r.second, r.third, it) } ?: r.first
-        push(Fill(l, area, r.second, r.third, color, erase, l.lockAlpha))
+        val w = src.width
+        val h = src.height
+        val px = try {
+            IntArray(w * h).also { src.getPixels(it, 0, w, 0, 0, w, h) }
+        } catch (e: OutOfMemoryError) {
+            return onNote("Zu wenig Speicher zum Füllen")
+        } finally {
+            if (fillAll) src.recycle()
+        }
+        val tol = fillTolerance
+        flooding = true
+        val slow = Runnable { onNote("Wird berechnet…") }
+        postDelayed(slow, FILL_NOTE_MS)
+        Thread {
+            val r = runCatching { floodFill(px, w, h, x.toInt(), y.toInt(), tol) }
+            post {
+                removeCallbacks(slow)
+                flooding = false
+                r.exceptionOrNull()?.let { onNote("Füllen fehlgeschlagen: ${it.message ?: it.javaClass.simpleName}") }
+                val m = r.getOrNull() ?: return@post
+                if (layers.any { it === l || it.mask === l }) apply(m)
+            }
+        }.start()
     }
 
     // Pen tilt as 0 (upright) .. 1 (flat). h = history index, -1 = current sample. Fingers report 0.

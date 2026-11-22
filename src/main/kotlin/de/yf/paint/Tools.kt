@@ -133,14 +133,10 @@ fun recognizeShape(pts: List<PaintView.Point>): List<PaintView.Point>? {
 }
 
 // Pixels connected to (x, y) whose color is within tolerance (0..1, per channel) of it, grown by 1 px so
-// anti-aliased edges get covered too. Returns the mask cropped to its bounds as ALPHA_8, with its left/top.
-// ponytail: whole-image IntArray on the UI thread (~20 MB, ~0.1 s at screen size); move to a thread if big canvases lag.
-fun floodFill(src: Bitmap, x: Int, y: Int, tolerance: Float): Triple<Bitmap, Int, Int>? {
-    val w = src.width
-    val h = src.height
+// anti-aliased edges get covered too. px: the image's pixels (w × h). Returns the mask cropped to its bounds as
+// ALPHA_8, with its left/top. Touches only its arguments, so it runs on any thread (PaintView.floodLater).
+fun floodFill(px: IntArray, w: Int, h: Int, x: Int, y: Int, tolerance: Float): Triple<Bitmap, Int, Int>? {
     if (x !in 0 until w || y !in 0 until h) return null
-    val px = IntArray(w * h)
-    src.getPixels(px, 0, w, 0, 0, w, h)
     val target = px[y * w + x]
     val tol = (tolerance * 255).roundToInt()
     fun near(c: Int) = abs((c ushr 24) - (target ushr 24)) <= tol &&

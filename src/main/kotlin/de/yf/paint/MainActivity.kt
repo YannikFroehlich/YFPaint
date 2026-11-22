@@ -577,7 +577,7 @@ class MainActivity : Activity() {
         // Three-finger drag: up = bigger, down = smaller (double or half every 150 dp); right = more opaque, left = less
         // (100 % over 400 dp). Measured from the values when the gesture started.
         var adjustFrom: Pair<Float, Float>? = null
-        paintView.onStep = { note(it) }
+        paintView.onNote = { note(it) }
         paintView.onAdjust = { axis, delta ->
             val pv = paintView
             val (size0, opacity0) = adjustFrom ?: (pv.size to pv.opacity).also { adjustFrom = it }
