@@ -208,6 +208,7 @@ class StrokeRenderer {
     }
     private val stampPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val layerPaint = Paint()
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val grainPaint = Paint().apply {
         shader = Tips.grain
         blendMode = BlendMode.DST_OUT
@@ -216,8 +217,9 @@ class StrokeRenderer {
 
     fun draw(canvas: Canvas, s: PaintView.Stroke) = drawMore(canvas, Cursor(s), complete = true)
 
-    // A finished stroke as it ends up in its layer: stroke opacity, locked transparency and grain applied once
-    // to the whole stroke. The smudge brush works on the layer pixels directly, so it gets none of these.
+    // A finished stroke as it ends up in its layer: its fill and symmetric copies, then stroke opacity, locked
+    // transparency and grain applied once to all of it. The smudge brush works on the layer pixels directly,
+    // so it gets none of these.
     fun drawFinished(canvas: Canvas, s: PaintView.Stroke) {
         val b = s.brush
         if (b.smudge > 0f && !s.erase) {
@@ -227,23 +229,46 @@ class StrokeRenderer {
         val faded = b.opacity < 1f && !s.erase
         val atop = s.lockAlpha && !s.erase
         val grain = b.grain > 0f && !s.erase
-        if (!faded && !atop && !grain) {
+        val wrap = faded || atop || grain
+        if (wrap) {
+            strokeBounds(s, bounds)
+            layerPaint.alpha = if (faded) (b.opacity * 255).toInt() else 255
+            layerPaint.blendMode = if (atop) BlendMode.SRC_ATOP else BlendMode.SRC_OVER
+            canvas.saveLayer(bounds, layerPaint)
+        }
+        val copies = s.sym?.matrices ?: listOf(null)
+        for (m in copies) {
+            if (m != null) {
+                canvas.save()
+                canvas.concat(m)
+            }
+            if (s.fill) fillShape(canvas, s)
             draw(canvas, s)
-            return
+            if (m != null) canvas.restore()
         }
-        strokeBounds(s, bounds)
-        layerPaint.alpha = if (faded) (b.opacity * 255).toInt() else 255
-        layerPaint.blendMode = if (atop) BlendMode.SRC_ATOP else BlendMode.SRC_OVER
-        canvas.saveLayer(bounds, layerPaint)
-        draw(canvas, s)
-        if (grain) {
-            grainPaint.alpha = (b.grain * 255).toInt()
-            canvas.drawRect(bounds, grainPaint)
+        if (wrap) {
+            if (grain) {
+                grainPaint.alpha = (b.grain * 255).toInt()
+                canvas.drawRect(bounds, grainPaint)
+            }
+            canvas.restore()
         }
-        canvas.restore()
     }
 
-    // Everything the stroke can touch, with room for tilt, scatter and size jitter.
+    // Closed shapes drawn with "filled": the area inside the points, in the stroke color.
+    private fun fillShape(canvas: Canvas, s: PaintView.Stroke) {
+        val pts = s.points
+        if (pts.size < 3) return
+        path.reset()
+        path.moveTo(pts[0].x, pts[0].y)
+        for (p in pts) path.lineTo(p.x, p.y)
+        path.close()
+        fillPaint.color = s.color
+        fillPaint.xfermode = if (s.erase) eraseMode else null
+        canvas.drawPath(path, fillPaint)
+    }
+
+    // Everything the stroke and its symmetric copies can touch, with room for tilt, scatter and size jitter.
     private fun strokeBounds(s: PaintView.Stroke, out: RectF) {
         val p0 = s.points.firstOrNull() ?: return out.setEmpty()
         out.set(p0.x, p0.y, p0.x, p0.y)
@@ -251,6 +276,13 @@ class StrokeRenderer {
         val b = s.brush
         val m = s.size * (1 + b.tiltSize + maxOf(0f, b.velocitySize)) * (1 + 2 * b.scatter) + 2
         out.inset(-m, -m)
+        val sym = s.sym ?: return
+        val one = RectF(out)
+        val r = RectF()
+        for (mx in sym.matrices) {
+            mx.mapRect(r, one)
+            out.union(r)
+        }
     }
 
     // complete = no more points will come, so the end of the stroke can be drawn too.

@@ -17,7 +17,9 @@ import android.view.ViewConfiguration
 import androidx.input.motionprediction.MotionEventPredictor
 import kotlin.math.PI
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.sin
 import kotlin.random.Random
 
 // Calibration knobs: 1 = raw input, lower = less jitter.
@@ -33,6 +35,8 @@ private const val TAP_MS = 250L
 private const val CHECKPOINT_EVERY = 25
 // ponytail: checkpoints are full-size bitmap copies (~18 MB each); fewer per layer = less memory, slower deep undo.
 private const val MAX_CHECKPOINTS = 3
+// Holding the pen still this long at the end of a stroke turns it into a line, ellipse or rectangle.
+private const val SHAPE_HOLD_MS = 600L
 
 class PaintView(context: Context) : View(context) {
     enum class Mode { DRAW, LASSO, TRANSFORM }
@@ -70,16 +74,24 @@ class PaintView(context: Context) : View(context) {
 
     // History entries. Undo replays all ops of a layer, so every op must render the same way every time.
     sealed class Op(val layer: Layer)
-    // seed: stamp randomness, identical on every replay. lockAlpha and curves: as they were when the stroke was drawn.
+    // seed: stamp randomness, identical on every replay. lockAlpha, curves, sym: as they were when the stroke was drawn.
+    // fill: also fill the area inside the points (filled shapes).
     class Stroke(
         layer: Layer, val color: Int, val size: Float, val brush: Brush, val erase: Boolean,
         val seed: Int = Random.nextInt(), val lockAlpha: Boolean = false, val curves: Curves = Curves(),
+        val sym: Symmetry? = null, val fill: Boolean = false,
     ) : Op(layer) {
         val points = ArrayList<Point>()
 
-        fun emptyCopy() = Stroke(layer, color, size, brush, erase, seed, lockAlpha, curves)
+        fun emptyCopy() = Stroke(layer, color, size, brush, erase, seed, lockAlpha, curves, sym, fill)
     }
     class Clear(layer: Layer) : Op(layer)
+    // Flood fill: the filled area is computed once and kept as a mask, so replay doesn't depend on other layers.
+    class Fill(layer: Layer, val mask: Bitmap, val left: Int, val top: Int, val color: Int, val erase: Boolean, val lockAlpha: Boolean) : Op(layer)
+    class Gradient(
+        layer: Layer, val type: Tool, val x0: Float, val y0: Float, val x1: Float, val y1: Float,
+        val color: Int, val erase: Boolean, val lockAlpha: Boolean,
+    ) : Op(layer)
     class Transform(layer: Layer, val path: Path, val matrix: Matrix) : Op(layer)
     // Layer list changes (add, delete, duplicate, merge, reorder). Draws nothing; undo puts the old list back.
     class Structure(layer: Layer, val before: List<Layer>, val after: List<Layer>, val activeBefore: Int, val activeAfter: Int) : Op(layer)
@@ -103,6 +115,19 @@ class PaintView(context: Context) : View(context) {
     var curves = Curves()
     // Next touch picks a color instead of drawing.
     var picking = false
+    var tool = Tool.BRUSH
+    var fillTolerance = 0.1f
+    // Fill: true = the area as seen (all visible layers), false = the active layer only.
+    var fillAll = false
+    var shapeFill = false
+    // 0 = raw pen position, 1 = strongest smoothing (the line trails behind the pen).
+    var smoothing = 0f
+    var symType: SymType? = null
+        set(v) {
+            field = v
+            invalidate()
+        }
+    var symN = 6
     var paper = Color.WHITE
         set(v) {
             field = v
@@ -134,6 +159,31 @@ class PaintView(context: Context) : View(context) {
     private val history = ArrayList<Op>()
     private val redoStack = ArrayList<Op>()
     private var current: Stroke? = null
+    // Gradient being dragged; drawn live, recorded on pen up.
+    private var preview: Gradient? = null
+    private var startX = 0f
+    private var startY = 0f
+    // Unsmoothed pen position in document coordinates, so a smoothed stroke can end where the pen did.
+    private var rawX = 0f
+    private var rawY = 0f
+    // Hold-to-shape: screen position the pen has been resting at, and whether the stroke became a shape.
+    private var holdX = 0f
+    private var holdY = 0f
+    private var shaped = false
+    private val holdToShape = Runnable {
+        val s = current ?: return@Runnable
+        if (direct != null || shaped) return@Runnable
+        val pts = recognizeShape(s.points) ?: return@Runnable
+        s.points.clear()
+        s.points.addAll(pts)
+        shaped = true
+        // The wet layer only knows the freehand points; show the shape through the normal view instead.
+        if (wetActive) {
+            wetActive = false
+            wet?.end()
+        }
+        invalidate()
+    }
     private var lasso: ArrayList<Point>? = null
     private var selection: Selection? = null
     private var pointerId = -1
@@ -177,6 +227,12 @@ class PaintView(context: Context) : View(context) {
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val layerPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val maskPaint = Paint().apply { blendMode = BlendMode.DST_IN }
+    private val opPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+    private val atopPaint = Paint().apply { blendMode = BlendMode.SRC_ATOP }
+    private val guidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0x9000A0FF.toInt()
+    }
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -225,7 +281,19 @@ class PaintView(context: Context) : View(context) {
             for (p in pts) path.lineTo(p.x, p.y)
             outline(canvas, path, zoom)
         }
-        if (hovering && mode == Mode.DRAW && !picking) {
+        symType?.let { t ->
+            // Symmetry guides: mirror axes as lines, radial segments as rays from the center.
+            val sym = Symmetry(t, symN, docW / 2f, docH / 2f)
+            val len = hypot(docW.toFloat(), docH.toFloat())
+            guidePaint.strokeWidth = 1.5f / zoom
+            for ((deg, full) in sym.guides) {
+                val a = Math.toRadians(deg.toDouble())
+                val dx = (cos(a) * len).toFloat()
+                val dy = (sin(a) * len).toFloat()
+                canvas.drawLine(if (full) sym.cx - dx else sym.cx, if (full) sym.cy - dy else sym.cy, sym.cx + dx, sym.cy + dy, guidePaint)
+            }
+        }
+        if (hovering && mode == Mode.DRAW && !picking && (tool == Tool.BRUSH || tool.shape)) {
             linePaint.color = if (eraser) Color.GRAY else color
             linePaint.strokeWidth = 2f / zoom
             canvas.drawCircle(hoverX, hoverY, size / 2, linePaint)
@@ -266,23 +334,21 @@ class PaintView(context: Context) : View(context) {
                         val sideButton = e.buttonState and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_SECONDARY) != 0
                         val erase = eraser || sideButton || tool == MotionEvent.TOOL_TYPE_ERASER
                         val l = layers[active].also { it.visible = true }
-                        val s = Stroke(l, color, size, brush, erase, lockAlpha = l.lockAlpha, curves = curves)
-                        current = s
-                        smoothP = e.getPressure(i)
-                        smoothV = 0f
-                        lastSX = e.getX(i)
-                        lastSY = e.getY(i)
-                        lastT = e.eventTime
-                        add(e.getX(i), e.getY(i), e.getPressure(i), tiltOf(e, i, -1), e.eventTime)
-                        if (brush.smudge > 0f && !erase) {
-                            direct = StrokeRenderer.Cursor(s)
-                            drawDirect()
-                        }
-                        wet?.takeIf { wetExact(s) }?.let {
-                            it.begin(s, docToScreen, docRect)
-                            wetActive = true
-                            wetSent = 0
-                            sendWet()
+                        startX = pt[0]
+                        startY = pt[1]
+                        // this.tool: the local `tool` here is the pointer's tool type.
+                        val t = this.tool
+                        when {
+                            t == Tool.FILL -> {
+                                fillAt(pt[0], pt[1], erase, l)
+                                pointerId = -1 // the rest of this touch does nothing
+                            }
+                            t.gradient -> preview = Gradient(l, t, startX, startY, startX, startY, color, erase, l.lockAlpha)
+                            t.shape -> current = Stroke(
+                                l, color, size, brush, erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
+                                fill = shapeFill && t != Tool.LINE,
+                            ).apply { points.addAll(shapePoints(t, startX, startY, startX, startY, 1f)) }
+                            else -> startBrush(e, i, l, erase)
                         }
                     }
                     Mode.LASSO -> lasso = arrayListOf(Point(pt[0], pt[1], 0f))
@@ -297,17 +363,38 @@ class PaintView(context: Context) : View(context) {
                 val i = e.findPointerIndex(pointerId)
                 if (i < 0) return true
                 when (mode) {
-                    // The pen samples faster than the display refreshes: use the batched points too.
-                    Mode.DRAW -> {
-                        for (h in 0 until e.historySize) {
-                            add(e.getHistoricalX(i, h), e.getHistoricalY(i, h), e.getHistoricalPressure(i, h), tiltOf(e, i, h), e.getHistoricalEventTime(h))
+                    Mode.DRAW -> when {
+                        tool.gradient -> {
+                            toDoc(e.getX(i), e.getY(i))
+                            preview = preview?.let { Gradient(it.layer, it.type, startX, startY, pt[0], pt[1], it.color, it.erase, it.lockAlpha) }
                         }
-                        add(e.getX(i), e.getY(i), e.getPressure(i), tiltOf(e, i, -1), e.eventTime)
-                        drawDirect()
-                        // The wet layer shows the stroke; redrawing this whole view per move is exactly the latency we skip.
-                        if (wetActive) {
-                            sendWet()
-                            return true
+                        tool.shape -> {
+                            toDoc(e.getX(i), e.getY(i))
+                            current?.points?.apply {
+                                clear()
+                                addAll(shapePoints(tool, startX, startY, pt[0], pt[1], 1f))
+                            }
+                        }
+                        else -> {
+                            if (shaped) return true // the shape stays as recognized until the pen lifts
+                            // Pen moved on: restart the hold-to-shape timer.
+                            if (hypot(e.getX(i) - holdX, e.getY(i) - holdY) > slop) {
+                                holdX = e.getX(i)
+                                holdY = e.getY(i)
+                                removeCallbacks(holdToShape)
+                                postDelayed(holdToShape, SHAPE_HOLD_MS)
+                            }
+                            // The pen samples faster than the display refreshes: use the batched points too.
+                            for (h in 0 until e.historySize) {
+                                add(e.getHistoricalX(i, h), e.getHistoricalY(i, h), e.getHistoricalPressure(i, h), tiltOf(e, i, h), e.getHistoricalEventTime(h))
+                            }
+                            add(e.getX(i), e.getY(i), e.getPressure(i), tiltOf(e, i, -1), e.eventTime)
+                            drawDirect()
+                            // The wet layer shows the stroke; redrawing this whole view per move is exactly the latency we skip.
+                            if (wetActive) {
+                                sendWet()
+                                return true
+                            }
                         }
                     }
                     Mode.LASSO -> {
@@ -325,8 +412,16 @@ class PaintView(context: Context) : View(context) {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 removeCallbacks(longPress)
                 if (e.getPointerId(e.actionIndex) != pointerId) return true
+                removeCallbacks(holdToShape)
                 // FLAG_CANCELED: the system decided this pointer was a palm after all; release() drops the stroke.
-                if (e.flags and MotionEvent.FLAG_CANCELED == 0) current?.let { finishStroke(it) }
+                if (e.flags and MotionEvent.FLAG_CANCELED == 0) {
+                    preview?.let { if (hypot(it.x1 - it.x0, it.y1 - it.y0) > 2) push(it) }
+                    current?.let { s ->
+                        // Smoothing trails behind the pen: let the stroke end where the pen lifted.
+                        if (smoothing > 0f && tool == Tool.BRUSH && !shaped) s.points.add(Point(rawX, rawY, smoothP, lastTilt, smoothV))
+                        finishStroke(s)
+                    }
+                }
                 lasso?.let { closeLasso(it) }
                 release()
             }
@@ -620,7 +715,8 @@ class PaintView(context: Context) : View(context) {
             if (!l.clip) base = l
             val clipTo = base.takeIf { l.clip && it != null }
             if (!l.visible || clipTo?.visible == false) continue
-            val stroke = current?.takeIf { live && !wetActive && direct == null && it.layer === l }
+            val stroke: Op? = current?.takeIf { live && !wetActive && direct == null && it.layer === l }
+                ?: preview?.takeIf { live && it.layer === l }
             val sel = selection?.takeIf { live && it.layer === l }
             layerPaint.alpha = (l.opacity * 255).toInt()
             layerPaint.blendMode = l.blend
@@ -683,6 +779,9 @@ class PaintView(context: Context) : View(context) {
         if (direct != null && c != null) rebuild(c.layer)
         direct = null
         current = null
+        preview = null
+        shaped = false
+        removeCallbacks(holdToShape)
         lasso = null
         pointerId = -1
         if (wetActive) {
@@ -720,6 +819,7 @@ class PaintView(context: Context) : View(context) {
     private fun wetExact(s: Stroke): Boolean {
         val above = layers.subList(layers.indexOf(s.layer) + 1, layers.size)
         return !s.erase && !s.lockAlpha && s.brush.opacity == 1f && s.brush.grain == 0f && s.brush.smudge == 0f &&
+            s.sym == null && !s.fill &&
             s.layer.opacity == 1f && !s.layer.clip &&
             s.layer.blend == BlendMode.SRC_OVER && above.none { it.visible }
     }
@@ -755,8 +855,55 @@ class PaintView(context: Context) : View(context) {
         }
         lastTilt = tilt
         toDoc(x, y)
+        rawX = pt[0]
+        rawY = pt[1]
+        var dx = pt[0]
+        var dy = pt[1]
+        // Smoothing: the stroke follows the pen only part of the way each sample, which evens out wobbles.
+        val last = current?.points?.lastOrNull()
+        if (last != null && smoothing > 0f) {
+            val k = 1 - smoothing * 0.92f
+            dx = last.x + (dx - last.x) * k
+            dy = last.y + (dy - last.y) * k
+        }
         smoothP += (p - smoothP) * PRESSURE_SMOOTHING
-        current?.points?.add(Point(pt[0], pt[1], smoothP, tilt, smoothV))
+        current?.points?.add(Point(dx, dy, smoothP, tilt, smoothV))
+    }
+
+    private fun currentSym() = symType?.let { Symmetry(it, symN, docW / 2f, docH / 2f) }
+
+    private fun startBrush(e: MotionEvent, i: Int, l: Layer, erase: Boolean) {
+        val smudge = brush.smudge > 0f && !erase
+        // Smudge works on the layer pixels where the pen is, so it has no symmetric copies.
+        val s = Stroke(l, color, size, brush, erase, lockAlpha = l.lockAlpha, curves = curves, sym = if (smudge) null else currentSym())
+        current = s
+        smoothP = e.getPressure(i)
+        smoothV = 0f
+        lastSX = e.getX(i)
+        lastSY = e.getY(i)
+        lastT = e.eventTime
+        add(e.getX(i), e.getY(i), e.getPressure(i), tiltOf(e, i, -1), e.eventTime)
+        shaped = false
+        holdX = e.getX(i)
+        holdY = e.getY(i)
+        postDelayed(holdToShape, SHAPE_HOLD_MS)
+        if (smudge) {
+            direct = StrokeRenderer.Cursor(s)
+            drawDirect()
+        }
+        wet?.takeIf { wetExact(s) }?.let {
+            it.begin(s, docToScreen, docRect)
+            wetActive = true
+            wetSent = 0
+            sendWet()
+        }
+    }
+
+    private fun fillAt(x: Float, y: Float, erase: Boolean, l: Layer) {
+        val src = if (fillAll) export() else l.bitmap
+        val r = floodFill(src, x.toInt(), y.toInt(), fillTolerance)
+        if (fillAll) src.recycle()
+        if (r != null) push(Fill(l, r.first, r.second, r.third, color, erase, l.lockAlpha))
     }
 
     // Pen tilt as 0 (upright) .. 1 (flat). h = history index, -1 = current sample. Fingers report 0.
@@ -826,6 +973,24 @@ class PaintView(context: Context) : View(context) {
                 lifted.recycle()
             }
             is Stroke -> strokeRenderer.drawFinished(canvas, op)
+            is Fill -> {
+                opPaint.shader = null
+                opPaint.color = op.color
+                opPaint.blendMode = if (op.erase) BlendMode.DST_OUT else BlendMode.SRC_OVER
+                val atop = op.lockAlpha && !op.erase
+                if (atop) canvas.saveLayer(null, atopPaint)
+                canvas.drawBitmap(op.mask, op.left.toFloat(), op.top.toFloat(), opPaint)
+                if (atop) canvas.restore()
+            }
+            is Gradient -> {
+                opPaint.shader = gradientShader(op.type, op.x0, op.y0, op.x1, op.y1, op.color)
+                opPaint.blendMode = if (op.erase) BlendMode.DST_OUT else BlendMode.SRC_OVER
+                val atop = op.lockAlpha && !op.erase
+                if (atop) canvas.saveLayer(null, atopPaint)
+                canvas.drawPaint(opPaint)
+                if (atop) canvas.restore()
+                opPaint.shader = null
+            }
             is Structure -> {}
         }
     }
