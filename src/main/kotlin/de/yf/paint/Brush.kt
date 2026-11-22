@@ -1,58 +1,201 @@
 package de.yf.paint
 
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.BlendMode
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
+import android.graphics.Shader
+import org.json.JSONObject
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.random.Random
 
-// Calibration knobs: tune by feel on the real device.
-private const val MIN_WIDTH = 0.15f     // width at zero pressure, as fraction of brush size
-private const val PRESSURE_GAMMA = 1.0f // >1 = softer start, <1 = gets thick faster
+enum class Tip(val label: String) { ROUND("Rund"), GRAIN("Körnig"), CHALK("Kreide"), SPLATTER("Spritzer") }
 
-// spacing: distance between stamps as fraction of the stroke width (0 = smooth path, no stamps).
-// flow: opacity of a single stamp; overlapping stamps build up.
-// opacity: opacity of the whole stroke, applied once, so overlaps inside one stroke don't darken.
-enum class Brush(val label: String, val spacing: Float, val flow: Float, val opacity: Float) {
-    PEN("Stift", 0f, 1f, 1f),
-    MARKER("Marker", 0f, 1f, 0.5f),
-    PENCIL("Bleistift", 0.3f, 0.5f, 1f),
-    AIRBRUSH("Airbrush", 0.08f, 0.08f, 1f);
+// Pen response curves as gamma: 1 = linear, >1 = softer start, <1 = rises faster.
+// Every stroke keeps the curves it was drawn with, so changing them later doesn't change old strokes on replay.
+data class Curves(val pressure: Float = 1f, val tilt: Float = 1f, val velocity: Float = 1f)
 
-    // Stamp tip as alpha mask, drawn in the paint color. null = smooth path brush.
-    val tip: Bitmap? by lazy {
-        when (this) {
-            PENCIL -> tip(64) { d, r -> if (d < 1 && r.nextFloat() < 0.45f) r.nextFloat() else 0f }
-            AIRBRUSH -> tip(128) { d, _ -> 1 - d * d }
-            else -> null
+// A brush is immutable: editing makes a new one, strokes keep the one they were drawn with.
+// spacing: stamp distance as fraction of the width; 0 = smooth path (fast, low latency; the head settings don't apply).
+// flow: opacity of one stamp, stamps build up. opacity: of the whole stroke, overlaps inside one stroke don't darken.
+data class Brush(
+    val name: String,
+    val tip: Tip = Tip.ROUND,
+    val hardness: Float = 1f,       // round tip: 1 = hard edge, 0 = soft all the way
+    val spacing: Float = 0f,
+    val flow: Float = 1f,
+    val opacity: Float = 1f,
+    val roundness: Float = 1f,      // tip height / width
+    val angle: Float = 0f,          // degrees
+    val followStroke: Boolean = false,
+    val angleJitter: Float = 0f,    // 0..1 of a full turn
+    val sizeJitter: Float = 0f,
+    val flowJitter: Float = 0f,
+    val scatter: Float = 0f,        // random offset, in widths
+    val pressureSize: Float = 1f,   // how much pressure changes the width
+    val minSize: Float = 0.15f,     // width at zero pressure, as fraction of the size
+    val pressureFlow: Float = 0f,   // how much pressure changes the flow
+    val tiltSize: Float = 0f,       // a tilted pen makes the stroke up to (1 + tiltSize) times wider
+    val velocitySize: Float = 0f,   // -1..1: fast strokes thinner (<0) or wider (>0)
+    val grain: Float = 0f,          // paper texture cut out of the finished stroke
+    val smudge: Float = 0f,         // > 0: smudge brush, drags the layer's paint instead of painting
+    val custom: Boolean = false,
+) {
+    val smooth get() = spacing == 0f && smudge == 0f
+
+    fun width(size: Float, pt: PaintView.Point, cv: Curves): Float {
+        val p = pt.p.coerceIn(0f, 1f).pow(cv.pressure)
+        var w = size * (1 - pressureSize * (1 - (minSize + (1 - minSize) * p)))
+        w *= 1 + tiltSize * pt.tilt.coerceIn(0f, 1f).pow(cv.tilt)
+        w *= (1 + velocitySize * pt.v.coerceIn(0f, 1f).pow(cv.velocity)).coerceAtLeast(0.05f)
+        return w
+    }
+
+    fun flowAt(pt: PaintView.Point, cv: Curves) =
+        flow * (1 - pressureFlow * (1 - pt.p.coerceIn(0f, 1f).pow(cv.pressure)))
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("name", name).put("tip", tip.name).put("hardness", hardness.toDouble()).put("spacing", spacing.toDouble())
+        .put("flow", flow.toDouble()).put("opacity", opacity.toDouble()).put("roundness", roundness.toDouble())
+        .put("angle", angle.toDouble()).put("followStroke", followStroke).put("angleJitter", angleJitter.toDouble())
+        .put("sizeJitter", sizeJitter.toDouble()).put("flowJitter", flowJitter.toDouble()).put("scatter", scatter.toDouble())
+        .put("pressureSize", pressureSize.toDouble()).put("minSize", minSize.toDouble()).put("pressureFlow", pressureFlow.toDouble())
+        .put("tiltSize", tiltSize.toDouble()).put("velocitySize", velocitySize.toDouble()).put("grain", grain.toDouble())
+        .put("smudge", smudge.toDouble())
+
+    companion object {
+        // Missing fields fall back to the defaults, so brushes saved by older versions still load.
+        fun fromJson(o: JSONObject): Brush {
+            val d = Brush("")
+            fun f(key: String, def: Float) = o.optDouble(key, def.toDouble()).toFloat()
+            return Brush(
+                name = o.getString("name"),
+                tip = Tip.entries.find { it.name == o.optString("tip") } ?: d.tip,
+                hardness = f("hardness", d.hardness), spacing = f("spacing", d.spacing), flow = f("flow", d.flow),
+                opacity = f("opacity", d.opacity), roundness = f("roundness", d.roundness), angle = f("angle", d.angle),
+                followStroke = o.optBoolean("followStroke"), angleJitter = f("angleJitter", d.angleJitter),
+                sizeJitter = f("sizeJitter", d.sizeJitter), flowJitter = f("flowJitter", d.flowJitter),
+                scatter = f("scatter", d.scatter), pressureSize = f("pressureSize", d.pressureSize),
+                minSize = f("minSize", d.minSize), pressureFlow = f("pressureFlow", d.pressureFlow),
+                tiltSize = f("tiltSize", d.tiltSize), velocitySize = f("velocitySize", d.velocitySize),
+                grain = f("grain", d.grain), smudge = f("smudge", d.smudge), custom = true,
+            )
         }
     }
 }
 
-// alpha(d, random): d = distance from the tip center, 0..1 at the rim.
-private fun tip(n: Int, alpha: (Float, Random) -> Float): Bitmap {
-    val r = Random(1)
-    val px = IntArray(n * n) { i ->
-        val d = hypot(i % n - n / 2f + 0.5f, i / n - n / 2f + 0.5f) / (n / 2f)
-        (alpha(d, r).coerceIn(0f, 1f) * 255).toInt() shl 24
+object Brushes {
+    val presets = listOf(
+        Brush("Stift"),
+        Brush("Fineliner", pressureSize = 0f),
+        Brush("Tempo-Stift", pressureSize = 0.5f, velocitySize = -0.7f),
+        Brush("Marker", opacity = 0.5f, pressureSize = 0.3f),
+        Brush("Filzstift", hardness = 0.8f, spacing = 0.08f, flow = 0.7f, opacity = 0.9f, pressureSize = 0.4f),
+        Brush("Bleistift", tip = Tip.GRAIN, spacing = 0.3f, flow = 0.5f, angleJitter = 1f),
+        Brush("HB-Bleistift", tip = Tip.GRAIN, spacing = 0.2f, flow = 0.35f, angleJitter = 1f, pressureFlow = 0.8f, tiltSize = 1.5f, grain = 0.3f),
+        Brush("Kohle", tip = Tip.CHALK, spacing = 0.15f, flow = 0.6f, angleJitter = 1f, pressureFlow = 0.5f, grain = 0.6f),
+        Brush("Kreide", tip = Tip.CHALK, spacing = 0.2f, flow = 0.5f, angleJitter = 1f, tiltSize = 1f, grain = 0.8f),
+        Brush("Airbrush", hardness = 0f, spacing = 0.08f, flow = 0.08f),
+        Brush("Weicher Pinsel", hardness = 0.3f, spacing = 0.1f, flow = 0.3f, pressureFlow = 0.7f),
+        Brush("Harter Pinsel", hardness = 0.9f, spacing = 0.05f, flow = 0.9f, pressureSize = 0.8f),
+        Brush("Aquarell", hardness = 0.2f, spacing = 0.05f, flow = 0.1f, opacity = 0.6f, sizeJitter = 0.2f, pressureFlow = 0.5f),
+        Brush("Tusche", spacing = 0.02f, roundness = 0.35f, angle = 45f, pressureSize = 0.8f),
+        Brush("Kalligraphie", spacing = 0.02f, roundness = 0.15f, angle = 30f, pressureSize = 0.5f),
+        // Angle 90 + following the stroke: the long side of the tip stays across the stroke, a ribbon.
+        Brush("Bandzug", spacing = 0.02f, roundness = 0.2f, angle = 90f, followStroke = true, pressureSize = 0.6f),
+        Brush("Spritzer", tip = Tip.SPLATTER, spacing = 0.5f, scatter = 0.6f, sizeJitter = 0.5f, angleJitter = 1f, flowJitter = 0.4f, pressureSize = 0.5f),
+        Brush("Sprühdose", tip = Tip.SPLATTER, spacing = 0.3f, flow = 0.5f, scatter = 1f, sizeJitter = 0.3f, angleJitter = 1f, pressureSize = 0.3f, pressureFlow = 0.6f),
+        Brush("Struktur", tip = Tip.CHALK, spacing = 0.4f, scatter = 0.3f, sizeJitter = 0.4f, angleJitter = 1f, flow = 0.8f),
+        Brush("Verwischen", hardness = 0.5f, spacing = 0.05f, smudge = 0.8f, pressureSize = 0.5f),
+        Brush("Weich verwischen", hardness = 0.1f, spacing = 0.05f, smudge = 0.5f, pressureSize = 0.3f),
+    )
+}
+
+// Stamp tips as alpha masks, drawn in the paint color. Generated once per shape and hardness.
+object Tips {
+    private val cache = HashMap<String, Bitmap>()
+
+    fun get(tip: Tip, hardness: Float): Bitmap {
+        val h = (hardness.coerceIn(0f, 1f) * 20).roundToInt() / 20f
+        return cache.getOrPut("$tip$h") {
+            when (tip) {
+                Tip.ROUND -> make(128) { d, _ -> roundAlpha(d, h) }
+                Tip.GRAIN -> make(64) { d, r -> if (d < 1 && r.nextFloat() < 0.45f) r.nextFloat() else 0f }
+                Tip.CHALK -> make(96) { d, r ->
+                    val edge = 0.7f + 0.3f * r.nextFloat()
+                    if (d < edge && r.nextFloat() < 0.7f) 0.4f + 0.6f * r.nextFloat() else 0f
+                }
+                Tip.SPLATTER -> splatter(128)
+            }
+        }
     }
-    return Bitmap.createBitmap(px, n, n, Bitmap.Config.ARGB_8888).extractAlpha()
+
+    // Round tip: full inside the hardness radius, smooth falloff to 0 at the rim (d = 1).
+    fun roundAlpha(d: Float, hardness: Float) = when {
+        d >= 1 -> 0f
+        d <= hardness -> 1f
+        else -> {
+            val t = (d - hardness) / (1 - hardness)
+            1 - t * t * (3 - 2 * t)
+        }
+    }
+
+    // alpha(d, random): d = distance from the tip center, 0..1 at the rim.
+    private fun make(n: Int, alpha: (Float, Random) -> Float): Bitmap {
+        val r = Random(1)
+        val px = IntArray(n * n) { i ->
+            val d = hypot(i % n - n / 2f + 0.5f, i / n - n / 2f + 0.5f) / (n / 2f)
+            (alpha(d, r).coerceIn(0f, 1f) * 255).toInt() shl 24
+        }
+        return Bitmap.createBitmap(px, n, n, Bitmap.Config.ARGB_8888).extractAlpha()
+    }
+
+    private fun splatter(n: Int): Bitmap {
+        val r = Random(2)
+        val b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+        Canvas(b).apply {
+            repeat(14) {
+                val a = r.nextFloat() * 2 * PI.toFloat()
+                val d = r.nextFloat() * n * 0.4f
+                drawCircle(n / 2f + d * kotlin.math.cos(a), n / 2f + d * sin(a), n * (0.02f + 0.08f * r.nextFloat()), p)
+            }
+        }
+        return b.extractAlpha()
+    }
+
+    // Paper grain, repeated over the document; brush grain cuts it out of the finished stroke.
+    val grain: Shader by lazy {
+        val n = 256
+        val r = Random(3)
+        val px = IntArray(n * n) { ((r.nextFloat().pow(2)) * 255).toInt() shl 24 }
+        BitmapShader(Bitmap.createBitmap(px, n, n, Bitmap.Config.ARGB_8888), Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+    }
 }
 
 // Draws strokes. One instance per thread: it owns its scratch Paint/Path/Matrix.
 // Drawing a stroke in pieces through a Cursor gives exactly the same pixels as drawing it at once,
-// which lets the wet layer draw only what is new while PaintView draws finished strokes whole.
+// which lets the wet layer and the smudge brush draw only what is new while undo draws finished strokes whole.
 class StrokeRenderer {
     class Cursor(val stroke: PaintView.Stroke) {
         var next = 0      // next point index to draw
         var walked = 0f   // stamp brushes: distance since the last stamp
         val rnd = Random(stroke.seed)
+        // Smudge: the paint picked up at the last stamp, n×n not premultiplied ARGB.
+        var carry: IntArray? = null
     }
 
     private val path = Path()
@@ -64,16 +207,58 @@ class StrokeRenderer {
         strokeJoin = Paint.Join.ROUND
     }
     private val stampPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val layerPaint = Paint()
+    private val grainPaint = Paint().apply {
+        shader = Tips.grain
+        blendMode = BlendMode.DST_OUT
+    }
+    private val bounds = RectF()
 
     fun draw(canvas: Canvas, s: PaintView.Stroke) = drawMore(canvas, Cursor(s), complete = true)
+
+    // A finished stroke as it ends up in its layer: stroke opacity, locked transparency and grain applied once
+    // to the whole stroke. The smudge brush works on the layer pixels directly, so it gets none of these.
+    fun drawFinished(canvas: Canvas, s: PaintView.Stroke) {
+        val b = s.brush
+        if (b.smudge > 0f && !s.erase) {
+            draw(canvas, s)
+            return
+        }
+        val faded = b.opacity < 1f && !s.erase
+        val atop = s.lockAlpha && !s.erase
+        val grain = b.grain > 0f && !s.erase
+        if (!faded && !atop && !grain) {
+            draw(canvas, s)
+            return
+        }
+        strokeBounds(s, bounds)
+        layerPaint.alpha = if (faded) (b.opacity * 255).toInt() else 255
+        layerPaint.blendMode = if (atop) BlendMode.SRC_ATOP else BlendMode.SRC_OVER
+        canvas.saveLayer(bounds, layerPaint)
+        draw(canvas, s)
+        if (grain) {
+            grainPaint.alpha = (b.grain * 255).toInt()
+            canvas.drawRect(bounds, grainPaint)
+        }
+        canvas.restore()
+    }
+
+    // Everything the stroke can touch, with room for tilt, scatter and size jitter.
+    private fun strokeBounds(s: PaintView.Stroke, out: RectF) {
+        val p0 = s.points.firstOrNull() ?: return out.setEmpty()
+        out.set(p0.x, p0.y, p0.x, p0.y)
+        for (p in s.points) out.union(p.x, p.y)
+        val b = s.brush
+        val m = s.size * (1 + b.tiltSize + maxOf(0f, b.velocitySize)) * (1 + 2 * b.scatter) + 2
+        out.inset(-m, -m)
+    }
 
     // complete = no more points will come, so the end of the stroke can be drawn too.
     // limit = stop when the cursor reaches this point index, to redraw exactly what an earlier cursor drew.
     // cull = skip drawing (but keep walking, so stamps stay identical) whatever lies outside this rect.
     fun drawMore(canvas: Canvas, c: Cursor, complete: Boolean, limit: Int = Int.MAX_VALUE, cull: RectF? = null) {
         if (c.stroke.points.isEmpty()) return
-        val tip = c.stroke.brush.tip
-        if (tip != null) stamps(canvas, c, tip, limit, cull) else smooth(canvas, c, complete, limit, cull)
+        if (c.stroke.brush.smooth) smooth(canvas, c, complete, limit, cull) else stamps(canvas, c, limit, cull)
     }
 
     // Quadratic curve from midpoint to midpoint, each input point is the control point.
@@ -85,7 +270,7 @@ class StrokeRenderer {
         paint.xfermode = if (s.erase) eraseMode else null
         if (pts.size == 1) {
             if (complete && c.next == 0 && limit > 0) {
-                paint.strokeWidth = width(s.size, pts[0].p)
+                paint.strokeWidth = s.brush.width(s.size, pts[0], s.curves)
                 canvas.drawPoint(pts[0].x, pts[0].y, paint)
                 c.next = 1
             }
@@ -97,7 +282,7 @@ class StrokeRenderer {
             val prev = pts[maxOf(i - 1, 0)]
             val cur = pts[i]
             val next = pts[minOf(i + 1, pts.lastIndex)]
-            val w = width(s.size, cur.p)
+            val w = s.brush.width(s.size, cur, s.curves)
             if (cull != null && !cull.intersects(
                     minOf(prev.x, cur.x, next.x) - w, minOf(prev.y, cur.y, next.y) - w,
                     maxOf(prev.x, cur.x, next.x) + w, maxOf(prev.y, cur.y, next.y) + w,
@@ -111,25 +296,28 @@ class StrokeRenderer {
         }
     }
 
-    // The tip is placed every spacing × width along the stroke, randomly rotated.
+    // A stamp every spacing × width along the stroke.
     // ponytail: walks straight lines between input points (dense for a pen); smooth the curve if sparse input looks jagged.
-    private fun stamps(canvas: Canvas, c: Cursor, tip: Bitmap, limit: Int, cull: RectF?) {
+    private fun stamps(canvas: Canvas, c: Cursor, limit: Int, cull: RectF?) {
         val s = c.stroke
+        val b = s.brush
         val pts = s.points
+        // null = smudge, which draws the carried paint instead of a tip
+        val tip = if (b.smudge > 0f && !s.erase) null else Tips.get(b.tip, b.hardness)
         stampPaint.color = s.color
-        stampPaint.alpha = (s.brush.flow * 255).toInt().coerceAtLeast(1)
         stampPaint.xfermode = if (s.erase) eraseMode else null
         if (c.next == 0 && limit > 0) {
-            stamp(canvas, c, tip, pts[0].x, pts[0].y, pts[0].p, cull)
+            stamp(canvas, c, tip, pts[0], 0f, cull)
             c.next = 1
         }
         while (c.next < minOf(pts.size, limit)) {
             val a = pts[c.next - 1]
-            val b = pts[c.next++]
-            val len = hypot(b.x - a.x, b.y - a.y)
+            val e = pts[c.next++]
+            val len = hypot(e.x - a.x, e.y - a.y)
+            val dir = Math.toDegrees(atan2(e.y - a.y, e.x - a.x).toDouble()).toFloat()
             var t = 0f
             while (true) {
-                val need = maxOf(1f, width(s.size, a.p) * s.brush.spacing) - c.walked
+                val need = maxOf(1f, b.width(s.size, a, s.curves) * b.spacing) - c.walked
                 if (t + need > len) {
                     c.walked += len - t
                     break
@@ -137,22 +325,111 @@ class StrokeRenderer {
                 t += need
                 c.walked = 0f
                 val f = t / len
-                stamp(canvas, c, tip, a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, a.p + (b.p - a.p) * f, cull)
+                val pt = PaintView.Point(
+                    a.x + (e.x - a.x) * f, a.y + (e.y - a.y) * f, a.p + (e.p - a.p) * f,
+                    a.tilt + (e.tilt - a.tilt) * f, a.v + (e.v - a.v) * f,
+                )
+                stamp(canvas, c, tip, pt, dir, cull)
             }
         }
     }
 
-    private fun stamp(canvas: Canvas, c: Cursor, tip: Bitmap, x: Float, y: Float, p: Float, cull: RectF?) {
-        val angle = c.rnd.nextFloat() * 360f // always drawn from rnd, culled or not, so later stamps keep their rotation
-        val w = width(c.stroke.size, p)
+    private fun stamp(canvas: Canvas, c: Cursor, tip: Bitmap?, pt: PaintView.Point, dir: Float, cull: RectF?) {
+        val s = c.stroke
+        val b = s.brush
+        // Always the same random numbers in the same order, culled or not, so later stamps keep their look.
+        val rAngle = c.rnd.nextFloat()
+        val rSize = c.rnd.nextFloat()
+        val rFlow = c.rnd.nextFloat()
+        val rx = c.rnd.nextFloat()
+        val ry = c.rnd.nextFloat()
+        val w = b.width(s.size, pt, s.curves) * (1 - b.sizeJitter * rSize)
+        val x = pt.x + (rx - 0.5f) * 2 * b.scatter * w
+        val y = pt.y + (ry - 0.5f) * 2 * b.scatter * w
+        if (tip == null) {
+            smudge(c, x, y, w)
+            return
+        }
         if (cull != null && !cull.intersects(x - w, y - w, x + w, y + w)) return
-        val scale = w / tip.width
-        matrix.setRotate(angle, tip.width / 2f, tip.height / 2f)
-        matrix.postTranslate(x - tip.width / 2f, y - tip.height / 2f)
-        matrix.postScale(scale, scale, x, y)
+        stampPaint.alpha = (b.flowAt(pt, s.curves) * (1 - b.flowJitter * rFlow) * 255).toInt().coerceIn(1, 255)
+        matrix.setTranslate(-tip.width / 2f, -tip.height / 2f)
+        matrix.postScale(w / tip.width, w * b.roundness / tip.height)
+        matrix.postRotate(b.angle + (if (b.followStroke) dir else 0f) + b.angleJitter * 360f * rAngle)
+        matrix.postTranslate(x, y)
         canvas.drawBitmap(tip, matrix, stampPaint)
     }
 
-    private fun width(size: Float, p: Float) =
-        size * (MIN_WIDTH + (1 - MIN_WIDTH) * p.coerceIn(0f, 1f).pow(PRESSURE_GAMMA))
+    // Smudge: blend the paint picked up at the last stamp into the layer through a soft round mask, then pick up
+    // what is under the brush now. Works on the stroke's own layer bitmap directly, with float math and proper
+    // rounding: blending with the canvas in 8 bit drifts towards black over hundreds of overlapping stamps.
+    private fun smudge(c: Cursor, x: Float, y: Float, w: Float) {
+        val s = c.stroke
+        val bmp = s.layer.bitmap
+        val n = ceil(s.size * (1 + s.brush.tiltSize)).toInt().coerceIn(2, 512) // fixed per stroke
+        val left = (x - n / 2f).roundToInt()
+        val top = (y - n / 2f).roundToInt()
+        // Part of the n×n square inside the bitmap.
+        val x0 = maxOf(left, 0)
+        val y0 = maxOf(top, 0)
+        val x1 = minOf(left + n, bmp.width)
+        val y1 = minOf(top + n, bmp.height)
+        if (x1 <= x0 || y1 <= y0) return
+        val rw = x1 - x0
+        val rh = y1 - y0
+        val px = IntArray(rw * rh)
+        bmp.getPixels(px, 0, rw, x0, y0, rw, rh) // not premultiplied
+        val carry = c.carry
+        if (carry != null) {
+            val r = w.coerceAtMost(n.toFloat()) / 2
+            val strength = s.brush.smudge
+            val h = s.brush.hardness
+            for (j in 0 until rh) for (i in 0 until rw) {
+                val d = hypot(x0 + i + 0.5f - x, y0 + j + 0.5f - y) / r
+                val k = strength * Tips.roundAlpha(d, h)
+                if (k <= 0f) continue
+                val idx = j * rw + i
+                px[idx] = mix(px[idx], carry[(y0 + j - top) * n + (x0 + i - left)], k)
+            }
+            bmp.setPixels(px, 0, rw, x0, y0, rw, rh)
+        }
+        // Pick up; outside the bitmap stays transparent.
+        val next = carry ?: IntArray(n * n).also { c.carry = it }
+        next.fill(0)
+        for (j in 0 until rh) System.arraycopy(px, j * rw, next, (y0 + j - top) * n + (x0 - left), rw)
+    }
+
+    // dst moved towards src by k, in premultiplied terms, rounded to nearest. Colors are not premultiplied ARGB.
+    private fun mix(dst: Int, src: Int, k: Float): Int {
+        val da = (dst ushr 24) / 255f
+        val sa = (src ushr 24) / 255f
+        val a = da + (sa - da) * k
+        if (a <= 0.5f / 255f) return 0
+        fun ch(shift: Int): Int {
+            val dc = (dst shr shift and 0xFF) * da
+            val sc = (src shr shift and 0xFF) * sa
+            return ((dc + (sc - dc) * k) / a).roundToInt().coerceIn(0, 255)
+        }
+        return ((a * 255).roundToInt() shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+    }
+}
+
+// Sample stroke for the brush picker and editor: an S curve, pressure rising and falling, getting faster.
+fun brushPreview(b: Brush, cv: Curves, w: Int, h: Int, color: Int): Bitmap {
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val layer = PaintView.Layer("", bmp)
+    if (b.smudge > 0f) {
+        // Something to smudge: colored bands.
+        val p = Paint()
+        listOf(0xFFE53935, 0xFF1E88E5, 0xFFFDD835, 0xFF43A047).forEachIndexed { i, c ->
+            p.color = c.toInt()
+            layer.canvas.drawRect(w * i / 4f, 0f, w * (i + 1) / 4f, h.toFloat(), p)
+        }
+    }
+    val s = PaintView.Stroke(layer, color, h * 0.4f, b, erase = false, seed = 1, curves = cv)
+    for (i in 0..80) {
+        val t = i / 80f
+        s.points.add(PaintView.Point(w * (0.08f + 0.84f * t), h / 2f + sin(t * 2 * PI.toFloat()) * h * 0.22f, sin(t * PI.toFloat()), 0f, t))
+    }
+    StrokeRenderer().drawFinished(layer.canvas, s)
+    return bmp
 }
