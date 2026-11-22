@@ -1287,7 +1287,7 @@ class PaintView(context: Context) : View(context) {
         canvas.drawPath(p, linePaint)
     }
 
-    // Also ends the wet stroke: a finished stroke was pushed into its layer before, so both show up in the same frame.
+    // Also ends the wet stroke: a finished stroke was pushed into its layer before; the wet layer moves off screen in the frame that shows it.
     // A stroke still in `current` was not finished (palm, pinch, cancel); a smudge stroke is taken out of its layer again.
     private fun release() {
         val c = current
