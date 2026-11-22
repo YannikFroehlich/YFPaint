@@ -33,7 +33,10 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Referenzbild:** ein Bild schwebt über der Leinwand, lässt sich verschieben und mit zwei Fingern skalieren; antippen nimmt die Farbe daraus
 - **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen). Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
 - **Gesten:** mit zwei Fingern tippen = Undo, mit drei Fingern tippen = Redo
-- **Projekte** als `.yfpaint`-Datei speichern und öffnen, Export als PNG
+- **Galerie:** beliebig viele Bilder mit Vorschau. Öffnen, neu anlegen, duplizieren, löschen. Jedes Bild wird automatisch gespeichert.
+- **Export:** PNG, JPEG, WebP (in `Bilder/YFPaint`), PSD mit Ebenen, alle Ebenen als PNGs in einer ZIP, Projekt als `.yfpaint`
+- **Öffnen:** `.yfpaint` und `.psd` (8 Bit RGB, mit Ebenen), jeweils als neues Bild in der Galerie
+- **Zeitraffer:** jedes Bild nimmt beim Malen kleine Einzelbilder auf; Export als MP4-Video (in `Filme/YFPaint`)
 - **Autosave:** das Bild wird zwei Sekunden nach jeder Änderung und beim Verlassen der App gesichert und beim Start wiederhergestellt
 - **Werkzeug merken:** Pinsel, Farbe, Größe, Palette und Referenzbild bleiben nach einem Neustart erhalten
 - **Niedrige Latenz:** der laufende Strich wird in einen Front-Buffer gezeichnet, dazu eine Bewegungsvorhersage
@@ -63,7 +66,8 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Auswahl | „Auswahl“ → „Auswählen…“ → Werkzeug wählen, mit dem Stift ziehen (Polygon: Ecken antippen, erste Ecke schließt; Zauberstab und Farbbereich: antippen). Die Auswahl ist blau getönt. Im selben Menü: umkehren, weiche Kante, aufheben, füllen, leeren, kopieren, ausschneiden, einfügen. |
 | Transformieren | „Auswahl“ → Transformieren, Verzerren oder Verformen. Mit dem Stift ziehen = verschieben, blaue Punkte ziehen = verzerren/verformen, zwei Finger = skalieren und drehen (nur Transformieren). Menü: Fertig, spiegeln, Abbrechen. Undo bricht ebenfalls ab. |
 | Ebenen | Ebenen-Button öffnet das Panel. Zeile antippen = Ebene wählen, „An/Aus“ = ein-/ausblenden, „⋯“ oder lange drücken = Optionen |
-| Speichern, öffnen | „Datei“: Neues Bild (Größe, Papierfarbe), Papierfarbe, Projekt speichern/öffnen, als PNG speichern (landet in `Bilder/YFPaint`) |
+| Galerie | „Galerie“: Bild antippen = öffnen, lange drücken = duplizieren oder löschen. „Neues Bild…“ und „Öffnen…“ im selben Dialog. Das aktuelle Bild ist blau hinterlegt und lässt sich nicht löschen. |
+| Speichern, öffnen, exportieren | „Datei“: Neues Bild (Größe, Papierfarbe), Öffnen (`.yfpaint`, `.psd`), Papierfarbe, Bild importieren, Foto aufnehmen, „Exportieren…“ (PNG, JPEG, WebP, PSD, Ebenen als ZIP, Projekt, Zeitraffer-Video) |
 
 ## Bauen und installieren
 
@@ -79,7 +83,7 @@ Gradle braucht den SDK-Pfad, entweder über die Umgebungsvariable `ANDROID_HOME`
 sdk.dir=C\:\\Users\\<name>\\AppData\\Local\\Android\\Sdk
 ```
 
-Vor einer Neuinstallation die App einmal verlassen (Home), damit Autosave das aktuelle Bild sichert. `adb install` beendet die App sonst ohne Sicherung.
+Die Bilder der Galerie liegen im App-Speicher unter `files/pictures/`. Vor einer Neuinstallation die App einmal verlassen (Home), damit Autosave das aktuelle Bild sichert. `adb install` beendet die App sonst ohne Sicherung.
 
 ## Aufbau
 
@@ -91,6 +95,7 @@ Vor einer Neuinstallation die App einmal verlassen (Home), damit Autosave das ak
 | `WetLayer.kt` | Front-Buffer-Ebene für den laufenden Strich, mit Vorhersage |
 | `ProjectFile.kt` | Lesen und Schreiben von `.yfpaint`-Dateien |
 | `Guides.kt` | Perspektive- und Isometrie-Hilfslinien, Farbrad |
+| `Export.kt` | PSD lesen und schreiben, Ebenen als ZIP, Zeitraffer-Video |
 
 Wie es funktioniert:
 
@@ -137,3 +142,7 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Wird die App beendet, während die Kamera offen ist, geht das Foto nicht ins Bild (es liegt aber in `Bilder/YFPaint`).
 - Zuschneiden und Größe ändern verschieben die Hilfslinien nicht mit.
 - Ein Absturz verliert die Änderungen der letzten zwei Sekunden.
+- PSD-Export schreibt unkomprimiert: etwa Breite × Höhe × 4 Byte pro Ebene (bei Bildschirmgröße 18 MB pro Ebene). Ebenenmasken werden dabei in die Pixel eingerechnet, Einstellungsebenen fehlen.
+- PSD-Import: nur 8 Bit RGB, keine PSB. Gruppen werden aufgelöst, Masken, Effekte und Einstellungsebenen ignoriert, Textebenen kommen als Pixel.
+- Der Zeitraffer nimmt ein Bild pro Änderung auf (nach kurzer Pause), höchstens 1280 px groß, als JPEG. Lange Bilder sammeln viele Einzelbilder (rund 50–100 KB pro Strich). Er beginnt mit dem Öffnen oder Anlegen in der App, nicht mit dem ursprünglichen Bild.
+- Bilder in der Galerie haben keine Namen, nur das Datum der letzten Änderung.

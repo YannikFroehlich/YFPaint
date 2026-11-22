@@ -53,6 +53,13 @@ private const val REQ_OPEN = 2
 private const val REQ_IMPORT = 3
 private const val REQ_CAMERA = 4
 private const val REQ_REFERENCE = 5
+private const val REQ_PSD = 6
+private const val REQ_ZIP = 7
+// Gallery thumbnails and timelapse frames: long side in pixels.
+private const val THUMB_SIDE = 400
+private const val FRAME_SIDE = 1280
+// A timelapse frame is taken this long after the last change, so a stroke in progress is never half recorded.
+private const val FRAME_DELAY_MS = 400L
 // Toolbar shows this many palette colors; the color dialog shows all.
 private const val TOOLBAR_SWATCHES = 10
 private val FONTS = listOf("Normal" to "sans-serif", "Serif" to "serif", "Mono" to "monospace", "Locker" to "casual", "Schreibschrift" to "cursive")
@@ -136,7 +143,33 @@ class MainActivity : Activity() {
     private lateinit var layerPanel: ScrollView
     private lateinit var layerList: LinearLayout
     private var dp = 1f
-    private val autosave by lazy { File(filesDir, "autosave.yfpaint") }
+    // Gallery: every picture is pictures/<id>.yfpaint with a thumbnail <id>.png and timelapse frames in <id>-frames/.
+    // The current one is autosaved; its id is in the prefs.
+    private val picturesDir by lazy { File(filesDir, "pictures").apply { mkdirs() } }
+    private var currentId = ""
+    private fun pictureFile(id: String) = File(picturesDir, "$id.yfpaint")
+    private fun thumbFile(id: String) = File(picturesDir, "$id.png")
+    private fun framesDir(id: String) = File(picturesDir, "$id-frames")
+    private fun newId() = System.currentTimeMillis().toString()
+    private fun setCurrent(id: String) {
+        currentId = id
+        prefs.edit().putString("current", id).apply()
+    }
+    // Timelapse: a small frame of the picture after each change (debounced), written on the save queue.
+    private val captureFrame = Runnable {
+        if (!restored || paintView.docW == 0) return@Runnable
+        val b = paintView.preview(FRAME_SIDE)
+        val dir = framesDir(currentId)
+        autosaveQueue.execute {
+            try {
+                dir.mkdirs()
+                File(dir, "%06d.jpg".format(dir.list()?.size ?: 0)).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+            } catch (e: Throwable) {
+                Log.w("YFPaint", "timelapse frame failed", e)
+            }
+            b.recycle()
+        }
+    }
     // One thread, saves run in order: an older snapshot can never overwrite a newer one.
     private val autosaveQueue = Executors.newSingleThreadExecutor()
     private var restored = false
@@ -243,6 +276,8 @@ class MainActivity : Activity() {
         paintView.onEdit = {
             paintView.removeCallbacks(autosaveSoon)
             paintView.postDelayed(autosaveSoon, AUTOSAVE_DELAY_MS)
+            paintView.removeCallbacks(captureFrame)
+            paintView.postDelayed(captureFrame, FRAME_DELAY_MS)
             refresh()
         }
 
@@ -307,31 +342,12 @@ class MainActivity : Activity() {
         button("Bild") { anchor -> imageMenu(anchor) }
         button("Einpassen") { paintView.fit() }
         button("Spiegeln") { paintView.flipView() }
+        button("Galerie") { gallery() }
         button("Datei") { anchor ->
             menu(anchor, listOf(
                 "Neues Bild…" to { newPictureDialog() },
+                "Öffnen (.yfpaint, .psd)…" to { openDocument() },
                 "Papierfarbe…" to { pickColor(paintView.paper) { paintView.paper = it; paintView.onEdit() } },
-                "Projekt speichern…" to {
-                    startActivityForResult(
-                        Intent(Intent.ACTION_CREATE_DOCUMENT)
-                            .addCategory(Intent.CATEGORY_OPENABLE)
-                            .setType("application/octet-stream")
-                            .putExtra(Intent.EXTRA_TITLE, "Zeichnung.yfpaint"),
-                        REQ_SAVE,
-                    )
-                },
-                "Projekt öffnen…" to {
-                    AlertDialog.Builder(this)
-                        .setMessage("Das aktuelle Bild wird ersetzt. Nicht gespeicherte Änderungen gehen verloren.")
-                        .setPositiveButton("Öffnen") { _, _ ->
-                            startActivityForResult(
-                                Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
-                                REQ_OPEN,
-                            )
-                        }
-                        .setNegativeButton("Abbrechen", null)
-                        .show()
-                },
                 "Bild importieren (neue Ebene)…" to {
                     startActivityForResult(
                         Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
@@ -339,10 +355,7 @@ class MainActivity : Activity() {
                     )
                 },
                 "Foto aufnehmen (neue Ebene)…" to { takePhoto() },
-                "Als Bild speichern (PNG)" to {
-                    val bitmap = paintView.export()
-                    background("Gespeichert in Bilder/YFPaint", "Speichern fehlgeschlagen") { savePng(bitmap) }
-                },
+                "Exportieren…" to { exportMenu(anchor) },
             ))
         }
         refresh()
@@ -369,12 +382,18 @@ class MainActivity : Activity() {
         }
 
         // Restore the last picture. Until this is done, onStop must not overwrite the autosave with the empty start canvas.
+        // Before the gallery there was one autosave.yfpaint; it becomes the first gallery picture.
+        currentId = prefs.getString("current", null) ?: newId().also { id ->
+            File(filesDir, "autosave.yfpaint").takeIf { it.exists() }?.renameTo(pictureFile(id))
+            setCurrent(id)
+        }
+        val startFile = pictureFile(currentId)
         thread {
-            val result = runCatching { if (autosave.exists()) autosave.inputStream().use { readProject(it) } else null }
+            val result = runCatching { if (startFile.exists()) startFile.inputStream().use { readProject(it) } else null }
             runOnUiThread {
                 result.onSuccess { p -> p?.let { paintView.load(it) } }.onFailure {
-                    // Keep the broken file aside instead of overwriting it on the next autosave.
-                    autosave.renameTo(File(filesDir, "autosave-defekt.yfpaint"))
+                    // Keep the broken file aside (not listed in the gallery) instead of overwriting it on the next autosave.
+                    startFile.renameTo(File(picturesDir, "$currentId.yfpaint.defekt"))
                     Toast.makeText(this, "Letztes Bild konnte nicht geladen werden", Toast.LENGTH_LONG).show()
                 }
                 restored = true
@@ -525,7 +544,7 @@ class MainActivity : Activity() {
         )
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         box.addView(TextView(this).apply {
-            text = "Das aktuelle Bild wird ersetzt. Was nicht als Projekt gespeichert ist, geht verloren."
+            text = "Das aktuelle Bild bleibt in der Galerie."
         })
         val group = RadioGroup(this)
         presets.forEachIndexed { i, (label, _) -> group.addView(RadioButton(this).apply { id = i + 1; text = label }) }
@@ -570,7 +589,9 @@ class MainActivity : Activity() {
                     return@setPositiveButton
                 }
                 try {
+                    saveAutosave()
                     paintView.newPicture(w, h, paper)
+                    setCurrent(newId())
                     paintView.onEdit()
                 } catch (e: OutOfMemoryError) {
                     Toast.makeText(this, "Nicht genug Speicher für $w × $h", Toast.LENGTH_LONG).show()
@@ -1229,17 +1250,168 @@ class MainActivity : Activity() {
         saveAutosave()
     }
 
+    // Saves the current picture and its gallery thumbnail. The id is taken now, so a picture switch right after
+    // cannot send this snapshot to the wrong file.
     private fun saveAutosave() {
         if (!restored || paintView.layers.isEmpty()) return
         val project = paintView.snapshot()
+        val thumb = paintView.preview(THUMB_SIDE)
+        val id = currentId
         autosaveQueue.execute {
             try {
-                // Temp file + rename: a kill mid-write never destroys the last good autosave.
-                val tmp = File(filesDir, "autosave.tmp")
+                // Temp file + rename: a kill mid-write never destroys the last good save.
+                val tmp = File(picturesDir, "$id.tmp")
                 tmp.outputStream().use { writeProject(it, project) }
-                tmp.renameTo(autosave)
+                tmp.renameTo(pictureFile(id))
+                thumbFile(id).outputStream().use { thumb.compress(Bitmap.CompressFormat.PNG, 100, it) }
             } catch (e: Throwable) {
                 Log.w("YFPaint", "autosave failed", e)
+            }
+            thumb.recycle()
+        }
+    }
+
+    // All pictures, newest change first. Tap = open, long press = duplicate or delete.
+    private fun gallery() {
+        val ids = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
+            .sortedByDescending { if (it.nameWithoutExtension == currentId) Long.MAX_VALUE else it.lastModified() }
+            .map { it.nameWithoutExtension }
+            .ifEmpty { listOf(currentId) }
+        val cell = (180 * dp).toInt()
+        val perRow = maxOf(2, (resources.displayMetrics.widthPixels * 0.8f / (cell + 16 * dp)).toInt())
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        lateinit var dialog: AlertDialog
+        val format = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.GERMANY)
+        ids.chunked(perRow).forEach { rowIds ->
+            val row = LinearLayout(this)
+            for (id in rowIds) row.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
+                if (id == currentId) setBackgroundColor(0xFFCFE3FF.toInt())
+                addView(ImageView(this@MainActivity).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setImageBitmap(if (id == currentId) paintView.preview(THUMB_SIDE) else BitmapFactory.decodeFile(thumbFile(id).path))
+                }, LinearLayout.LayoutParams(cell, cell))
+                addView(TextView(this@MainActivity).apply {
+                    text = if (id == currentId) "Aktuelles Bild" else format.format(java.util.Date(pictureFile(id).lastModified()))
+                })
+                setOnClickListener {
+                    dialog.dismiss()
+                    openPicture(id)
+                }
+                setOnLongClickListener { v ->
+                    menu(v, listOf(
+                        "Duplizieren" to {
+                            dialog.dismiss()
+                            if (id == currentId) saveAutosave()
+                            val copy = newId()
+                            autosaveQueue.execute {
+                                runCatching {
+                                    pictureFile(id).copyTo(pictureFile(copy))
+                                    thumbFile(id).takeIf { it.exists() }?.copyTo(thumbFile(copy))
+                                }
+                                runOnUiThread { gallery() }
+                            }
+                        },
+                        "Löschen" to {
+                            if (id == currentId) {
+                                Toast.makeText(this@MainActivity, "Das geöffnete Bild lässt sich nicht löschen. Erst ein anderes öffnen.", Toast.LENGTH_LONG).show()
+                            } else {
+                                AlertDialog.Builder(this@MainActivity)
+                                    .setMessage("Dieses Bild endgültig löschen? Das lässt sich nicht rückgängig machen.")
+                                    .setPositiveButton("Löschen") { _, _ ->
+                                        dialog.dismiss()
+                                        autosaveQueue.execute {
+                                            pictureFile(id).delete()
+                                            thumbFile(id).delete()
+                                            framesDir(id).deleteRecursively()
+                                            runOnUiThread { gallery() }
+                                        }
+                                    }
+                                    .setNegativeButton("Abbrechen", null)
+                                    .show()
+                            }
+                        },
+                    ))
+                    true
+                }
+            })
+            grid.addView(row)
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Galerie (${ids.size} Bilder)")
+            .setView(ScrollView(this).apply { addView(padded(grid)) })
+            .setPositiveButton("Neues Bild…") { _, _ -> newPictureDialog() }
+            .setNeutralButton("Öffnen…") { _, _ -> openDocument() }
+            .setNegativeButton("Schließen", null)
+            .show()
+    }
+
+    // Opens a gallery picture. The read waits on the save queue, so a save of that picture still pending lands first.
+    private fun openPicture(id: String) {
+        if (id == currentId) return
+        autosaveQueue.execute {
+            val result = runCatching { pictureFile(id).inputStream().use { readProject(it) } }
+            runOnUiThread {
+                result.onSuccess { p ->
+                    saveAutosave()
+                    setCurrent(id)
+                    paintView.load(p)
+                }.onFailure {
+                    Toast.makeText(this, "Bild lässt sich nicht öffnen: ${it.message ?: it.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    // A file from outside as a new gallery picture; the current one stays.
+    private fun openDocument() = startActivityForResult(
+        Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
+        REQ_OPEN,
+    )
+
+    private fun exportMenu(anchor: View) {
+        fun create(type: String, name: String, req: Int) = startActivityForResult(
+            Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type).putExtra(Intent.EXTRA_TITLE, name),
+            req,
+        )
+        fun image(format: Bitmap.CompressFormat, ext: String, mime: String) {
+            val bitmap = paintView.export()
+            background("Gespeichert in Bilder/YFPaint", "Speichern fehlgeschlagen") { saveImage(bitmap, format, ext, mime) }
+        }
+        menu(anchor, listOf(
+            "PNG (in Bilder/YFPaint)" to { image(Bitmap.CompressFormat.PNG, "png", "image/png") },
+            "JPEG (in Bilder/YFPaint)" to { image(Bitmap.CompressFormat.JPEG, "jpg", "image/jpeg") },
+            "WebP (in Bilder/YFPaint)" to { image(Bitmap.CompressFormat.WEBP_LOSSLESS, "webp", "image/webp") },
+            "PSD (Photoshop, mit Ebenen)…" to { create("image/vnd.adobe.photoshop", "Zeichnung.psd", REQ_PSD) },
+            "Ebenen als PNGs (ZIP)…" to { create("application/zip", "Zeichnung-Ebenen.zip", REQ_ZIP) },
+            "Projekt (.yfpaint)…" to { create("application/octet-stream", "Zeichnung.yfpaint", REQ_SAVE) },
+            "Zeitraffer als Video (in Filme/YFPaint)" to { exportTimelapse() },
+        ))
+    }
+
+    private fun exportTimelapse() {
+        val frames = framesDir(currentId).listFiles()?.sortedBy { it.name }.orEmpty()
+        if (frames.size < 2) {
+            Toast.makeText(this, "Noch kein Zeitraffer: er wird beim Malen aufgenommen", Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(this, "Zeitraffer wird erstellt (${frames.size} Bilder)…", Toast.LENGTH_SHORT).show()
+        background("Zeitraffer gespeichert in Filme/YFPaint", "Video fehlgeschlagen") {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, "yfpaint_${System.currentTimeMillis()}.mp4")
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/YFPaint")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: error("MediaStore insert failed")
+            try {
+                contentResolver.openFileDescriptor(uri, "rw")?.use { encodeTimelapse(frames, it.fileDescriptor) } ?: error("Datei nicht beschreibbar")
+                contentResolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
+            } catch (e: Throwable) {
+                contentResolver.delete(uri, null, null)
+                throw e
             }
         }
     }
@@ -1261,9 +1433,30 @@ class MainActivity : Activity() {
                     contentResolver.openOutputStream(uri, "wt")?.use { writeProject(it, project) } ?: error("Datei nicht beschreibbar")
                 }
             }
-            REQ_OPEN -> background("Projekt geöffnet", "Öffnen fehlgeschlagen") {
-                val project = contentResolver.openInputStream(uri)?.use { readProject(it) } ?: error("Datei nicht lesbar")
-                runOnUiThread { paintView.load(project) }
+            // .yfpaint or .psd (told apart by the first bytes), as a new gallery picture.
+            REQ_OPEN -> background("Geöffnet als neues Bild in der Galerie", "Öffnen fehlgeschlagen") {
+                val project = contentResolver.openInputStream(uri)?.use { raw ->
+                    val input = java.io.BufferedInputStream(raw)
+                    input.mark(4)
+                    val magic = ByteArray(4).also { input.read(it) }
+                    input.reset()
+                    if (String(magic, Charsets.ISO_8859_1) == "8BPS") readPsd(input) else readProject(input)
+                } ?: error("Datei nicht lesbar")
+                runOnUiThread {
+                    saveAutosave()
+                    setCurrent(newId())
+                    paintView.load(project)
+                    paintView.onEdit()
+                }
+            }
+            REQ_PSD, REQ_ZIP -> {
+                val project = paintView.snapshot()
+                val merged = paintView.export()
+                background("Exportiert", "Export fehlgeschlagen") {
+                    contentResolver.openOutputStream(uri, "wt")?.use {
+                        if (requestCode == REQ_PSD) writePsd(it, project, merged) else writeLayersZip(it, project, merged)
+                    } ?: error("Datei nicht beschreibbar")
+                }
             }
             REQ_IMPORT -> importImage(uri, "Import")
             REQ_REFERENCE -> background("Referenzbild geöffnet", "Öffnen fehlgeschlagen") {
@@ -1397,13 +1590,15 @@ class MainActivity : Activity() {
     }
 
     // Pictures/YFPaint via MediaStore; needs no storage permission on Android 10+.
-    private fun savePng(bitmap: Bitmap) {
+    // JPEG has no transparency; export() already puts the paper under everything.
+    private fun saveImage(bitmap: Bitmap, format: Bitmap.CompressFormat, ext: String, mime: String) {
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "yfpaint_${System.currentTimeMillis()}.png")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(MediaStore.Images.Media.DISPLAY_NAME, "yfpaint_${System.currentTimeMillis()}.$ext")
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
             put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/YFPaint")
         }
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("MediaStore insert failed")
-        contentResolver.openOutputStream(uri)?.use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) } ?: error("cannot open output stream")
+        contentResolver.openOutputStream(uri)?.use { bitmap.compress(format, if (format == Bitmap.CompressFormat.JPEG) 92 else 100, it) }
+            ?: error("cannot open output stream")
     }
 }
