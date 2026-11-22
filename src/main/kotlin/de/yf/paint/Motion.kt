@@ -23,6 +23,7 @@ import android.transition.Visibility
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.PathInterpolator
+import java.util.WeakHashMap
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.sin
@@ -106,10 +107,13 @@ fun View.springy(scale: Float = 0.92f) {
 }
 
 // Shows a floating view by fading and growing it in with a spring, or hides it by fading it out (then GONE).
-// Showing it while it is fully shown does nothing, so it can be called on every update.
+// Asking for what it already shows or is on its way to does nothing, so it can be called on every update: restarting
+// the spring on every touch move kept it near its start (a spring starts at zero speed), so it hardly showed.
+private val revealTarget = WeakHashMap<View, Boolean>()
+
 fun View.reveal(show: Boolean) {
+    if (revealTarget.put(this, show) == show) return
     if (show) {
-        if (visibility == View.VISIBLE && alpha == 1f) return
         if (visibility != View.VISIBLE) {
             visibility = View.VISIBLE
             alpha = 0f
