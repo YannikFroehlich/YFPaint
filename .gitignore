@@ -1,0 +1,12 @@
+# Gradle / build output
+.gradle/
+.kotlin/
+build/
+
+# Machine-specific SDK path
+local.properties
+
+# Android Studio
+.idea/
+*.iml
+captures/

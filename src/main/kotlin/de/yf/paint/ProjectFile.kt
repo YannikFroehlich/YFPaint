@@ -1,0 +1,72 @@
+package de.yf.paint
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BlendMode
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+
+private const val MAX_SIDE = 8192
+
+// .yfpaint file = zip with project.json plus one PNG per layer (layer0.png = bottom).
+// ponytail: pixels only, the undo history is not saved.
+fun writeProject(out: OutputStream, p: PaintView.Project) {
+    val layers = JSONArray()
+    ZipOutputStream(out).use { zip ->
+        p.layers.forEachIndexed { i, l ->
+            layers.put(
+                JSONObject()
+                    .put("name", l.name)
+                    .put("visible", l.visible)
+                    .put("opacity", l.opacity.toDouble())
+                    .put("blend", l.blend.name)
+            )
+            zip.putNextEntry(ZipEntry("layer$i.png"))
+            l.bitmap.compress(Bitmap.CompressFormat.PNG, 100, zip)
+            zip.closeEntry()
+        }
+        val json = JSONObject()
+            .put("version", 1)
+            .put("width", p.w)
+            .put("height", p.h)
+            .put("active", p.active)
+            .put("layerCount", p.layerCount)
+            .put("layers", layers)
+        zip.putNextEntry(ZipEntry("project.json"))
+        zip.write(json.toString().toByteArray())
+        zip.closeEntry()
+    }
+}
+
+// The file comes from outside the app: every size is checked before a bitmap is allocated.
+fun readProject(input: InputStream): PaintView.Project {
+    val files = HashMap<String, ByteArray>()
+    ZipInputStream(input).use { zip -> generateSequence { zip.nextEntry }.forEach { files[it.name] = zip.readBytes() } }
+    val json = JSONObject(String(files["project.json"] ?: error("keine YF-Paint-Datei")))
+    val w = json.getInt("width")
+    val h = json.getInt("height")
+    require(w in 1..MAX_SIDE && h in 1..MAX_SIDE) { "ungültige Bildgröße ${w}×$h" }
+    val arr = json.getJSONArray("layers")
+    require(arr.length() > 0) { "keine Ebenen" }
+    val layers = (0 until arr.length()).map { i ->
+        val o = arr.getJSONObject(i)
+        val png = files["layer$i.png"] ?: error("layer$i.png fehlt")
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(png, 0, png.size, bounds)
+        require(bounds.outWidth == w && bounds.outHeight == h) { "Ebene $i hat falsche Größe" }
+        val base = BitmapFactory.decodeByteArray(png, 0, png.size) ?: error("Ebene $i unlesbar")
+        // setHasAlpha: a PNG without alpha channel would otherwise turn erased pixels black.
+        val pixels = base.copy(Bitmap.Config.ARGB_8888, true).apply { setHasAlpha(true) }
+        PaintView.Layer(o.getString("name"), pixels, base).apply {
+            visible = o.getBoolean("visible")
+            opacity = o.getDouble("opacity").toFloat().coerceIn(0f, 1f)
+            blend = BlendMode.valueOf(o.getString("blend"))
+        }
+    }
+    return PaintView.Project(w, h, layers, json.getInt("active").coerceIn(layers.indices), json.getInt("layerCount"))
+}
