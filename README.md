@@ -9,6 +9,10 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Pinsel:** 21 Vorlagen (Stifte, Marker, Bleistifte, Kohle, Kreide, Airbrush, weiche und harte Pinsel, Aquarell, Tusche, Kalligraphie, Spritzer, Sprühdose, Verwischen), Auswahl mit Vorschau
 - **Pinsel-Editor:** Form (rund, körnig, Kreide, Spritzer), Härte, Rundheit, Winkel (auch der Strichrichtung folgend), Abstand, Streuung, Zufall für Größe, Winkel und Fluss, Deckkraft, Fluss, Papierkörnung, Verwischen, Dynamik über Druck, Neigung und Tempo. Eigene Pinsel werden gespeichert.
 - **Stift-Kalibrierung:** Kurven für Druck, Neigung und Tempo, gelten für alle Pinsel
+- **Werkzeuge:** Füllen (mit Toleranz, nur aktive Ebene oder Bild als Ganzes), Verläufe (linear, radial, kreisförmig, von der Farbe nach transparent), Linie, Rechteck, Ellipse (wahlweise gefüllt). Füllen und Verläufe radieren, wenn der Radierer aktiv ist.
+- **Form-Erkennung:** Stift am Ende eines Strichs kurz ruhig halten macht eine gerade Linie, Ellipse oder ein Rechteck daraus
+- **Strich-Glättung** gegen zittrige Linien, einstellbar
+- **Symmetrie:** vertikal, horizontal, beides, radial und Kaleidoskop (2 bis 16 Segmente), um die Leinwandmitte, mit Hilfslinien
 - **Ebenen:** beliebig viele, im Ebenen-Panel mit Vorschaubild. Deckkraft, 17 Mischmodi, Sichtbarkeit, Umbenennen, Duplizieren, Nach oben/unten, Mit unterer zusammenführen, Transparenz sperren, Schnittmaske
 - **Leinwand:** Größe beim neuen Bild wählbar (Bildschirm, Vorlagen bis 4K oder eigene Größe bis 16,7 Megapixel), Papierfarbe frei wählbar
 - **Ansicht:** zoomen (10 % bis 1600 %), verschieben und drehen mit zwei Fingern, waagerecht spiegeln
@@ -27,6 +31,8 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 |---|---|
 | Malen | S Pen. Ohne Stift (Emulator, Handy) malt ein Finger. |
 | Radieren | Seitentaste gedrückt halten oder „Radierer“ antippen |
+| Werkzeug | Werkzeug-Button: Pinsel, Füllen, Verläufe, Linie, Rechteck, Ellipse, „Optionen…“ (Toleranz, Bild als Ganzes füllen, Formen gefüllt, Glättung). Verlauf und Formen: mit dem Stift ziehen. Füllen: antippen. |
+| Symmetrie | Symmetrie-Button: Aus, Vertikal, Horizontal, Vertikal + horizontal, Radial…, Kaleidoskop… |
 | Pinsel wählen, bearbeiten | Pinsel-Button (zeigt den Namen des aktuellen Pinsels): Pinsel antippen, „Bearbeiten…“ für den aktuellen, „Stift-Kalibrierung…“. Eine Vorlage bearbeiten speichert einen neuen eigenen Pinsel. Eigene Pinsel lassen sich überschreiben und löschen. |
 | Zoomen, verschieben, drehen | Zwei Finger. Sobald der Stift einmal benutzt wurde, malen Finger nicht mehr. |
 | Undo, Redo | Mit zwei bzw. drei Fingern kurz tippen, oder die Buttons |
@@ -89,6 +95,10 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Gelöschte und zusammengeführte Ebenen bleiben im Speicher, solange sie im Undo-Verlauf stehen.
 - Den Front-Buffer mit niedriger Latenz nutzen nur deckende Pinsel ohne Körnung und ohne Verwischen. Verwischen, Körnung, Radierer und halbtransparente Pinsel (Marker, Aquarell) laufen über die normale Darstellung.
 - Bei glatten Pinseln (Abstand 0) wirken die Kopf-Einstellungen, Zufall und „Druck → Fluss“ nicht.
-- Verwischen ignoriert „Transparenz sperren“.
+- Verwischen ignoriert „Transparenz sperren“ und Symmetrie.
+- Symmetrie, gefüllte Formen, Verläufe und Füllen laufen ohne den Front-Buffer.
+- Füllen rechnet auf dem ganzen Bild im Vordergrund. Bei 4096 × 4096 dauert das spürbar.
+- Jede Füllung behält ihre Maske für Undo im Speicher (ein Byte pro Pixel der gefüllten Fläche).
+- Kein Lineal und kein Polygon-Werkzeug. Gerade Linien gehen mit dem Werkzeug „Linie“ oder über die Form-Erkennung.
 - Ein Absturz verliert die Änderungen der letzten zwei Sekunden.
 - Die Ränder der Lasso-Auswahl sind beim Übernehmen hart.

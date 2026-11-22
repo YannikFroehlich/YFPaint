@@ -145,6 +145,10 @@ class MainActivity : Activity() {
         paintView.curves = Curves(
             prefs.getFloat("curvePressure", 1f), prefs.getFloat("curveTilt", 1f), prefs.getFloat("curveVelocity", 1f),
         )
+        paintView.fillTolerance = prefs.getFloat("fillTolerance", paintView.fillTolerance)
+        paintView.fillAll = prefs.getBoolean("fillAll", paintView.fillAll)
+        paintView.shapeFill = prefs.getBoolean("shapeFill", paintView.shapeFill)
+        paintView.smoothing = prefs.getFloat("smoothing", paintView.smoothing)
         val bar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
@@ -162,6 +166,8 @@ class MainActivity : Activity() {
         val eraserButton = Button(this).apply { text = "Radierer" }
         val pipetteButton = Button(this).apply { text = "Pipette" }
         val brushButton = Button(this)
+        val toolButton = Button(this)
+        val symButton = Button(this)
         val selectButton = Button(this)
         val layerButton = Button(this)
         val swatches = COLORS.map { c ->
@@ -186,6 +192,9 @@ class MainActivity : Activity() {
             eraserButton.alpha = if (paintView.eraser) 1f else 0.5f
             pipetteButton.alpha = if (paintView.picking) 1f else 0.5f
             brushButton.text = paintView.brush.name
+            toolButton.text = paintView.tool.label
+            symButton.text = paintView.symType?.let { if (it == SymType.RADIAL || it == SymType.KALEIDO) "${it.label} ${paintView.symN}" else it.label } ?: "Symmetrie"
+            symButton.alpha = if (paintView.symType == null) 0.5f else 1f
             selectButton.text = if (paintView.mode == PaintView.Mode.TRANSFORM) "Fertig" else "Auswahl"
             selectButton.alpha = if (paintView.mode == PaintView.Mode.DRAW) 0.5f else 1f
             // Layers are created at first layout, after onCreate.
@@ -215,6 +224,20 @@ class MainActivity : Activity() {
 
         brushButton.setOnClickListener { brushPicker() }
         bar.addView(brushButton)
+
+        // Tool: brush, fill, gradients, shapes; options for all of them.
+        toolButton.setOnClickListener {
+            menu(toolButton, Tool.entries.map { t -> t.label to { paintView.tool = t } } + ("Optionen…" to { toolOptions() }))
+        }
+        bar.addView(toolButton)
+        symButton.setOnClickListener {
+            menu(symButton, listOf<Pair<String, () -> Unit>>("Aus" to { paintView.symType = null }) + SymType.entries.map { s ->
+                s.label to {
+                    if (s == SymType.RADIAL || s == SymType.KALEIDO) askSegments(s) else paintView.symType = s
+                }
+            })
+        }
+        bar.addView(symButton)
 
         // Auswahl: draw a lasso, then drag to move, two fingers to scale/rotate, "Fertig" to apply, Undo to cancel.
         selectButton.setOnClickListener { paintView.toggleSelect(); refresh() }
@@ -651,6 +674,66 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // Settings for fill, shapes and stroke smoothing.
+    private fun toolOptions() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun slider(label: String, value: Float, set: (Float) -> Unit) {
+            val text = TextView(this)
+            fun show(v: Float) { text.text = "$label: ${(v * 100).roundToInt()} %" }
+            show(value)
+            box.addView(text)
+            box.addView(SeekBar(this).apply {
+                max = 100
+                progress = (value * 100).roundToInt()
+                onChange { show(it / 100f); set(it / 100f) }
+            })
+        }
+        slider("Füllen: Toleranz", paintView.fillTolerance) { paintView.fillTolerance = it }
+        box.addView(CheckBox(this).apply {
+            text = "Füllen: Bild als Ganzes (alle sichtbaren Ebenen)"
+            isChecked = paintView.fillAll
+            setOnCheckedChangeListener { _, on -> paintView.fillAll = on }
+        })
+        box.addView(CheckBox(this).apply {
+            text = "Rechteck und Ellipse gefüllt"
+            isChecked = paintView.shapeFill
+            setOnCheckedChangeListener { _, on -> paintView.shapeFill = on }
+        })
+        slider("Strich-Glättung", paintView.smoothing) { paintView.smoothing = it }
+        box.addView(TextView(this).apply {
+            text = "Tipp: Am Ende eines Strichs den Stift kurz ruhig halten macht eine gerade Linie, Ellipse oder ein Rechteck daraus."
+            setPadding(0, (12 * dp).toInt(), 0, 0)
+        })
+        AlertDialog.Builder(this).setTitle("Werkzeug-Optionen").setView(padded(box)).setPositiveButton("OK", null).show()
+    }
+
+    // Number of segments for radial and kaleidoscope symmetry.
+    private fun askSegments(type: SymType) {
+        val label = TextView(this)
+        val bar = SeekBar(this).apply {
+            min = 2
+            max = 16
+            progress = paintView.symN
+            onChange { label.text = "$it Segmente" }
+        }
+        label.text = "${paintView.symN} Segmente"
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label)
+            addView(bar)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(type.label)
+            .setView(padded(box))
+            .setPositiveButton("OK") { _, _ ->
+                paintView.symN = bar.progress
+                paintView.symType = type
+                paintView.onChange()
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
     private fun padded(v: View) = FrameLayout(this).apply {
         setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), 0)
         addView(v)
@@ -666,6 +749,10 @@ class MainActivity : Activity() {
             .putFloat("curvePressure", paintView.curves.pressure)
             .putFloat("curveTilt", paintView.curves.tilt)
             .putFloat("curveVelocity", paintView.curves.velocity)
+            .putFloat("fillTolerance", paintView.fillTolerance)
+            .putBoolean("fillAll", paintView.fillAll)
+            .putBoolean("shapeFill", paintView.shapeFill)
+            .putFloat("smoothing", paintView.smoothing)
             .apply()
         paintView.removeCallbacks(autosaveSoon)
         saveAutosave()
