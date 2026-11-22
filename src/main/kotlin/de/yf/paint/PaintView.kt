@@ -18,6 +18,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import androidx.input.motionprediction.MotionEventPredictor
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -145,6 +146,8 @@ class PaintView(context: Context) : View(context) {
 
     var color = Color.BLACK
     var size = 12f
+    // Multiplies the brush's opacity for new strokes and shapes; stored in each stroke's brush (strokeBrush()).
+    var opacity = 1f
     var eraser = false
     var brush = Brushes.presets[0]
     var curves = Curves()
@@ -211,6 +214,9 @@ class PaintView(context: Context) : View(context) {
     var onEdit: () -> Unit = {}
     // A stroke, fill or gradient was painted with this color (for the recent colors), just before onEdit.
     var onColorUsed: (Int) -> Unit = {}
+    // Three fingers dragged: axis 1 = vertical (dy), 2 = horizontal (dx), screen px from where they started;
+    // axis 0 = the gesture ended.
+    var onAdjust: (axis: Int, delta: Float) -> Unit = { _, _ -> }
     var mode = Mode.DRAW
         private set(v) {
             field = v
@@ -293,6 +299,13 @@ class PaintView(context: Context) : View(context) {
     private val screenToDoc = Matrix()
     private val pt = FloatArray(2)
     private var navIds: List<Int>? = null
+    // Three-finger adjust (onAdjust): three fingers were down in this touch; the gesture runs; its axis
+    // (0 = not decided, 1 = vertical, 2 = horizontal); where the fingers' center started.
+    private var threeSeen = false
+    private var adjusting = false
+    private var adjAxis = 0
+    private var adjX = 0f
+    private var adjY = 0f
     private var lastFx = 0f
     private var lastFy = 0f
     private var lastSpan = 0f
@@ -508,7 +521,7 @@ class PaintView(context: Context) : View(context) {
                             }
                             t.gradient -> preview = Gradient(l, t, startX, startY, startX, startY, color, erase, l.lockAlpha, selMask)
                             t.shape -> current = Stroke(
-                                l, color, size, brush, erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
+                                l, color, size, strokeBrush(), erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
                                 fill = shapeFill && t != Tool.LINE, mask = selMask,
                             ).apply { points.addAll(shapePoints(t, startX, startY, startX, startY, 1f)) }
                             else -> startBrush(e, i, l, erase)
@@ -679,12 +692,38 @@ class PaintView(context: Context) : View(context) {
     }
 
     // Two fingers: pan/zoom/rotate the view, or move/scale/rotate floating pixels in free transform.
+    // Three fingers take over the whole touch (threeSeen) for onAdjust instead, so lifting them unevenly doesn't pan.
     // Blocked while a pen action runs, so a resting palm cannot move anything.
     private fun twoFingers(e: MotionEvent): Boolean {
         val f = (0 until e.pointerCount).filter { e.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER }
-        if (f.size < 2 || e.actionMasked == MotionEvent.ACTION_CANCEL || (activePen && pointerId != -1)) {
+        val a0 = e.actionMasked
+        if (a0 == MotionEvent.ACTION_DOWN) threeSeen = false
+        // Any finger lifting (or a fourth landing) ends the adjust gesture.
+        if (adjusting && (a0 == MotionEvent.ACTION_POINTER_UP || a0 == MotionEvent.ACTION_UP || a0 == MotionEvent.ACTION_CANCEL || f.size != 3)) {
+            adjusting = false
+            if (adjAxis != 0) onAdjust(0, 0f)
+        }
+        if (f.size < 2 || a0 == MotionEvent.ACTION_CANCEL || (activePen && pointerId != -1)) {
             navIds = null
             return false
+        }
+        if (f.size == 3 && !threeSeen) {
+            threeSeen = true
+            adjusting = true
+            adjAxis = 0
+            adjX = f.map { e.getX(it) }.average().toFloat()
+            adjY = f.map { e.getY(it) }.average().toFloat()
+        }
+        if (threeSeen) {
+            navIds = null
+            if (adjusting && a0 == MotionEvent.ACTION_MOVE) {
+                val dx = f.map { e.getX(it) }.average().toFloat() - adjX
+                val dy = f.map { e.getY(it) }.average().toFloat() - adjY
+                // The direction is decided once, after the fingers moved clearly; then only that axis counts.
+                if (adjAxis == 0 && hypot(dx, dy) > 3 * slop) adjAxis = if (abs(dy) > abs(dx)) 1 else 2
+                if (adjAxis == 1) onAdjust(1, dy) else if (adjAxis == 2) onAdjust(2, dx)
+            }
+            return true
         }
         val (a, b) = f
         val ids = listOf(e.getPointerId(a), e.getPointerId(b))
@@ -1517,11 +1556,14 @@ class PaintView(context: Context) : View(context) {
         invalidate()
     }
 
+    // The brush a new stroke keeps: the current one with `opacity` applied (a copy, so replay stays the same).
+    private fun strokeBrush() = if (opacity < 1f) brush.copy(opacity = brush.opacity * opacity) else brush
+
     private fun startBrush(e: MotionEvent, i: Int, l: Layer, erase: Boolean) {
         val smudge = brush.smudge > 0f && !erase
         // Smudge works on the layer pixels where the pen is, so it has no symmetric copies and ignores the selection.
         val s = Stroke(
-            l, color, size, brush, erase, lockAlpha = l.lockAlpha, curves = curves,
+            l, color, size, strokeBrush(), erase, lockAlpha = l.lockAlpha, curves = curves,
             sym = if (smudge) null else currentSym(), mask = if (smudge) null else selMask,
         )
         current = s
