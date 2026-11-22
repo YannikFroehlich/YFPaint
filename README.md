@@ -25,12 +25,17 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Ebenenmasken:** neu oder aus der Auswahl; Malen zeigt, Radierer verbirgt; anwenden oder löschen
 - **Verflüssigen:** Schieben, Aufblähen, Zusammenziehen, Wirbeln
 - **Leinwand:** auf die Auswahl zuschneiden, Größe ändern (mit oder ohne Seitenverhältnis)
-- **Farbwähler** (Farbton, Sättigung, Helligkeit) plus sechs Schnellfarben, Pipette
+- **Farbwähler:** Farbrad (Farbton, Sättigung), Helligkeit, Hex-Eingabe (`#RRGGBB`), alte und neue Farbe nebeneinander, Pipette
+- **Palette:** eigene Farben sammeln und entfernen, die ersten zehn stehen als Schnellfarben in der Werkzeugleiste
+- **Hilfslinien:** 1-, 2- und 3-Punkt-Perspektive und isometrisches Raster. Fluchtpunkte lassen sich verschieben, auch außerhalb der Leinwand. Pinselstriche rasten an den Linien ein (abschaltbar). Die Hilfslinien werden mit dem Bild gespeichert.
+- **Text:** mehrzeilig, Größe, fünf Schriften, fett; landet als neue Ebene und lässt sich gleich verschieben, drehen und skalieren
+- **Bilder importieren** aus der Galerie oder direkt von der Kamera, als neue Ebene
+- **Referenzbild:** ein Bild schwebt über der Leinwand, lässt sich verschieben und mit zwei Fingern skalieren; antippen nimmt die Farbe daraus
 - **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen). Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
 - **Gesten:** mit zwei Fingern tippen = Undo, mit drei Fingern tippen = Redo
 - **Projekte** als `.yfpaint`-Datei speichern und öffnen, Export als PNG
 - **Autosave:** das Bild wird zwei Sekunden nach jeder Änderung und beim Verlassen der App gesichert und beim Start wiederhergestellt
-- **Werkzeug merken:** Pinsel, Farbe und Größe bleiben nach einem Neustart erhalten
+- **Werkzeug merken:** Pinsel, Farbe, Größe, Palette und Referenzbild bleiben nach einem Neustart erhalten
 - **Niedrige Latenz:** der laufende Strich wird in einen Front-Buffer gezeichnet, dazu eine Bewegungsvorhersage
 
 ## Bedienung
@@ -39,7 +44,12 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 |---|---|
 | Malen | S Pen. Ohne Stift (Emulator, Handy) malt ein Finger. |
 | Radieren | Seitentaste gedrückt halten oder „Radierer“ antippen |
-| Werkzeug | Werkzeug-Button: Pinsel, Füllen, Verläufe, Linie, Rechteck, Ellipse, „Optionen…“ (Toleranz, Bild als Ganzes füllen, Formen gefüllt, Glättung). Verlauf und Formen: mit dem Stift ziehen. Füllen: antippen. |
+| Farbe wählen | Runder Farb-Knopf: Farbrad, Helligkeit, Hex-Feld. Palette darunter: antippen = Farbe nehmen, lange drücken = entfernen, „+“ = aktuelle Farbe aufnehmen |
+| Hilfslinien | „Hilfen“: Perspektive oder isometrisch wählen, „Punkte verschieben“ (dann die orangen Punkte mit dem Stift ziehen, Button „Hilfslinien: Fertig“), „Pinsel rastet an Linien ein“ an/aus, „Hilfslinien aus“. Ein Strich nimmt die Linie, deren Richtung am besten zur ersten Bewegung passt. |
+| Text | Werkzeug „Text“, an die gewünschte Stelle tippen, Text eingeben. Danach verschieben, drehen, skalieren wie beim Transformieren, „Auswahl“ → „Fertig“. Farbe = aktuelle Farbe. |
+| Bild importieren | „Datei“ → „Bild importieren…“ oder „Foto aufnehmen…“. Das Bild wird auf die Leinwand verkleinert, mittig als neue Ebene eingefügt und kann gleich transformiert werden. Fotos landen auch in `Bilder/YFPaint`. |
+| Referenzbild | „Hilfen“ → „Referenzbild öffnen…“. Ziehen = verschieben, zwei Finger = Größe, antippen = Farbe übernehmen. „Referenzbild schließen“ im selben Menü. |
+| Werkzeug | Werkzeug-Button: Pinsel, Füllen, Verläufe, Linie, Rechteck, Ellipse, Verflüssigen, Text, „Optionen…“ (Toleranz, Bild als Ganzes füllen, Formen gefüllt, Glättung). Verlauf und Formen: mit dem Stift ziehen. Füllen: antippen. |
 | Anpassungen, Filter, Leinwand | „Bild“: Anpassung oder Filter wählen (wirkt auf die aktive Ebene oder ihre Maske), „Einstellungsebene…“, „Auf Auswahl zuschneiden“, „Größe ändern…“ |
 | Ebenenmaske | Ebenen-Panel → „⋯“ → „Maske hinzufügen“ oder „Maske aus Auswahl“. Danach wird die Maske bearbeitet (Ebenen-Button zeigt „(Maske)“): Malen zeigt, Radierer verbirgt. Umschalten mit „Maske bearbeiten“. |
 | Verflüssigen | Werkzeug „Verflüssigen“, Art und Stärke unter „Optionen…“, Größe über den Größen-Regler |
@@ -80,6 +90,7 @@ Vor einer Neuinstallation die App einmal verlassen (Home), damit Autosave das ak
 | `Brush.kt` | Pinsel-Definitionen und `StrokeRenderer`, der Striche zeichnet |
 | `WetLayer.kt` | Front-Buffer-Ebene für den laufenden Strich, mit Vorhersage |
 | `ProjectFile.kt` | Lesen und Schreiben von `.yfpaint`-Dateien |
+| `Guides.kt` | Perspektive- und Isometrie-Hilfslinien, Farbrad |
 
 Wie es funktioniert:
 
@@ -94,7 +105,7 @@ Wie es funktioniert:
 
 Eine ZIP-Datei mit:
 
-- `project.json`: Bildgröße, aktive Ebene und pro Ebene Name, Sichtbarkeit, Deckkraft, Mischmodus
+- `project.json`: Bildgröße, aktive Ebene, Papierfarbe, Hilfslinien und pro Ebene Name, Sichtbarkeit, Deckkraft, Mischmodus
 - `layer0.png`, `layer1.png`, …: eine PNG pro Ebene, von unten nach oben
 
 Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die Datei geprüft (höchstens 8192 px pro Seite, alle Ebenen in Bildgröße). Eine kaputte Datei lässt das aktuelle Bild unverändert.
@@ -119,5 +130,10 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Symmetrie, gefüllte Formen, Verläufe und Füllen laufen ohne den Front-Buffer.
 - Füllen rechnet auf dem ganzen Bild im Vordergrund. Bei 4096 × 4096 dauert das spürbar.
 - Jede Füllung behält ihre Maske für Undo im Speicher (ein Byte pro Pixel der gefüllten Fläche).
-- Kein Lineal und kein Polygon-Werkzeug. Gerade Linien gehen mit dem Werkzeug „Linie“ oder über die Form-Erkennung.
+- Kein Lineal und kein Polygon-Werkzeug. Gerade Linien gehen mit dem Werkzeug „Linie“, über die Form-Erkennung oder mit Hilfslinien.
+- Einrasten wirkt nur auf Pinselstriche, nicht auf Linie, Rechteck und Ellipse. Mit Einrasten gibt es keine Form-Erkennung.
+- Text wird beim Einfügen zu Pixeln und lässt sich danach nicht mehr als Text bearbeiten.
+- Es gibt ein Referenzbild, nicht mehrere. Seine Position wird nicht gespeichert, nur das Bild.
+- Wird die App beendet, während die Kamera offen ist, geht das Foto nicht ins Bild (es liegt aber in `Bilder/YFPaint`).
+- Zuschneiden und Größe ändern verschieben die Hilfslinien nicht mit.
 - Ein Absturz verliert die Änderungen der letzten zwei Sekunden.

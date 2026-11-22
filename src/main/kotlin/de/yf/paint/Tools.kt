@@ -1,15 +1,22 @@
 package de.yf.paint
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.SweepGradient
+import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -19,7 +26,7 @@ import kotlin.math.sqrt
 enum class Tool(val label: String) {
     BRUSH("Pinsel"), FILL("Füllen"),
     LINEAR("Verlauf linear"), RADIAL("Verlauf radial"), SWEEP("Verlauf kreisförmig"),
-    LINE("Linie"), RECT("Rechteck"), ELLIPSE("Ellipse"), LIQUIFY("Verflüssigen");
+    LINE("Linie"), RECT("Rechteck"), ELLIPSE("Ellipse"), LIQUIFY("Verflüssigen"), TEXT("Text");
 
     val gradient get() = this == LINEAR || this == RADIAL || this == SWEEP
     val shape get() = this == LINE || this == RECT || this == ELLIPSE
@@ -187,6 +194,28 @@ fun floodFill(src: Bitmap, x: Int, y: Int, tolerance: Float): Triple<Bitmap, Int
         if (on) out[j * bw + i] = Color.BLACK
     }
     return Triple(Bitmap.createBitmap(out, bw, bh, Bitmap.Config.ARGB_8888).extractAlpha(), left, topY)
+}
+
+// Text (may have several lines) as a bitmap, with a margin for glyphs that reach past their advance (cursive).
+// pad = that margin; the text's top-left is at (pad, pad).
+fun textBitmap(text: String, size: Float, color: Int, typeface: Typeface): Pair<Bitmap, Int> {
+    val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = color
+        textSize = size
+        this.typeface = typeface
+    }
+    val w = ceil(text.lines().maxOf { Layout.getDesiredWidth(it, paint) }).toInt().coerceIn(1, 8192)
+    val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, w).build()
+    val pad = (size / 4).toInt()
+    val bw = w + 2 * pad
+    val bh = layout.height + 2 * pad
+    require(bw.toLong() * bh <= 4096L * 4096) { "Text zu groß" }
+    val b = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+    Canvas(b).apply {
+        translate(pad.toFloat(), pad.toFloat())
+        layout.draw(this)
+    }
+    return b to pad
 }
 
 // Gradient from color to transparent: linear along the drag, radial around the start, or sweep around the start
