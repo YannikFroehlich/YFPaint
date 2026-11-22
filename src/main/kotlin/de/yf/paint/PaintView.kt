@@ -343,7 +343,7 @@ class PaintView(context: Context) : View(context) {
     // Finished strokes live in the layer bitmaps; only the active stroke is drawn live,
     // so a layer bitmap is re-uploaded to the GPU once per stroke, not every frame.
     override fun onDraw(canvas: Canvas) {
-        canvas.drawColor(BG)
+        canvas.drawColor(context.getColor(R.color.bg))
         canvas.save()
         canvas.concat(docToScreen)
         canvas.save()

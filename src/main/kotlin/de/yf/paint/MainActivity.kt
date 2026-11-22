@@ -3,19 +3,23 @@ package de.yf.paint
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
+import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BlendMode
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
@@ -29,8 +33,10 @@ import android.view.MotionEvent
 import android.util.Log
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -83,16 +89,6 @@ private const val FRAME_DELAY_MS = 400L
 // Toolbar shows this many palette colors; the color dialog shows all.
 private const val TOOLBAR_SWATCHES = 8
 
-// Graphite UI (the theme's copies are in res/values/colors.xml). One accent: the current tool and main actions.
-const val BG = 0xFF161618.toInt()
-private const val SURFACE = 0xFF232326.toInt()
-private const val RAISED = 0xFF303035.toInt()
-private const val BORDER = 0xFF38383E.toInt()
-private const val TEXT = 0xFFEDEDEF.toInt()
-private const val ICON = 0xFFD4D4D8.toInt()
-private const val MUTED = 0xFFA1A1A9.toInt()
-private const val ACCENT = 0xFFFFCA28.toInt()
-private const val ON_ACCENT = 0xFF1C1C1F.toInt()
 private val MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 private val FONTS = listOf("Normal" to "sans-serif", "Serif" to "serif", "Mono" to "monospace", "Locker" to "casual", "Schreibschrift" to "cursive")
 // Autosave runs this long after the last edit, so a crash loses at most a few seconds of work.
@@ -175,6 +171,21 @@ class MainActivity : Activity() {
     private lateinit var layerPanel: ScrollView
     private lateinit var layerList: LinearLayout
     private var dp = 1f
+    // UI colors from res/values(-night)/colors.xml, read on use, so the toolbars follow the dark mode setting.
+    // One accent: the current tool or mode and main actions.
+    private val BG get() = getColor(R.color.bg)
+    private val SURFACE get() = getColor(R.color.surface)
+    private val RAISED get() = getColor(R.color.raised)
+    private val BORDER get() = getColor(R.color.border)
+    private val TEXT get() = getColor(R.color.text)
+    private val ICON get() = getColor(R.color.icon)
+    private val MUTED get() = getColor(R.color.muted)
+    private val ACCENT get() = getColor(R.color.accent)
+    private val ON_ACCENT get() = getColor(R.color.on_accent)
+    private fun night() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    // Dark mode the toolbars were built for; onConfigurationChanged rebuilds them when it changes.
+    private var builtNight = false
+    private lateinit var wet: WetLayer
     // Gallery: every picture is pictures/<id>.yfpaint with a thumbnail <id>.png and timelapse frames in <id>-frames/.
     // The current one is autosaved; its id is in the prefs.
     private val picturesDir by lazy { File(filesDir, "pictures").apply { mkdirs() } }
@@ -263,6 +274,53 @@ class MainActivity : Activity() {
             List(arr.length()) { arr.getInt(it) or 0xFF000000.toInt() }
         }.getOrElse { COLORS.toList() }
         paintView.onText = { x, y -> textDialog(x, y) }
+        wet = WetLayer(this)
+        paintView.wet = wet
+        refView = referenceView()
+        buildUi()
+        thread {
+            val b = runCatching { if (refFile.exists()) BitmapFactory.decodeFile(refFile.path) else null }.getOrNull()
+            if (b != null) runOnUiThread { showReference(b) }
+        }
+
+        // Restore the last picture. Until this is done, onStop must not overwrite the autosave with the empty start canvas.
+        // Before the gallery there was one autosave.yfpaint; it becomes the first gallery picture.
+        currentId = prefs.getString("current", null) ?: newId().also { id ->
+            File(filesDir, "autosave.yfpaint").takeIf { it.exists() }?.renameTo(pictureFile(id))
+            setCurrent(id)
+        }
+        showTitle()
+        val startFile = pictureFile(currentId)
+        thread {
+            val result = runCatching { if (startFile.exists()) startFile.inputStream().use { readProject(it) } else null }
+            runOnUiThread {
+                result.onSuccess { p -> p?.let { paintView.load(it) } }.onFailure {
+                    // Keep the broken file aside (not listed in the gallery) instead of overwriting it on the next autosave.
+                    startFile.renameTo(File(picturesDir, "$currentId.yfpaint.defekt"))
+                    Toast.makeText(this, "Letztes Bild konnte nicht geladen werden", Toast.LENGTH_LONG).show()
+                }
+                restored = true
+            }
+        }
+    }
+
+    // Dark mode switched (system setting or the gallery's design menu): same picture and undo history, new toolbars.
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (night() != builtNight) buildUi()
+    }
+
+    // Toolbars, rail and layer panel over the canvas. Called again when dark mode changes: the picture view, the
+    // wet layer and the reference picture are kept and moved into the new layout.
+    private fun buildUi() {
+        val panelOpen = ::layerPanel.isInitialized && layerPanel.visibility == View.VISIBLE
+        builtNight = night()
+        window.setBackgroundDrawable(ColorDrawable(BG))
+        window.statusBarColor = BG
+        window.navigationBarColor = BG
+        val lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        // decorView (not window.insetsController, which throws before setContentView created the decor).
+        window.decorView.windowInsetsController?.setSystemBarsAppearance(if (builtNight) 0 else lightBars, lightBars)
         // Floating toolbars over the canvas: picture (left), drawing tools (middle), history, view and layers (right),
         // and a rail with color, palette and size along the left edge.
         val colorChip = View(this).apply {
@@ -312,7 +370,7 @@ class MainActivity : Activity() {
             elevation = 8 * dp
             isClickable = true
             isVerticalScrollBarEnabled = false
-            visibility = View.GONE
+            visibility = if (panelOpen) View.VISIBLE else View.GONE
         }
         val sizeLabel = uiText("${paintView.size.toInt()}", 13f, TEXT, medium = true)
         // Accent = the current tool or mode, raised = switched on (symmetry, selection, guides, layer panel).
@@ -448,6 +506,9 @@ class MainActivity : Activity() {
         }
         refresh()
 
+        showTitle()
+        paintView.invalidate()
+
         val left = island().apply {
             addView(logoButton, LinearLayout.LayoutParams((44 * dp).toInt(), (44 * dp).toInt()))
             addView(divider())
@@ -530,15 +591,14 @@ class MainActivity : Activity() {
         // The picture fits between the toolbars: rail on the left, toolbar row on top.
         val belowTop = (76 * dp).toInt()
         paintView.fitInsets.set((88 * dp).toInt(), belowTop, margin, margin)
+        // A rebuild first takes the kept views out of the old layout.
+        for (v in listOf(paintView, wet.view, refView)) (v.parent as? ViewGroup)?.removeView(v)
         setContentView(FrameLayout(this).apply {
             fitsSystemWindows = true
-            // Wet layer lies exactly over the canvas; it ignores touches, so they reach the PaintView below.
-            val wet = WetLayer(this@MainActivity)
-            paintView.wet = wet
-            refView = referenceView()
             addView(paintView)
+            // Wet layer lies exactly over the canvas; it ignores touches, so they reach the PaintView below.
             addView(wet.view)
-            addView(refView, FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START))
+            addView(refView, refView.layoutParams ?: FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START))
             addView(rail, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL).apply {
                 leftMargin = margin
                 topMargin = belowTop
@@ -551,30 +611,6 @@ class MainActivity : Activity() {
             })
             addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
         })
-        thread {
-            val b = runCatching { if (refFile.exists()) BitmapFactory.decodeFile(refFile.path) else null }.getOrNull()
-            if (b != null) runOnUiThread { showReference(b) }
-        }
-
-        // Restore the last picture. Until this is done, onStop must not overwrite the autosave with the empty start canvas.
-        // Before the gallery there was one autosave.yfpaint; it becomes the first gallery picture.
-        currentId = prefs.getString("current", null) ?: newId().also { id ->
-            File(filesDir, "autosave.yfpaint").takeIf { it.exists() }?.renameTo(pictureFile(id))
-            setCurrent(id)
-        }
-        showTitle()
-        val startFile = pictureFile(currentId)
-        thread {
-            val result = runCatching { if (startFile.exists()) startFile.inputStream().use { readProject(it) } else null }
-            runOnUiThread {
-                result.onSuccess { p -> p?.let { paintView.load(it) } }.onFailure {
-                    // Keep the broken file aside (not listed in the gallery) instead of overwriting it on the next autosave.
-                    startFile.renameTo(File(picturesDir, "$currentId.yfpaint.defekt"))
-                    Toast.makeText(this, "Letztes Bild konnte nicht geladen werden", Toast.LENGTH_LONG).show()
-                }
-                restored = true
-            }
-        }
     }
 
     // Building blocks of the floating toolbars, layer panel and gallery.
@@ -585,7 +621,7 @@ class MainActivity : Activity() {
     }
 
     // Touch feedback over a view; its background shows the state.
-    private fun ripple(radius: Float) = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), null, rounded(Color.WHITE, radius))
+    private fun ripple(radius: Float) = RippleDrawable(ColorStateList.valueOf((TEXT and 0xFFFFFF) or 0x26000000), null, rounded(Color.WHITE, radius))
 
     // A toolbar card. Clickable, so touches between its buttons never reach the canvas.
     private fun island() = LinearLayout(this).apply {
@@ -667,7 +703,7 @@ class MainActivity : Activity() {
     private fun swatch(c: Int, selected: Boolean) = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
         setColor(c)
-        if (selected) setStroke((3 * dp).toInt(), ACCENT) else setStroke(dp.toInt().coerceAtLeast(1), 0x30FFFFFF)
+        if (selected) setStroke((3 * dp).toInt(), ACCENT) else setStroke(dp.toInt().coerceAtLeast(1), BORDER)
     }
 
     private fun toolIcon(t: Tool) = when {
@@ -1865,6 +1901,24 @@ class MainActivity : Activity() {
                     setPadding((12 * dp).toInt(), 0, 0, 0)
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 addView(pill("Öffnen", R.drawable.ic_folder, primary = false) { dialog.dismiss(); openDocument() })
+                // Light or dark for this app only (Android 12+); the system keeps the choice. The ✓ comes from our prefs.
+                if (Build.VERSION.SDK_INT >= 31) addView(iconButton(R.drawable.ic_theme, "Design: hell oder dunkel") { anchor ->
+                    val chosen = prefs.getInt("nightMode", UiModeManager.MODE_NIGHT_AUTO)
+                    menu(anchor, listOf(
+                        "Wie Android" to UiModeManager.MODE_NIGHT_AUTO,
+                        "Hell" to UiModeManager.MODE_NIGHT_NO,
+                        "Dunkel" to UiModeManager.MODE_NIGHT_YES,
+                    ).map { (label, mode) ->
+                        (if (mode == chosen) "✓ " else "") + label to {
+                            prefs.edit().putInt("nightMode", mode).apply()
+                            dialog.dismiss()
+                            getSystemService(UiModeManager::class.java).setApplicationNightMode(mode)
+                        }
+                    })
+                }.apply {
+                    background = rounded(Color.TRANSPARENT, 10f, BORDER)
+                    layoutParams = (layoutParams as LinearLayout.LayoutParams).apply { marginStart = (8 * dp).toInt(); marginEnd = 0 }
+                })
                 addView(iconButton(R.drawable.ic_archive, "Galerie sichern oder wiederherstellen") { anchor ->
                     menu(anchor, listOf(
                         "Galerie sichern (ZIP)…" to { dialog.dismiss(); requestBackup() },
@@ -1897,7 +1951,7 @@ class MainActivity : Activity() {
         val open = id == currentId
         val name = nameOf(id)
         val thumb = FrameLayout(this).apply {
-            background = rounded(Color.WHITE, 14f)
+            background = rounded(Color.WHITE, 14f, BORDER)
             clipToOutline = true
             foreground = if (open) GradientDrawable().apply {
                 cornerRadius = 14 * dp

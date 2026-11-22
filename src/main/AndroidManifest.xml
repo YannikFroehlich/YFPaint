@@ -4,11 +4,12 @@
         android:label="YF Paint"
         android:icon="@mipmap/ic_launcher"
         android:theme="@style/YF">
-        <!-- configChanges: rotation/DeX resize keeps the activity, PaintView replays strokes at new size -->
+        <!-- configChanges: rotation/DeX resize keeps the activity, PaintView replays strokes at new size; dark mode
+             (uiMode) only rebuilds the toolbars, so the undo history survives -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

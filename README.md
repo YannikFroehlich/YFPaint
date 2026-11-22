@@ -5,7 +5,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 
 ## Funktionen
 
-- **Oberfläche:** dunkles Grafit-Design mit schwebenden Werkzeugleisten über der Leinwand: oben links Logo (Galerie) und Bildname (Datei-Menü), in der Mitte die Malwerkzeuge, rechts Verlauf, Ansicht und Ebenen, am linken Rand Farbe, Palette und Größe. Das aktive Werkzeug ist bernsteinfarben hinterlegt, eingeschaltete Funktionen (Symmetrie, Auswahl, Hilfslinien, Ebenen-Panel) grau. Lange drücken auf einen Knopf zeigt seinen Namen.
+- **Oberfläche:** helles oder dunkles Grafit-Design (folgt dem Android-Dunkelmodus, in der Galerie umschaltbar) mit schwebenden Werkzeugleisten über der Leinwand: oben links Logo (Galerie) und Bildname (Datei-Menü), in der Mitte die Malwerkzeuge, rechts Verlauf, Ansicht und Ebenen, am linken Rand Farbe, Palette und Größe. Das aktive Werkzeug ist bernsteinfarben hinterlegt, eingeschaltete Funktionen (Symmetrie, Auswahl, Hilfslinien, Ebenen-Panel) grau. Lange drücken auf einen Knopf zeigt seinen Namen.
 - **S Pen:** Strichbreite folgt dem Druck, Seitentaste radiert, Hover zeigt Pinselgröße und Farbe, Handballen werden ignoriert
 - **Pinsel:** 21 Vorlagen (Stifte, Marker, Bleistifte, Kohle, Kreide, Airbrush, weiche und harte Pinsel, Aquarell, Tusche, Kalligraphie, Spritzer, Sprühdose, Verwischen), Auswahl mit Vorschau
 - **Pinsel-Editor:** Form (rund, körnig, Kreide, Spritzer), Härte, Rundheit, Winkel (auch der Strichrichtung folgend), Abstand, Streuung, Zufall für Größe, Winkel und Fluss, Deckkraft, Fluss, Papierkörnung, Verwischen, Dynamik über Druck, Neigung und Tempo. Eigene Pinsel werden gespeichert.
@@ -73,6 +73,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Transformieren | Auswahl-Button → Transformieren, Verzerren oder Verformen. Mit dem Stift ziehen = verschieben, blaue Punkte ziehen = verzerren/verformen, zwei Finger = skalieren und drehen (nur Transformieren). Menü: Fertig, spiegeln, Abbrechen. Undo bricht ebenfalls ab. |
 | Ebenen | Ebenen-Button (rechts oben) öffnet das Panel. Zeile antippen = Ebene wählen, Auge = ein-/ausblenden, „+“ = neue Ebene, „⋯“ oder lange drücken = Optionen. Ebenen mit Schnittmaske sind mit einem Pfeil eingerückt. |
 | Galerie | Logo oben links: Bild antippen = öffnen, „⋯“ oder lange drücken = umbenennen, Versionen, duplizieren oder löschen. Oben „Öffnen“, Sichern/Wiederherstellen und „Neues Bild“. Das aktuelle Bild hat einen bernsteinfarbenen Rahmen, antippen führt zurück; es lässt sich nicht löschen. Zurück-Geste schließt die Galerie. |
+| Hell oder dunkel | Galerie → Design-Knopf (halber Kreis): „Wie Android“, „Hell“ oder „Dunkel“ (ab Android 12). Das Bild und der Undo-Verlauf bleiben beim Umschalten erhalten. |
 | Speichern, öffnen, exportieren | Bildname oben links: Umbenennen, Neues Bild (Größe, Papierfarbe), Öffnen (`.yfpaint`, `.psd`), Versionen, Papierfarbe, Bild importieren, Foto aufnehmen, „Exportieren…“ (PNG, JPEG, WebP, PSD, Ebenen als ZIP, Projekt, Zeitraffer-Video), „Galerie sichern (ZIP)…“, „Galerie wiederherstellen…“ |
 
 ## Bauen und installieren
