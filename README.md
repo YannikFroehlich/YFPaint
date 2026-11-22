@@ -37,6 +37,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Export:** PNG, JPEG, WebP (in `Bilder/YFPaint`), PSD mit Ebenen, alle Ebenen als PNGs in einer ZIP, Projekt als `.yfpaint`
 - **Öffnen:** `.yfpaint` und `.psd` (8 Bit RGB, mit Ebenen), jeweils als neues Bild in der Galerie
 - **Zeitraffer:** jedes Bild nimmt beim Malen kleine Einzelbilder auf; Export als MP4-Video (in `Filme/YFPaint`)
+- **Galerie-Backup:** alle Bilder samt Vorschau und Zeitraffer in eine ZIP-Datei sichern (z. B. nach Downloads oder Google Drive) und wieder einlesen. Beim Wiederherstellen kommen nur fehlende Bilder dazu, nichts wird überschrieben.
 - **Autosave:** das Bild wird zwei Sekunden nach jeder Änderung und beim Verlassen der App gesichert und beim Start wiederhergestellt
 - **Werkzeug merken:** Pinsel, Farbe, Größe, Palette und Referenzbild bleiben nach einem Neustart erhalten
 - **Niedrige Latenz:** der laufende Strich wird in einen Front-Buffer gezeichnet, dazu eine Bewegungsvorhersage
@@ -67,7 +68,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Transformieren | „Auswahl“ → Transformieren, Verzerren oder Verformen. Mit dem Stift ziehen = verschieben, blaue Punkte ziehen = verzerren/verformen, zwei Finger = skalieren und drehen (nur Transformieren). Menü: Fertig, spiegeln, Abbrechen. Undo bricht ebenfalls ab. |
 | Ebenen | Ebenen-Button öffnet das Panel. Zeile antippen = Ebene wählen, „An/Aus“ = ein-/ausblenden, „⋯“ oder lange drücken = Optionen |
 | Galerie | „Galerie“: Bild antippen = öffnen, lange drücken = duplizieren oder löschen. „Neues Bild…“ und „Öffnen…“ im selben Dialog. Das aktuelle Bild ist blau hinterlegt und lässt sich nicht löschen. |
-| Speichern, öffnen, exportieren | „Datei“: Neues Bild (Größe, Papierfarbe), Öffnen (`.yfpaint`, `.psd`), Papierfarbe, Bild importieren, Foto aufnehmen, „Exportieren…“ (PNG, JPEG, WebP, PSD, Ebenen als ZIP, Projekt, Zeitraffer-Video) |
+| Speichern, öffnen, exportieren | „Datei“: Neues Bild (Größe, Papierfarbe), Öffnen (`.yfpaint`, `.psd`), Papierfarbe, Bild importieren, Foto aufnehmen, „Exportieren…“ (PNG, JPEG, WebP, PSD, Ebenen als ZIP, Projekt, Zeitraffer-Video), „Galerie sichern (ZIP)…“, „Galerie wiederherstellen…“ |
 
 ## Bauen und installieren
 
@@ -88,7 +89,7 @@ Gradle braucht den SDK-Pfad, entweder über die Umgebungsvariable `ANDROID_HOME`
 sdk.dir=C\:\\Users\\<name>\\AppData\\Local\\Android\\Sdk
 ```
 
-Die Bilder der Galerie liegen im App-Speicher unter `files/pictures/`. Vor einer Neuinstallation die App einmal verlassen (Home), damit Autosave das aktuelle Bild sichert. `adb install` beendet die App sonst ohne Sicherung.
+Die Bilder der Galerie liegen im App-Speicher unter `files/pictures/`. Wird die App deinstalliert, sind sie weg; regelmäßig „Datei“ → „Galerie sichern (ZIP)…“ schützt davor. Vor einer Neuinstallation die App einmal verlassen (Home), damit Autosave das aktuelle Bild sichert. `adb install` beendet die App sonst ohne Sicherung.
 
 ## Aufbau
 
