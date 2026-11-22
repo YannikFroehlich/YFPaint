@@ -607,7 +607,7 @@ class MainActivity : Activity() {
         val undoButton = iconButton(R.drawable.ic_undo, "Rückgängig (lange drücken: Verlauf)") { paintView.undo(); refresh() }
         undoButton.setOnLongClickListener { historySlider(); true }
         val redoButton = iconButton(R.drawable.ic_redo, "Wiederholen") { paintView.redo(); refresh() }
-        val fitButton = iconButton(R.drawable.ic_fit, "Einpassen") { paintView.fit() }
+        val fitButton = iconButton(R.drawable.ic_fit, "Einpassen") { paintView.fit(animate = true) }
         val flipButton = iconButton(R.drawable.ic_flip, "Ansicht spiegeln") { paintView.flipView() }
         // Logo = main menu (the gallery).
         val logoButton = ImageView(this).apply {

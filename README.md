@@ -17,7 +17,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Symmetrie:** vertikal, horizontal, beides, radial und Kaleidoskop (2 bis 16 Segmente), um die Leinwandmitte, mit Hilfslinien
 - **Ebenen:** beliebig viele, im Ebenen-Panel mit Vorschaubild. Deckkraft, 17 Mischmodi, Sichtbarkeit, Umbenennen, Duplizieren, Nach oben/unten, Mit unterer zusammenführen, Transparenz sperren, Schnittmaske
 - **Leinwand:** Größe beim neuen Bild wählbar (Bildschirm, Vorlagen bis 4K oder eigene Größe bis 16,7 Megapixel), Papierfarbe frei wählbar
-- **Ansicht:** zoomen (10 % bis 1600 %), verschieben und drehen mit zwei Fingern, waagerecht spiegeln
+- **Ansicht:** zoomen (10 % bis 1600 %), verschieben und drehen mit zwei Fingern, waagerecht spiegeln. Über die Zoom-Grenzen hinaus gibt das Bild nur noch zäh nach und federt beim Loslassen zurück; nahe 0°, 90°, 180° und 270° rastet die Drehung ein; nach schnellem Wischen gleitet das Bild aus. Einpassen und Spiegeln laufen animiert.
 - **Auswahl:** Lasso, Rechteck, Ellipse, Polygon, Zauberstab, Farbbereich; neu, hinzufügen oder abziehen; alles auswählen, umkehren, weiche Kante, aufheben. Malen, Füllen, Verläufe und Leeren wirken nur innerhalb der Auswahl.
 - **Transformieren:** frei (verschieben, mit zwei Fingern skalieren und drehen), spiegeln, verzerren (vier Ecken, auch Perspektive), verformen (4 × 4 Gitter). Ohne Auswahl die ganze Ebene. Die Auswahl wandert mit.
 - **Kopieren, Ausschneiden, Einfügen:** Einfügen legt eine neue Ebene an derselben Stelle an.
@@ -72,7 +72,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Versionen | Bildname oben links → „Versionen…“ (oder in der Galerie „⋯“ → „Versionen…“): Version antippen = wiederherstellen, als neues Bild öffnen, benennen (dann bleibt sie) oder löschen. „Sicherungspunkt…“ sichert den jetzigen Stand mit Namen. |
 | Farbe aus dem Bild nehmen | Pipette und dann ins Bild tippen, oder mit einem Finger lange drücken (sobald der Stift benutzt wurde) |
 | Ganze Leinwand zeigen | Einpassen (vier Ecken, rechts oben; setzt auch Drehung und Spiegeln zurück) |
-| Ansicht spiegeln | Spiegeln (rechts oben neben Einpassen) |
+| Ansicht spiegeln | Spiegeln (rechts oben neben Einpassen); das Bild dreht sich um seine Mitte wie eine Karte |
 | Auswahl | Auswahl-Button (Lasso) → „Auswählen…“ → Werkzeug wählen, mit dem Stift ziehen (Polygon: Ecken antippen, erste Ecke schließt; Zauberstab und Farbbereich: antippen). Die Auswahl ist blau getönt. Im selben Menü: umkehren, weiche Kante, aufheben, füllen, leeren, kopieren, ausschneiden, einfügen. |
 | Transformieren | Auswahl-Button → Transformieren, Verzerren oder Verformen. Mit dem Stift ziehen = verschieben, blaue Punkte ziehen = verzerren/verformen, zwei Finger = skalieren und drehen (nur Transformieren). Menü: Fertig, spiegeln, Abbrechen. Undo bricht ebenfalls ab. |
 | Ebenen | Ebenen-Button (rechts oben) öffnet das Panel. Zeile antippen = Ebene wählen, Auge = ein-/ausblenden, „+“ = neue Ebene, „⋯“ oder lange drücken = Optionen. Ebenen mit Schnittmaske sind mit einem Pfeil eingerückt. |
