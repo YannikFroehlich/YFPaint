@@ -14,6 +14,7 @@ import android.graphics.BitmapFactory
 import android.graphics.BlendMode
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.PointF
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
@@ -51,7 +52,6 @@ import android.widget.GridLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.PopupWindow
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -1194,7 +1194,7 @@ class MainActivity : Activity() {
 
     // A card that opens at its button: below it, or beside it (beside = true, for the color rail). Tap outside or
     // Back closes it. Taller than the window allows, it is moved up (beside) or cut to fit, so long content scrolls
-    // inside itself.
+    // inside itself. It grows out of the button (Pop) and shrinks back when it closes.
     private fun popover(anchor: View, content: View, widthDp: Int, beside: Boolean = false): PopupWindow {
         val w = (widthDp * dp).toInt()
         content.measure(
@@ -1212,6 +1212,10 @@ class MainActivity : Activity() {
         return PopupWindow(content, w, h, true).apply {
             setBackgroundDrawable(rounded(SURFACE, 16f, BORDER))
             elevation = 12 * dp
+            PointF(at[0] + anchor.width / 2f - x, at[1] + anchor.height / 2f - y).let {
+                enterTransition = Pop(it)
+                exitTransition = Pop(it)
+            }
             showAtLocation(anchor, Gravity.TOP or Gravity.START, x, y)
         }
     }
@@ -2314,7 +2318,7 @@ class MainActivity : Activity() {
             .sortedByDescending { if (it.nameWithoutExtension == currentId) Long.MAX_VALUE else it.lastModified() }
             .map { it.nameWithoutExtension }
             .ifEmpty { listOf(currentId) }
-        val dialog = Dialog(this, R.style.YF)
+        val dialog = Dialog(this, R.style.YF_Gallery)
         val metrics = resources.displayMetrics
         val cols = if (metrics.widthPixels / dp >= 900) 3 else 2
         val side = (40 * dp).toInt()
@@ -2741,6 +2745,9 @@ class MainActivity : Activity() {
         }
     }
 
+    // A list of actions in a card below its button, or above it when there is no room below; it scrolls when the
+    // window is too short. Like the popovers it grows out of the button (Pop). A tap runs the action while the menu
+    // closes.
     // icons: one per action, in the same order; then they show left of the labels.
     // groupStarts: indices of the actions that start a new group; a divider line goes above each.
     private fun menu(
@@ -2748,17 +2755,54 @@ class MainActivity : Activity() {
         actions: List<Pair<CharSequence, () -> Unit>>,
         icons: List<Drawable> = emptyList(),
         groupStarts: Set<Int> = emptySet(),
-    ) =
-        PopupMenu(this, anchor).apply {
-            actions.forEachIndexed { id, (title, _) ->
-                val group = groupStarts.count { it <= id }
-                menu.add(group, id, id, title).icon = icons.getOrNull(id)
-            }
-            menu.setGroupDividerEnabled(groupStarts.isNotEmpty())
-            setForceShowIcon(icons.isNotEmpty())
-            setOnMenuItemClickListener { actions[it.itemId].second(); paintView.onChange(); true }
-            show()
+    ) {
+        lateinit var pop: PopupWindow
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = (6 * dp).toInt()
+            setPadding(p, p, p, p)
         }
+        actions.forEachIndexed { i, (title, action) ->
+            if (i > 0 && i in groupStarts) {
+                list.addView(View(this).apply { setBackgroundColor(BORDER) },
+                    LinearLayout.LayoutParams(MATCH_PARENT, dp.toInt().coerceAtLeast(1)).apply {
+                        val m = (6 * dp).toInt()
+                        setMargins(m, m, m, m)
+                    })
+            }
+            list.addView(uiText("", 15f, TEXT).apply {
+                text = title // may carry a color span (danger)
+                gravity = Gravity.CENTER_VERTICAL
+                setSingleLine()
+                ellipsize = TextUtils.TruncateAt.END
+                setCompoundDrawablesRelativeWithIntrinsicBounds(icons.getOrNull(i), null, null, null)
+                compoundDrawablePadding = (12 * dp).toInt()
+                setPadding((12 * dp).toInt(), 0, (20 * dp).toInt(), 0)
+                foreground = ripple(8f)
+                setOnClickListener { pop.dismiss(); action(); paintView.onChange() }
+            }, LinearLayout.LayoutParams(MATCH_PARENT, (44 * dp).toInt()))
+        }
+        val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        list.measure(unspecified, unspecified)
+        val w = list.measuredWidth.coerceIn((200 * dp).toInt(), minOf((360 * dp).toInt(), window.decorView.width))
+        list.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), unspecified)
+        val gap = (6 * dp).toInt()
+        pop = PopupWindow(ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(list)
+        }, w, 0, true).apply {
+            setBackgroundDrawable(rounded(SURFACE, 14f, BORDER))
+            elevation = 12 * dp
+            animationStyle = 0 // no default drop-down window animation under the transition
+            enterTransition = Pop()
+            exitTransition = Pop()
+            height = minOf(list.measuredHeight, getMaxAvailableHeight(anchor, gap))
+            // Left edges aligned; near the right edge of the window the right edges instead, so it keeps a margin.
+            val x = IntArray(2).also { anchor.getLocationInWindow(it) }[0]
+            val fits = x + w <= anchor.rootView.width - 16 * dp
+            showAsDropDown(anchor, 0, gap, if (fits) Gravity.START else Gravity.END)
+        }
+    }
 
     // A line icon for a menu, in the muted color (or the given one).
     private fun menuIcon(res: Int, color: Int = MUTED) = getDrawable(res)!!.mutate().apply { setTint(color) }
