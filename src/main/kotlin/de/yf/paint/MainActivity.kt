@@ -7,6 +7,8 @@ import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.content.res.ColorStateList
@@ -19,6 +21,8 @@ import android.graphics.ImageDecoder
 import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.graphics.Typeface
+import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -2459,27 +2463,44 @@ class MainActivity : Activity() {
     // Main menu: all pictures, newest change first, full screen. Tap = open (the open one: back to it),
     // ⋯ or long press = rename, versions, duplicate, delete. Back closes it.
     private fun gallery() {
-        val ids = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
-            .sortedByDescending { if (it.nameWithoutExtension == currentId) Long.MAX_VALUE else it.lastModified() }
-            .map { it.nameWithoutExtension }
-            .ifEmpty { listOf(currentId) }
         val dialog = Dialog(this, R.style.YF_Gallery)
         val metrics = resources.displayMetrics
         val cols = if (metrics.widthPixels / dp >= 900) 3 else 2
         val side = (40 * dp).toInt()
         val gap = (24 * dp).toInt()
         val cellW = (metrics.widthPixels - 2 * side - (cols - 1) * gap) / cols
-        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        ids.chunked(cols).forEach { rowIds ->
-            grid.addView(LinearLayout(this).apply {
-                rowIds.forEachIndexed { k, id ->
-                    addView(pictureCard(id, cellW * 10 / 16, dialog), LinearLayout.LayoutParams(cellW, WRAP_CONTENT).apply {
-                        if (k < cols - 1) marginEnd = gap
-                        bottomMargin = (28 * dp).toInt()
-                    })
-                }
-            })
+        // All cards are children of one grid (half the gap as margin on each side), so its layout transition lets
+        // them come, go and move up into a gap.
+        val grid = GridLayout(this).apply { columnCount = cols }
+        val count = uiText("", 13f, MUTED).apply { setPadding((14 * dp).toInt(), 0, 0, 0) }
+        val cards = HashMap<String, View>()
+        lateinit var fill: (String?) -> Unit
+        // The pictures, the open one first, then the newest. Cards of pictures that stay are kept; renamed: that card
+        // is made again in place, without animation.
+        fill = { renamed ->
+            val ids = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
+                .sortedByDescending { if (it.nameWithoutExtension == currentId) Long.MAX_VALUE else it.lastModified() }
+                .map { it.nameWithoutExtension }
+                .ifEmpty { listOf(currentId) }
+            fun newCard(id: String) = pictureCard(id, cellW * 10 / 16, dialog, fill).also { cards[id] = it }
+            fun params() = GridLayout.LayoutParams().apply {
+                width = cellW
+                setMargins(gap / 2, 0, gap / 2, (28 * dp).toInt())
+            }
+            renamed?.let { cards.remove(it) }?.let { old ->
+                val transition = grid.layoutTransition
+                grid.layoutTransition = null
+                val i = grid.indexOfChild(old)
+                grid.removeViewAt(i)
+                grid.addView(newCard(renamed), i, params())
+                grid.layoutTransition = transition
+            }
+            cards.keys.filter { it !in ids }.forEach { grid.removeView(cards.remove(it)) }
+            val order = ids.mapIndexed { k, id -> cards[id] ?: newCard(id).also { grid.addView(it, minOf(k, grid.childCount), params()) } }
+            if ((0 until grid.childCount).map { grid.getChildAt(it) } != order) order.forEach { grid.bringChildToFront(it) }
+            count.text = "${pictures(ids.size)} · alles automatisch gespeichert"
         }
+        fill(null)
         val wordmark = SpannableString("YF Paint").apply { setSpan(StyleSpan(Typeface.BOLD), 0, 2, 0) }
         dialog.setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2517,22 +2538,104 @@ class MainActivity : Activity() {
             addView(LinearLayout(this@MainActivity).apply {
                 setPadding(0, (28 * dp).toInt(), 0, (20 * dp).toInt())
                 addView(uiText("Galerie", 28f, TEXT, medium = true).apply { letterSpacing = -0.02f })
-                addView(uiText("${pictures(ids.size)} · alles automatisch gespeichert", 13f, MUTED).apply {
-                    setPadding((14 * dp).toInt(), 0, 0, 0)
-                })
+                addView(count)
             })
             addView(ScrollView(this@MainActivity).apply {
                 isVerticalScrollBarEnabled = false
                 addView(grid)
-            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply {
+                // The cards' half-gap margins reach into the side padding.
+                marginStart = -gap / 2
+                marginEnd = -gap / 2
+            })
         })
         dialog.show()
+        // The cards come in one after another; from then on the grid animates changes.
+        for (k in 0 until grid.childCount) grid.getChildAt(k).apply {
+            alpha = 0f
+            translationY = 24 * dp
+            animate().alpha(1f).translationY(0f).setStartDelay(80L + 40L * minOf(k, 8))
+                .setDuration(Motion.ENTER_MS).setInterpolator(Spring())
+        }
+        grid.post { grid.layoutTransition = Motion.smoothLayout() }
+    }
+
+    // Opens a picture from its gallery card. The gallery goes at once; the card's picture flies to where the picture
+    // will be on the canvas (the fit for its aspect, or where the open one is now) while the gallery's backdrop fades,
+    // and stays until the picture is loaded, then fades into it. Without animations or a thumbnail it just opens.
+    private fun flyOpen(id: String, image: ImageView, dialog: Dialog) {
+        val bmp = (image.drawable as? BitmapDrawable)?.bitmap
+        if (bmp == null || !ValueAnimator.areAnimatorsEnabled() || paintView.width == 0) {
+            dialog.dismiss()
+            openPicture(id)
+            return
+        }
+        val decor = window.decorView
+        val origin = IntArray(2).also { decor.getLocationOnScreen(it) }
+        val card = IntArray(2).also { image.getLocationOnScreen(it) }.let {
+            RectF(0f, 0f, image.width.toFloat(), image.height.toFloat()).apply { offset((it[0] - origin[0]).toFloat(), (it[1] - origin[1]).toFloat()) }
+        }
+        val target = (if (id == currentId) paintView.docOnScreen() else paintView.fitRect(bmp.width, bmp.height)).apply {
+            val p = IntArray(2).also { paintView.getLocationOnScreen(it) }
+            offset((p[0] - origin[0]).toFloat(), (p[1] - origin[1]).toFloat())
+        }
+        val backdrop = ColorDrawable(BG).apply { setBounds(0, 0, decor.width, decor.height) }
+        val flyer = Flyer(bmp, card, 14 * dp, target).apply { setBounds(0, 0, decor.width, decor.height) }
+        decor.overlay.add(backdrop)
+        decor.overlay.add(flyer)
+        // The gallery goes at once: its window's exit animation would fade it over the flight. The new window
+        // animation reaches the window manager with the gallery's next frame, so it closes one frame after that.
+        dialog.window?.setWindowAnimations(0)
+        dialog.window?.decorView?.let { d -> d.postOnAnimation { d.postOnAnimation { dialog.dismiss() } } }
+        var landed = false
+        var loaded = false
+        fun finish() {
+            if (!landed || !loaded) return
+            ValueAnimator.ofInt(255, 0).apply {
+                duration = Motion.FADE_MS
+                addUpdateListener { flyer.alpha = it.animatedValue as Int }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(a: Animator) {
+                        decor.overlay.remove(flyer)
+                        decor.overlay.remove(backdrop)
+                    }
+                })
+                start()
+            }
+        }
+        ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = Motion.ENTER_MS + 80
+            interpolator = Spring()
+            addUpdateListener { flyer.f = it.animatedValue as Float }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(a: Animator) {
+                    landed = true
+                    finish()
+                }
+            })
+            start()
+        }
+        ValueAnimator.ofInt(255, 0).apply {
+            duration = 300
+            interpolator = Motion.EASE
+            addUpdateListener { backdrop.alpha = it.animatedValue as Int }
+            start()
+        }
+        openPicture(id) {
+            loaded = true
+            finish()
+        }
     }
 
     // One gallery picture: thumbnail (cropped to the card), name and last change. The open one has an accent frame.
-    private fun pictureCard(id: String, thumbH: Int, dialog: Dialog): View {
+    // refill: shows the gallery's changes (see gallery()), with the id of a renamed picture.
+    private fun pictureCard(id: String, thumbH: Int, dialog: Dialog, refill: (String?) -> Unit): View {
         val open = id == currentId
         val name = nameOf(id)
+        val image = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageBitmap(if (open) paintView.preview(THUMB_SIDE) else BitmapFactory.decodeFile(thumbFile(id).path))
+        }
         val thumb = FrameLayout(this).apply {
             background = rounded(Color.WHITE, 14f, BORDER)
             clipToOutline = true
@@ -2540,10 +2643,7 @@ class MainActivity : Activity() {
                 cornerRadius = 14 * dp
                 setStroke((3 * dp).toInt(), ACCENT)
             } else highlight(14f)
-            addView(ImageView(this@MainActivity).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                setImageBitmap(if (open) paintView.preview(THUMB_SIDE) else BitmapFactory.decodeFile(thumbFile(id).path))
-            }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(image, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             if (open) addView(uiText("Geöffnet", 11f, ON_ACCENT).apply {
                 typeface = Typeface.DEFAULT_BOLD
                 background = rounded(ACCENT, 7f)
@@ -2553,8 +2653,8 @@ class MainActivity : Activity() {
                 topMargin = (12 * dp).toInt()
             })
             contentDescription = if (open) "${name ?: "Bild"} weiterzeichnen" else "${name ?: "Bild ohne Namen"} öffnen"
-            setOnClickListener { dialog.dismiss(); openPicture(id) }
-            setOnLongClickListener { pictureMenu(it, id, dialog); true }
+            setOnClickListener { flyOpen(id, image, dialog) }
+            setOnLongClickListener { pictureMenu(it, id, dialog, refill); true }
             springy(0.97f)
         }
         return LinearLayout(this).apply {
@@ -2571,21 +2671,21 @@ class MainActivity : Activity() {
                     })
                     addView(uiText(if (open) "Wird bearbeitet" else whenText(pictureFile(id).lastModified()), 12f, MUTED))
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                addView(iconButton(R.drawable.ic_more, "Optionen für ${name ?: "Bild"}", 36) { pictureMenu(it, id, dialog) }.apply {
+                addView(iconButton(R.drawable.ic_more, "Optionen für ${name ?: "Bild"}", 36) { pictureMenu(it, id, dialog, refill) }.apply {
                     imageTintList = ColorStateList.valueOf(MUTED)
                 })
             })
         }
     }
 
-    private fun pictureMenu(anchor: View, id: String, dialog: Dialog) = menu(anchor, listOf(
-        "Umbenennen…" to { renamePicture(id) { dialog.dismiss(); gallery() } },
+    // Rename, duplicate and delete change the open gallery in place (refill), so the cards animate.
+    private fun pictureMenu(anchor: View, id: String, dialog: Dialog, refill: (String?) -> Unit) = menu(anchor, listOf(
+        "Umbenennen…" to { renamePicture(id) { refill(id) } },
         "Versionen…" to {
             dialog.dismiss()
             versionsDialog(id)
         },
         "Duplizieren" to {
-            dialog.dismiss()
             if (id == currentId) saveAutosave()
             val copy = newId()
             autosaveQueue.execute {
@@ -2594,7 +2694,7 @@ class MainActivity : Activity() {
                     thumbFile(id).takeIf { it.exists() }?.copyTo(thumbFile(copy))
                     nameOf(id)?.let { setName(copy, "$it Kopie") }
                 }
-                runOnUiThread { gallery() }
+                runOnUiThread { refill(null) }
             }
         },
         danger("Löschen") to {
@@ -2604,14 +2704,13 @@ class MainActivity : Activity() {
                 AlertDialog.Builder(this@MainActivity)
                     .setMessage("Dieses Bild endgültig löschen? Das lässt sich nicht rückgängig machen.")
                     .setPositiveButton("Löschen") { _, _ ->
-                        dialog.dismiss()
                         autosaveQueue.execute {
                             pictureFile(id).delete()
                             thumbFile(id).delete()
                             nameFile(id).delete()
                             framesDir(id).deleteRecursively()
                             versionsDir(id).deleteRecursively()
-                            runOnUiThread { gallery() }
+                            runOnUiThread { refill(null) }
                         }
                     }
                     .setNegativeButton("Abbrechen", null)
@@ -2682,8 +2781,9 @@ class MainActivity : Activity() {
     )
 
     // Opens a gallery picture. The read waits on the save queue, so a save of that picture still pending lands first.
-    private fun openPicture(id: String) {
-        if (id == currentId) return
+    // done: runs on the UI thread once the picture is shown (or could not be read).
+    private fun openPicture(id: String, done: () -> Unit = {}) {
+        if (id == currentId) return done()
         autosaveQueue.execute {
             val result = runCatching { pictureFile(id).inputStream().use { readProject(it) } }
             runOnUiThread {
@@ -2694,6 +2794,7 @@ class MainActivity : Activity() {
                 }.onFailure {
                     note("Bild lässt sich nicht öffnen: ${it.message ?: it.javaClass.simpleName}", long = true)
                 }
+                done()
             }
         }
     }

@@ -382,17 +382,28 @@ class PaintView(context: Context) : View(context) {
     // Whole picture in view, no rotation, no flip. animate: glide there (the fit button) instead of jumping (layout).
     fun fit(animate: Boolean = false) {
         if (width == 0 || docW == 0) return // not laid out yet; onSizeChanged fits later
-        val w = (width - fitInsets.left - fitInsets.right).coerceAtLeast(1)
-        val h = (height - fitInsets.top - fitInsets.bottom).coerceAtLeast(1)
-        val s = minOf(w.toFloat() / docW, h.toFloat() / docH)
+        val r = fitRect(docW, docH)
         val m = Matrix()
-        m.setScale(s, s)
-        m.postTranslate(fitInsets.left + (w - docW * s) / 2, fitInsets.top + (h - docH * s) / 2)
+        m.setScale(r.width() / docW, r.width() / docW)
+        m.postTranslate(r.left, r.top)
         if (animate) return animateView(m)
         viewAnim?.cancel()
         docToScreen.set(m)
         matrixChanged()
     }
+
+    // Where fit() puts a picture of this size (or aspect), in view coordinates: as large as fits between the toolbars.
+    fun fitRect(w: Int, h: Int): RectF {
+        val aw = (width - fitInsets.left - fitInsets.right).coerceAtLeast(1)
+        val ah = (height - fitInsets.top - fitInsets.bottom).coerceAtLeast(1)
+        val s = minOf(aw.toFloat() / w, ah.toFloat() / h)
+        val l = fitInsets.left + (aw - w * s) / 2
+        val t = fitInsets.top + (ah - h * s) / 2
+        return RectF(l, t, l + w * s, t + h * s)
+    }
+
+    // The picture's bounds on screen as the view shows it now (view coordinates; the bounding box when turned).
+    fun docOnScreen() = RectF(docRect).also { docToScreen.mapRect(it) }
 
     // Mirrors the view only, the picture stays as it is. It turns over like a card, about its own center, so it
     // stays where it is on screen.
