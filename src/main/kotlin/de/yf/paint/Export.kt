@@ -71,9 +71,48 @@ private class PsdLayer(
     val clip: Boolean, val visible: Boolean, val lockAlpha: Boolean,
 )
 
-// Photoshop file, 8 bit RGB, uncompressed. Every layer covers the whole canvas; masks are applied to the pixels,
-// adjustment layers are left out. The paper becomes the bottom layer "Papier".
-// ponytail: raw channels (no RLE), so files are about width × height × 4 bytes per layer; add PackBits if size matters.
+// PackBits as Photoshop writes it: a run of 3 or more equal bytes as (1 - n, byte), everything else as literal
+// stretches (n - 1, n bytes), at most 128 bytes per packet.
+private fun packBits(src: ByteArray, off: Int, len: Int, out: java.io.ByteArrayOutputStream) {
+    var i = 0
+    while (i < len) {
+        var run = 1
+        while (i + run < len && run < 128 && src[off + i + run] == src[off + i]) run++
+        if (run >= 3) {
+            out.write(1 - run)
+            out.write(src[off + i].toInt())
+            i += run
+            continue
+        }
+        var lit = 0
+        while (i + lit < len && lit < 128) {
+            val k = off + i + lit
+            if (i + lit + 2 < len && src[k] == src[k + 1] && src[k] == src[k + 2]) break
+            lit++
+        }
+        out.write(lit - 1)
+        out.write(src, off + i, lit)
+        i += lit
+    }
+}
+
+// A w × h plane, RLE compressed: (row lengths, 2 bytes each; packed rows).
+private fun rle(plane: ByteArray, w: Int, h: Int): Pair<ByteArray, ByteArray> {
+    val counts = java.io.ByteArrayOutputStream(2 * h)
+    val data = java.io.ByteArrayOutputStream()
+    for (y in 0 until h) {
+        val before = data.size()
+        packBits(plane, y * w, w, data)
+        val len = data.size() - before
+        counts.write(len shr 8)
+        counts.write(len)
+    }
+    return counts.toByteArray() to data.toByteArray()
+}
+
+// Photoshop file, 8 bit RGB, RLE compressed like Photoshop's own files. Every layer covers the whole canvas; masks
+// are applied to the pixels, adjustment layers are left out. The paper becomes the bottom layer "Papier".
+// All channels are compressed in memory first, because the layer records before them need their sizes.
 fun writePsd(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
     val w = p.w
     val h = p.h
@@ -100,10 +139,23 @@ fun writePsd(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
         }
         return o.toByteArray()
     }
+    val px = IntArray(n)
+    val plane = ByteArray(n)
+    // Channel planes of a bitmap (or a single color), each RLE compressed.
+    fun planes(src: Bitmap?, color: Int, shifts: IntArray): List<Pair<ByteArray, ByteArray>> {
+        if (src != null) src.getPixels(px, 0, w, 0, 0, w, h) else px.fill(color or 0xFF000000.toInt())
+        return shifts.map { s ->
+            for (k in 0 until n) plane[k] = (px[k] ushr s).toByte()
+            rle(plane, w, h)
+        }
+    }
+    val channels = layers.map { planes(it.pixels, it.color, intArrayOf(24, 16, 8, 0)) }
+    val mergedPlanes = planes(merged, 0, intArrayOf(16, 8, 0))
     val extras = layers.map { pascal(it.name) + luni(it.name) }
     val recordSize = extras.map { 16 + 2 + 4 * 6 + 4 + 4 + 4 + 4 + 8 + it.size }
-    var layerInfo = 2L + recordSize.sum() + layers.size * 4L * (2 + n)
-    if (layerInfo % 2 == 1L) layerInfo++
+    val dataSize = channels.sumOf { ch -> ch.sumOf { (c, d) -> 2L + c.size + d.size } }
+    val rawInfo = 2L + recordSize.sum() + dataSize
+    val layerInfo = rawInfo + rawInfo % 2
     DataOutputStream(BufferedOutputStream(out, 1 shl 16)).use { d ->
         d.writeBytes("8BPS")
         d.writeShort(1)
@@ -121,9 +173,10 @@ fun writePsd(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
         layers.forEachIndexed { i, l ->
             d.writeInt(0); d.writeInt(0); d.writeInt(h); d.writeInt(w)
             d.writeShort(4)
-            for (ch in intArrayOf(-1, 0, 1, 2)) {
-                d.writeShort(ch)
-                d.writeInt(2 + n)
+            intArrayOf(-1, 0, 1, 2).forEachIndexed { c, id ->
+                val (counts, data) = channels[i][c]
+                d.writeShort(id)
+                d.writeInt(2 + counts.size + data.size)
             }
             d.writeBytes("8BIM")
             d.writeBytes(PSD_BLENDS[l.blend] ?: "norm")
@@ -136,25 +189,17 @@ fun writePsd(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
             d.writeInt(0) // blending ranges
             d.write(extras[i])
         }
-        val px = IntArray(n)
-        val row = ByteArray(n)
-        for (l in layers) {
-            if (l.pixels != null) l.pixels.getPixels(px, 0, w, 0, 0, w, h) else px.fill(l.color or 0xFF000000.toInt())
-            for (shift in intArrayOf(24, 16, 8, 0)) {
-                d.writeShort(0) // raw
-                for (k in 0 until n) row[k] = (px[k] ushr shift).toByte()
-                d.write(row, 0, n)
-            }
+        for (ch in channels) for ((counts, data) in ch) {
+            d.writeShort(1) // RLE
+            d.write(counts)
+            d.write(data)
         }
-        if ((2L + recordSize.sum() + layers.size * 4L * (2 + n)) % 2 == 1L) d.writeByte(0)
+        if (rawInfo % 2 == 1L) d.writeByte(0)
         d.writeInt(0) // global layer mask info
-        // Merged picture (what other apps show as a preview), RGB planes.
-        merged.getPixels(px, 0, w, 0, 0, w, h)
-        d.writeShort(0)
-        for (shift in intArrayOf(16, 8, 0)) {
-            for (k in 0 until n) row[k] = (px[k] ushr shift).toByte()
-            d.write(row, 0, n)
-        }
+        // Merged picture (what other apps show as a preview): RLE, all row lengths first, then the rows.
+        d.writeShort(1)
+        for ((counts, _) in mergedPlanes) d.write(counts)
+        for ((_, data) in mergedPlanes) d.write(data)
     }
 }
 

@@ -116,7 +116,10 @@ class PaintView(context: Context) : View(context) {
         val color: Int, val erase: Boolean, val lockAlpha: Boolean, val mask: Bitmap? = null,
     ) : Op(layer)
     // A filter applied to the layer's pixels (inside mask, if any). Recomputed from the pixels on replay.
-    class Filter(layer: Layer, val kind: FilterKind, val params: FloatArray, val mask: Bitmap?) : Op(layer)
+    // result: computed in the background when the filter is first applied, used once by that first render.
+    class Filter(layer: Layer, val kind: FilterKind, val params: FloatArray, val mask: Bitmap?) : Op(layer) {
+        var result: Bitmap? = null
+    }
     // Liquify stroke: the pen points; replay walks them again with the same dabs.
     class Liquify(layer: Layer, val mode: LiquifyMode, val radius: Float, val strength: Float) : Op(layer) {
         val points = ArrayList<PointF>()
@@ -833,11 +836,24 @@ class PaintView(context: Context) : View(context) {
         return if (editMask) l.mask ?: l else l
     }
 
-    fun applyFilter(kind: FilterKind, params: FloatArray) {
+    // Computes the filter on a background thread, then records it. The caller keeps input blocked until done()
+    // (a modal dialog), so the layer cannot change meanwhile. done(null) = applied, done(error) = nothing changed.
+    // ponytail: only the first apply runs in the background; undo/redo replay still filters on the UI thread.
+    fun applyFilter(kind: FilterKind, params: FloatArray, done: (Throwable?) -> Unit) {
         commitSelection()
         val l = target()
-        if (l.adjust != null) return
-        push(Filter(l, kind, params.copyOf(), selMask))
+        if (l.adjust != null) return done(null)
+        val op = Filter(l, kind, params.copyOf(), selMask)
+        Thread {
+            val r = runCatching { Filters.apply(l.bitmap, op.kind, op.params) }
+            post {
+                r.onSuccess {
+                    op.result = it
+                    push(op)
+                }
+                done(r.exceptionOrNull())
+            }
+        }.start()
     }
 
     // A color filter as its own layer above the active one: changes everything below it, can be edited or removed.
@@ -847,11 +863,20 @@ class PaintView(context: Context) : View(context) {
         restructure(layers.toMutableList().apply { add(active + 1, l) }, active + 1)
     }
 
+    // Mask and adjustment changes replace the layer with a new one (a Structure op), so undo puts the old one back.
+    // An adjustment layer has no pixels, so the new one shares the (empty) bitmap.
     fun setAdjust(l: Layer, params: FloatArray) {
         val a = l.adjust ?: return
-        l.adjust = Adjust(a.kind, params.copyOf())
-        invalidate()
-        onEdit()
+        val i = layers.indexOf(l).takeIf { it >= 0 } ?: return
+        val n = Layer(l.name, l.bitmap).copyProps(l).apply { adjust = Adjust(a.kind, params.copyOf()) }
+        restructure(layers.toMutableList().apply { set(i, n) }, active)
+    }
+
+    // The active layer as a new layer with its current pixels as base (and the given mask), so the old one can
+    // come back on undo untouched. A layer that is painted on must never share its bitmap with another.
+    private fun withMask(l: Layer, mask: Layer?): Layer {
+        val px = l.bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        return Layer(l.name, px, px.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also { it.mask = mask }
     }
 
     // New mask for the active layer: everything shown, or only the selection. Then the mask is edited.
@@ -862,19 +887,18 @@ class PaintView(context: Context) : View(context) {
         val b = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
         val sel = selMask
         if (fromSelection && sel != null) Canvas(b).drawBitmap(sel, 0f, 0f, Paint()) else b.eraseColor(Color.BLACK)
-        l.mask = Layer("Maske", b, b.copy(Bitmap.Config.ARGB_8888, false))
+        val n = withMask(l, Layer("Maske", b, b.copy(Bitmap.Config.ARGB_8888, false)))
         editMask = true
-        invalidate()
-        onEdit()
+        restructure(layers.toMutableList().apply { set(active, n) }, active)
         onChange()
     }
 
     fun deleteMask() {
         commitSelection()
-        layers[active].mask = null
+        val l = layers[active]
+        if (l.mask == null) return
         editMask = false
-        invalidate()
-        onEdit()
+        restructure(layers.toMutableList().apply { set(active, withMask(l, null)) }, active)
         onChange()
     }
 
@@ -1553,7 +1577,8 @@ class PaintView(context: Context) : View(context) {
                 opPaint.shader = null
             }
             is Filter -> {
-                val out = Filters.apply(op.layer.bitmap, op.kind, op.params)
+                val out = op.result ?: Filters.apply(op.layer.bitmap, op.kind, op.params)
+                op.result = null
                 if (op.mask == null) {
                     canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
                     canvas.drawBitmap(out, 0f, 0f, null)
