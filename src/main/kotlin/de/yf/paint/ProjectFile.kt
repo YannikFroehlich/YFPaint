@@ -3,6 +3,7 @@ package de.yf.paint
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BlendMode
+import android.graphics.Color
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
@@ -25,6 +26,8 @@ fun writeProject(out: OutputStream, p: PaintView.Project) {
                     .put("visible", l.visible)
                     .put("opacity", l.opacity.toDouble())
                     .put("blend", l.blend.name)
+                    .put("lockAlpha", l.lockAlpha)
+                    .put("clip", l.clip)
             )
             zip.putNextEntry(ZipEntry("layer$i.png"))
             l.bitmap.compress(Bitmap.CompressFormat.PNG, 100, zip)
@@ -36,6 +39,7 @@ fun writeProject(out: OutputStream, p: PaintView.Project) {
             .put("height", p.h)
             .put("active", p.active)
             .put("layerCount", p.layerCount)
+            .put("paper", p.paper)
             .put("layers", layers)
         zip.putNextEntry(ZipEntry("project.json"))
         zip.write(json.toString().toByteArray())
@@ -66,7 +70,11 @@ fun readProject(input: InputStream): PaintView.Project {
             visible = o.getBoolean("visible")
             opacity = o.getDouble("opacity").toFloat().coerceIn(0f, 1f)
             blend = BlendMode.valueOf(o.getString("blend"))
+            // Optional: files from before these settings existed don't have them.
+            lockAlpha = o.optBoolean("lockAlpha")
+            clip = o.optBoolean("clip")
         }
     }
-    return PaintView.Project(w, h, layers, json.getInt("active").coerceIn(layers.indices), json.getInt("layerCount"))
+    val paper = json.optInt("paper", Color.WHITE) or 0xFF000000.toInt()
+    return PaintView.Project(w, h, layers, json.getInt("active").coerceIn(layers.indices), json.getInt("layerCount"), paper)
 }

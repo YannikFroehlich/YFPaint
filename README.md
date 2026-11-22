@@ -7,11 +7,13 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 
 - **S Pen:** Strichbreite folgt dem Druck, Seitentaste radiert, Hover zeigt Pinselgröße und Farbe, Handballen werden ignoriert
 - **Pinsel:** Stift, Marker (halbtransparent), Bleistift (körnig), Airbrush (weich)
-- **Ebenen:** beliebig viele, mit Deckkraft, Mischmodus (Multiplizieren, Negativ multiplizieren, Ineinanderkopieren, Addieren) und Sichtbarkeit
-- **Zoom und Verschieben** mit zwei Fingern (10 % bis 1600 %)
+- **Ebenen:** beliebig viele, im Ebenen-Panel mit Vorschaubild. Deckkraft, 17 Mischmodi, Sichtbarkeit, Umbenennen, Duplizieren, Nach oben/unten, Mit unterer zusammenführen, Transparenz sperren, Schnittmaske
+- **Leinwand:** Größe beim neuen Bild wählbar (Bildschirm, Vorlagen bis 4K oder eigene Größe bis 16,7 Megapixel), Papierfarbe frei wählbar
+- **Ansicht:** zoomen (10 % bis 1600 %), verschieben und drehen mit zwei Fingern, waagerecht spiegeln
 - **Lasso-Auswahl:** verschieben, skalieren, drehen
-- **Farbwähler** (Farbton, Sättigung, Helligkeit) plus sechs Schnellfarben
-- **Undo/Redo** für Striche, Verschieben und „Ebene leeren“. Ebenen-Einstellungen und das Löschen einer Ebene lassen sich nicht rückgängig machen. Löschen fragt deshalb nach.
+- **Farbwähler** (Farbton, Sättigung, Helligkeit) plus sechs Schnellfarben, Pipette
+- **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen). Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
+- **Gesten:** mit zwei Fingern tippen = Undo, mit drei Fingern tippen = Redo
 - **Projekte** als `.yfpaint`-Datei speichern und öffnen, Export als PNG
 - **Autosave:** das Bild wird zwei Sekunden nach jeder Änderung und beim Verlassen der App gesichert und beim Start wiederhergestellt
 - **Werkzeug merken:** Pinsel, Farbe und Größe bleiben nach einem Neustart erhalten
@@ -23,11 +25,14 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 |---|---|
 | Malen | S Pen. Ohne Stift (Emulator, Handy) malt ein Finger. |
 | Radieren | Seitentaste gedrückt halten oder „Radierer“ antippen |
-| Zoomen, verschieben | Zwei Finger. Sobald der Stift einmal benutzt wurde, malen Finger nicht mehr. |
-| Ganze Leinwand zeigen | „Einpassen“ |
+| Zoomen, verschieben, drehen | Zwei Finger. Sobald der Stift einmal benutzt wurde, malen Finger nicht mehr. |
+| Undo, Redo | Mit zwei bzw. drei Fingern kurz tippen, oder die Buttons |
+| Farbe aus dem Bild nehmen | „Pipette“ und dann ins Bild tippen, oder mit einem Finger lange drücken (sobald der Stift benutzt wurde) |
+| Ganze Leinwand zeigen | „Einpassen“ (setzt auch Drehung und Spiegeln zurück) |
+| Ansicht spiegeln | „Spiegeln“ |
 | Auswahl | „Auswahl“ → Lasso mit dem Stift ziehen → mit dem Stift verschieben, mit zwei Fingern skalieren/drehen → „Fertig“. Undo bricht ab. |
-| Ebenen | Ebenen-Button: Ebene wählen, neue Ebene, Deckkraft, Modus, ein-/ausblenden, leeren, löschen |
-| Speichern, öffnen | „Datei“: Neues Bild, Projekt speichern/öffnen, als PNG speichern (landet in `Bilder/YFPaint`) |
+| Ebenen | Ebenen-Button öffnet das Panel. Zeile antippen = Ebene wählen, „An/Aus“ = ein-/ausblenden, „⋯“ oder lange drücken = Optionen |
+| Speichern, öffnen | „Datei“: Neues Bild (Größe, Papierfarbe), Papierfarbe, Projekt speichern/öffnen, als PNG speichern (landet in `Bilder/YFPaint`) |
 
 ## Bauen und installieren
 
@@ -75,8 +80,9 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 
 ## Bekannte Grenzen
 
-- Das Bild hat die Bildschirmgröße beim ersten Start (2800 × 1752 auf dem Tab S7+). Größere Leinwände bräuchten Kacheln (Tiling).
-- Jede Ebene belegt etwa 18 MB, eine Obergrenze gibt es nicht.
-- Undo spielt alle Operationen einer Ebene neu ab. Bei sehr vielen Strichen wird es langsamer.
+- Die Leinwand ist höchstens 16,7 Megapixel groß (z. B. 4096 × 4096). Größere bräuchten Kacheln (Tiling).
+- Jede Ebene belegt Breite × Höhe × 4 Byte (18 MB bei Bildschirmgröße, 67 MB bei 4096 × 4096), eine Obergrenze für die Ebenen-Anzahl gibt es nicht.
+- Undo spielt höchstens 25 Operationen pro Ebene neu ab, dafür hält jede Ebene bis zu drei Zwischenstände im Speicher. Weiter zurück wird es langsamer.
+- Gelöschte und zusammengeführte Ebenen bleiben im Speicher, solange sie im Undo-Verlauf stehen.
 - Ein Absturz verliert die Änderungen der letzten zwei Sekunden.
 - Die Ränder der Lasso-Auswahl sind beim Übernehmen hart.
