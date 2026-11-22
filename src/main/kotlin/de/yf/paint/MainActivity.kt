@@ -19,6 +19,7 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
@@ -39,7 +40,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.Window
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -55,6 +58,7 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Space
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
@@ -130,34 +134,48 @@ private val BLENDS = listOf(
 
 private fun blendName(b: BlendMode) = BLENDS.firstOrNull { it.second == b }?.first ?: b.name
 
-// One slider in the brush editor.
-private class Param(val label: String, val min: Float, val max: Float, val get: (Brush) -> Float, val set: (Brush, Float) -> Brush)
+// One slider in the brush editor. hint: small second line. Shown in percent, or in degrees.
+// applies = false dims the row: the setting does nothing for that brush.
+private class Param(
+    val label: String,
+    val min: Float,
+    val max: Float,
+    val get: (Brush) -> Float,
+    val hint: String = "",
+    val degrees: Boolean = false,
+    val applies: (Brush) -> Boolean = { true },
+    val set: (Brush, Float) -> Brush,
+)
+
+// A smooth line (spacing 0) has no stamps; smudge stamps carry paint instead of the tip (StrokeRenderer.stamps).
+private val STAMPED: (Brush) -> Boolean = { !it.smooth }
+private val TIPPED: (Brush) -> Boolean = { !it.smooth && it.smudge == 0f }
 
 private val BRUSH_PARAMS = listOf(
     "Kopf" to listOf(
-        Param("Härte (Form Rund)", 0f, 1f, { it.hardness }) { b, v -> b.copy(hardness = v) },
-        Param("Rundheit", 0.05f, 1f, { it.roundness }) { b, v -> b.copy(roundness = v) },
-        Param("Winkel °", 0f, 180f, { it.angle }) { b, v -> b.copy(angle = v) },
-        Param("Winkel-Zufall", 0f, 1f, { it.angleJitter }) { b, v -> b.copy(angleJitter = v) },
+        Param("Härte", 0f, 1f, { it.hardness }, "Nur bei Form Rund", applies = { !it.smooth && (it.tip == Tip.ROUND || it.smudge > 0f) }) { b, v -> b.copy(hardness = v) },
+        Param("Rundheit", 0.05f, 1f, { it.roundness }, applies = TIPPED) { b, v -> b.copy(roundness = v) },
+        Param("Winkel", 0f, 180f, { it.angle }, degrees = true, applies = TIPPED) { b, v -> b.copy(angle = v) },
+        Param("Winkel-Zufall", 0f, 1f, { it.angleJitter }, applies = TIPPED) { b, v -> b.copy(angleJitter = v) },
     ),
     "Strich" to listOf(
-        Param("Abstand (0 = glatte Linie, ohne Kopf-Einstellungen)", 0f, 1f, { it.spacing }) { b, v -> b.copy(spacing = v) },
-        Param("Streuung", 0f, 2f, { it.scatter }) { b, v -> b.copy(scatter = v) },
-        Param("Größe-Zufall", 0f, 1f, { it.sizeJitter }) { b, v -> b.copy(sizeJitter = v) },
+        Param("Abstand", 0f, 1f, { it.spacing }, "0 = glatte Linie ohne Kopf, am schnellsten") { b, v -> b.copy(spacing = v) },
+        Param("Streuung", 0f, 2f, { it.scatter }, applies = STAMPED) { b, v -> b.copy(scatter = v) },
+        Param("Größe-Zufall", 0f, 1f, { it.sizeJitter }, applies = STAMPED) { b, v -> b.copy(sizeJitter = v) },
     ),
     "Farbe" to listOf(
-        Param("Deckkraft", 0.05f, 1f, { it.opacity }) { b, v -> b.copy(opacity = v) },
-        Param("Fluss", 0.01f, 1f, { it.flow }) { b, v -> b.copy(flow = v) },
-        Param("Fluss-Zufall", 0f, 1f, { it.flowJitter }) { b, v -> b.copy(flowJitter = v) },
-        Param("Körnung", 0f, 1f, { it.grain }) { b, v -> b.copy(grain = v) },
-        Param("Verwischen (0 = malt Farbe)", 0f, 1f, { it.smudge }) { b, v -> b.copy(smudge = v) },
+        Param("Deckkraft", 0.05f, 1f, { it.opacity }, "Des ganzen Strichs") { b, v -> b.copy(opacity = v) },
+        Param("Fluss", 0.01f, 1f, { it.flow }, "Je Abdruck, baut sich auf", applies = TIPPED) { b, v -> b.copy(flow = v) },
+        Param("Fluss-Zufall", 0f, 1f, { it.flowJitter }, applies = TIPPED) { b, v -> b.copy(flowJitter = v) },
+        Param("Körnung", 0f, 1f, { it.grain }, "Papierstruktur") { b, v -> b.copy(grain = v) },
+        Param("Verwischen", 0f, 1f, { it.smudge }, "0 = malt Farbe") { b, v -> b.copy(smudge = v) },
     ),
     "Dynamik" to listOf(
         Param("Druck → Größe", 0f, 1f, { it.pressureSize }) { b, v -> b.copy(pressureSize = v) },
-        Param("Mindestgröße", 0f, 1f, { it.minSize }) { b, v -> b.copy(minSize = v) },
-        Param("Druck → Fluss", 0f, 1f, { it.pressureFlow }) { b, v -> b.copy(pressureFlow = v) },
+        Param("Mindestgröße", 0f, 1f, { it.minSize }, "Breite bei leichtestem Druck", applies = { it.pressureSize > 0f }) { b, v -> b.copy(minSize = v) },
+        Param("Druck → Fluss", 0f, 1f, { it.pressureFlow }, applies = TIPPED) { b, v -> b.copy(pressureFlow = v) },
         Param("Neigung → Größe", 0f, 3f, { it.tiltSize }) { b, v -> b.copy(tiltSize = v) },
-        Param("Tempo → Größe (links dünner, rechts breiter)", -1f, 1f, { it.velocitySize }) { b, v -> b.copy(velocitySize = v) },
+        Param("Tempo → Größe", -1f, 1f, { it.velocitySize }, "Links dünner, rechts breiter") { b, v -> b.copy(velocitySize = v) },
     ),
 )
 
@@ -1061,88 +1079,206 @@ class MainActivity : Activity() {
     }
 
     // Editing a built-in brush saves a new own brush; editing an own brush overwrites it.
+    // A card: name and live preview on top, the settings in tabs below, buttons at the bottom. All tab pages are
+    // built at once and the hidden ones are only INVISIBLE, so the card keeps the height of the tallest page.
+    // Rows that do nothing for the brush as it is now set (Param.applies) are dimmed, not disabled.
     private fun brushEditor(original: Brush) {
         var edited = original
-        val pw = (300 * dp).toInt()
-        val ph = (64 * dp).toInt()
+        val dialog = Dialog(this, R.style.YF_Dialog)
+        val pw = (456 * dp).toInt()
+        val ph = (80 * dp).toInt()
         val preview = ImageView(this)
-        fun update() = preview.setImageBitmap(brushPreview(edited, paintView.curves, pw, ph, TEXT))
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val rows = ArrayList<Pair<View, (Brush) -> Boolean>>()
+        val smoothNote = uiText("Glatte Linie (Abstand 0): Form und Kopf wirken erst mit Abstand über 0.", 12f, MUTED)
+        fun update() {
+            preview.setImageBitmap(brushPreview(edited, paintView.curves, pw, ph, TEXT))
+            for ((v, applies) in rows) v.alpha = if (applies(edited)) 1f else 0.4f
+            smoothNote.visibility = if (edited.smooth) View.VISIBLE else View.GONE
+        }
+        fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun gap(top: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (top * dp).toInt() }
+
         val nameIn = EditText(this).apply {
             setText(original.name)
             setSingleLine()
             hint = "Name"
-        }
-        box.addView(nameIn)
-        box.addView(preview, LinearLayout.LayoutParams(pw, ph))
-        fun header(t: String) = TextView(this).apply {
-            text = t
-            textSize = 18f
-            setPadding(0, (16 * dp).toInt(), 0, (4 * dp).toInt())
+            textSize = 15f
+            setTextColor(TEXT)
+            setHintTextColor(MUTED)
+            background = rounded(RAISED, 10f, BORDER)
+            setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
         }
 
-        box.addView(header("Form"))
-        val tipButtons = ArrayList<Button>()
-        fun refreshTips() = tipButtons.forEachIndexed { i, b -> b.alpha = if (Tip.entries[i] == edited.tip) 1f else 0.4f }
-        box.addView(LinearLayout(this).apply {
-            Tip.entries.forEach { t ->
-                val b = Button(this@MainActivity).apply {
-                    text = t.label
-                    minWidth = 0
+        // Tip shape as a segmented control, accent = chosen.
+        val tipViews = ArrayList<TextView>()
+        fun refreshTips() = tipViews.forEachIndexed { i, v ->
+            val on = Tip.entries[i] == edited.tip
+            v.background = if (on) rounded(ACCENT, 8f) else null
+            v.setTextColor(if (on) ON_ACCENT else TEXT)
+        }
+        val tipRow = column().apply {
+            addView(uiText("Form", 14f, TEXT))
+            addView(LinearLayout(this@MainActivity).apply {
+                background = rounded(RAISED, 10f)
+                val p = (3 * dp).toInt()
+                setPadding(p, p, p, p)
+                for (t in Tip.entries) addView(uiText(t.label, 13f, TEXT, medium = true).apply {
+                    gravity = Gravity.CENTER
+                    foreground = ripple(8f)
+                    contentDescription = "Form ${t.label}"
                     setOnClickListener { edited = edited.copy(tip = t); refreshTips(); update() }
-                }
-                tipButtons += b
-                addView(b)
-            }
-        })
+                    tipViews += this
+                }, LinearLayout.LayoutParams(0, (34 * dp).toInt(), 1f))
+            }, gap(8))
+        }
         refreshTips()
-        box.addView(CheckBox(this).apply {
-            text = "Winkel folgt der Strichrichtung"
-            isChecked = edited.followStroke
-            setOnCheckedChangeListener { _, on -> edited = edited.copy(followStroke = on); update() }
-        })
+        rows += tipRow to TIPPED
 
-        for ((section, params) in BRUSH_PARAMS) {
-            box.addView(header(section))
-            for (p in params) {
-                val label = TextView(this)
-                fun show() { label.text = "${p.label}: ${"%.2f".format(p.get(edited))}" }
-                show()
-                box.addView(label)
-                box.addView(SeekBar(this).apply {
-                    max = 100
-                    progress = ((p.get(edited) - p.min) / (p.max - p.min) * 100).roundToInt()
-                    onChange {
-                        edited = p.set(edited, p.min + (p.max - p.min) * it / 100f)
-                        show()
-                        update()
-                    }
-                })
+        val follow = Switch(this).apply {
+            isChecked = edited.followStroke
+            contentDescription = "Winkel folgt der Strichrichtung"
+            setOnCheckedChangeListener { _, on -> edited = edited.copy(followStroke = on); update() }
+        }
+        val followRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(uiText("Winkel folgt der Strichrichtung", 14f, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(follow)
+            setOnClickListener { follow.toggle() }
+        }
+        rows += followRow to TIPPED
+
+        // Name and value on one line, the hint below, then the slider. Steps of 1 % or 1°.
+        fun sliderRow(p: Param) = column().apply {
+            val scale = if (p.degrees) 1f else 100f
+            val value = uiText("", 13f, MUTED)
+            fun show() {
+                val v = p.get(edited)
+                value.text = if (p.degrees) "${v.roundToInt()}°" else "${(v * 100).roundToInt()} %"
+            }
+            show()
+            addView(LinearLayout(this@MainActivity).apply {
+                addView(uiText(p.label, 14f, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(value)
+            })
+            if (p.hint.isNotEmpty()) addView(uiText(p.hint, 12f, MUTED))
+            addView(SeekBar(this@MainActivity).apply {
+                max = ((p.max - p.min) * scale).roundToInt()
+                progress = ((p.get(edited) - p.min) * scale).roundToInt()
+                progressTintList = ColorStateList.valueOf(ACCENT)
+                thumbTintList = ColorStateList.valueOf(ACCENT)
+                progressBackgroundTintList = ColorStateList.valueOf(BORDER)
+                contentDescription = p.label
+                onChange {
+                    edited = p.set(edited, p.min + it / scale)
+                    show()
+                    update()
+                }
+            }, gap(4))
+            rows += this to p.applies
+        }
+
+        val pages = BRUSH_PARAMS.mapIndexed { i, (_, params) ->
+            column().apply {
+                if (i == 0) {
+                    addView(smoothNote, gap(12))
+                    addView(tipRow, gap(12))
+                }
+                for (p in params) addView(sliderRow(p), gap(14))
+                if (i == 0) addView(followRow, gap(10))
+                setPadding(0, 0, 0, (8 * dp).toInt())
             }
         }
-        update()
-
-        val builder = AlertDialog.Builder(this)
-            .setTitle(if (original.custom) "Pinsel bearbeiten" else "Neuer Pinsel aus „${original.name}“")
-            .setView(ScrollView(this).apply { addView(padded(box)) })
-            .setPositiveButton("Speichern") { _, _ ->
-                val name = uniqueBrushName(nameIn.text.toString().trim().ifEmpty { "Eigener Pinsel" }, original.takeIf { it.custom })
-                val saved = edited.copy(name = name, custom = true)
-                val i = customBrushes.indexOf(original)
-                if (original.custom && i >= 0) customBrushes[i] = saved else customBrushes += saved
-                storeCustomBrushes()
-                paintView.brush = saved
-                paintView.eraser = false
-                paintView.onChange()
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(FrameLayout(this@MainActivity).apply { pages.forEach { addView(it) } })
+        }
+        val tabs = ArrayList<TextView>()
+        fun showTab(n: Int) {
+            pages.forEachIndexed { i, v -> v.visibility = if (i == n) View.VISIBLE else View.INVISIBLE }
+            tabs.forEachIndexed { i, t ->
+                t.setTextColor(if (i == n) TEXT else MUTED)
+                t.background = if (i != n) null else LayerDrawable(arrayOf(rounded(ACCENT, 1f))).apply {
+                    setLayerGravity(0, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
+                    setLayerHeight(0, (2 * dp).toInt())
+                }
             }
-            .setNegativeButton("Abbrechen", null)
-        if (original.custom) builder.setNeutralButton("Löschen") { _, _ ->
+            scroll.scrollTo(0, 0)
+        }
+        val tabBar = LinearLayout(this).apply {
+            BRUSH_PARAMS.forEachIndexed { i, (name, _) ->
+                addView(uiText(name, 14f, MUTED, medium = true).apply {
+                    gravity = Gravity.CENTER
+                    setPadding((14 * dp).toInt(), 0, (14 * dp).toInt(), 0)
+                    foreground = ripple(8f)
+                    setOnClickListener { showTab(i) }
+                    tabs += this
+                }, LinearLayout.LayoutParams(WRAP_CONTENT, (40 * dp).toInt()))
+            }
+        }
+
+        fun save() {
+            val name = uniqueBrushName(nameIn.text.toString().trim().ifEmpty { "Eigener Pinsel" }, original.takeIf { it.custom })
+            val saved = edited.copy(name = name, custom = true)
+            val i = customBrushes.indexOf(original)
+            if (original.custom && i >= 0) customBrushes[i] = saved else customBrushes += saved
+            storeCustomBrushes()
+            paintView.brush = saved
+            paintView.eraser = false
+            paintView.onChange()
+        }
+        fun delete() {
             customBrushes.remove(original)
             storeCustomBrushes()
             if (paintView.brush == original) paintView.brush = Brushes.presets[0]
             paintView.onChange()
         }
-        builder.show()
+
+        val card = column().apply {
+            val p = (20 * dp).toInt()
+            setPadding(p, p, p, (16 * dp).toInt())
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(column().apply {
+                    addView(uiText(if (original.custom) "Pinsel bearbeiten" else "Neuer Pinsel", 18f, TEXT, medium = true))
+                    addView(uiText(
+                        if (original.custom) "Bisherige Striche behalten ihre Einstellungen."
+                        else "Aus der Vorlage „${original.name}“, die bleibt unverändert.",
+                        12f, MUTED,
+                    ), gap(2))
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(nameIn, LinearLayout.LayoutParams((200 * dp).toInt(), (44 * dp).toInt()).apply { marginStart = (12 * dp).toInt() })
+            })
+            addView(FrameLayout(this@MainActivity).apply {
+                background = rounded(RAISED, 12f)
+                setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt())
+                addView(preview, FrameLayout.LayoutParams(pw, ph, Gravity.CENTER))
+            }, gap(16))
+            addView(tabBar, gap(12))
+            addView(View(this@MainActivity).apply { setBackgroundColor(BORDER) }, LinearLayout.LayoutParams(MATCH_PARENT, dp.toInt().coerceAtLeast(1)))
+            // Shrinks and scrolls when the window is too low for the tallest page.
+            addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                if (original.custom) addView(pill("Löschen", R.drawable.ic_trash, primary = false) { dialog.dismiss(); delete() }.apply {
+                    setTextColor(DANGER)
+                    compoundDrawableTintList = ColorStateList.valueOf(DANGER)
+                    (layoutParams as LinearLayout.LayoutParams).marginStart = 0
+                })
+                addView(Space(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f))
+                addView(pill("Abbrechen", 0, primary = false) { dialog.dismiss() })
+                addView(pill("Speichern", 0, primary = true) { dialog.dismiss(); save() })
+            }, gap(12))
+        }
+        showTab(0)
+        update()
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setContentView(card)
+        dialog.window?.apply {
+            // dialog_bg has a 16 dp inset on each side: 528 dp card.
+            setLayout(minOf((560 * dp).toInt(), resources.displayMetrics.widthPixels), WRAP_CONTENT)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+        dialog.show()
     }
 
     private fun uniqueBrushName(name: String, except: Brush?): String {
