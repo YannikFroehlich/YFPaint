@@ -2,9 +2,11 @@ package de.yf.paint
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BlendMode
@@ -12,13 +14,17 @@ import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.text.Editable
 import android.text.InputType
+import android.text.SpannableString
+import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.style.StyleSpan
 import android.view.MotionEvent
 import android.util.Log
 import android.view.Gravity
@@ -37,6 +43,7 @@ import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Space
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
@@ -74,7 +81,19 @@ private const val FRAME_SIDE = 1280
 // A timelapse frame is taken this long after the last change, so a stroke in progress is never half recorded.
 private const val FRAME_DELAY_MS = 400L
 // Toolbar shows this many palette colors; the color dialog shows all.
-private const val TOOLBAR_SWATCHES = 10
+private const val TOOLBAR_SWATCHES = 8
+
+// Graphite UI (the theme's copies are in res/values/colors.xml). One accent: the current tool and main actions.
+const val BG = 0xFF161618.toInt()
+private const val SURFACE = 0xFF232326.toInt()
+private const val RAISED = 0xFF303035.toInt()
+private const val BORDER = 0xFF38383E.toInt()
+private const val TEXT = 0xFFEDEDEF.toInt()
+private const val ICON = 0xFFD4D4D8.toInt()
+private const val MUTED = 0xFFA1A1A9.toInt()
+private const val ACCENT = 0xFFFFCA28.toInt()
+private const val ON_ACCENT = 0xFF1C1C1F.toInt()
+private val MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 private val FONTS = listOf("Normal" to "sans-serif", "Serif" to "serif", "Mono" to "monospace", "Locker" to "casual", "Schreibschrift" to "cursive")
 // Autosave runs this long after the last edit, so a crash loses at most a few seconds of work.
 private const val AUTOSAVE_DELAY_MS = 2000L
@@ -177,6 +196,7 @@ class MainActivity : Activity() {
         prefs.edit().putString("current", id).apply()
         changedSinceVersion = false
         lastVersionTime = System.currentTimeMillis()
+        showTitle()
     }
     // UI thread: whether the current picture changed since its last version, and when that version was made.
     private var changedSinceVersion = false
@@ -209,6 +229,7 @@ class MainActivity : Activity() {
     // Saved colors: the toolbar shows the first ones, the color dialog all of them.
     private val palette = ArrayList<Int>()
     private lateinit var swatchBar: LinearLayout
+    private lateinit var titleView: TextView
     // Reference picture over the canvas: drag to move, pinch to resize, tap to pick a color from it.
     private lateinit var refView: ImageView
     private var refBitmap: Bitmap? = null
@@ -242,60 +263,97 @@ class MainActivity : Activity() {
             List(arr.length()) { arr.getInt(it) or 0xFF000000.toInt() }
         }.getOrElse { COLORS.toList() }
         paintView.onText = { x, y -> textDialog(x, y) }
-        val bar = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
-        }
-
-        // Round chip = current color, tap opens the color picker. Squares = quick presets.
+        // Floating toolbars over the canvas: picture (left), drawing tools (middle), history, view and layers (right),
+        // and a rail with color, palette and size along the left edge.
         val colorChip = View(this).apply {
             background = GradientDrawable().apply {
-                cornerRadius = 20 * dp
-                setStroke((2 * dp).toInt(), Color.DKGRAY)
+                shape = GradientDrawable.OVAL
+                setStroke(dp.toInt().coerceAtLeast(1), BORDER)
             }
-            layoutParams = LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt())
-                .apply { marginEnd = (16 * dp).toInt() }
+            foreground = ripple(20f)
+            contentDescription = "Farbe wählen"
+            tooltipText = "Farbe"
         }
-        val eraserButton = Button(this).apply { text = "Radierer" }
-        val pipetteButton = Button(this).apply { text = "Pipette" }
-        val brushButton = Button(this)
-        val toolButton = Button(this)
-        val symButton = Button(this)
-        val selectButton = Button(this)
-        val layerButton = Button(this)
-        val guideButton = Button(this)
-        swatchBar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        layerList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        // Layer panel over the right edge of the canvas; clickable, so touches on it never reach the canvas.
+        val brushChip = chip(R.drawable.ic_brush, paintView.brush.name)
+        val eraserButton = iconButton(R.drawable.ic_eraser, "Radierer")
+        val pipetteButton = iconButton(R.drawable.ic_pipette, "Pipette")
+        val toolButton = iconButton(R.drawable.ic_shapes, "Werkzeug")
+        val selectButton = iconButton(R.drawable.ic_lasso, "Auswahl")
+        val symButton = iconButton(R.drawable.ic_symmetry, "Symmetrie")
+        val guideButton = iconButton(R.drawable.ic_guides, "Hilfslinien und Referenzbild")
+        val imageButton = iconButton(R.drawable.ic_sliders, "Bild: Filter und Anpassungen")
+        val layerButton = iconButton(R.drawable.ic_layers, "Ebenen")
+        titleView = uiText("", 14f, TEXT, medium = true).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            maxWidth = (220 * dp).toInt()
+            setSingleLine()
+            ellipsize = TextUtils.TruncateAt.END
+            setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.ic_chevron_down, 0)
+            compoundDrawablePadding = (6 * dp).toInt()
+            compoundDrawableTintList = ColorStateList.valueOf(MUTED)
+            setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
+            foreground = ripple(10f)
+            tooltipText = "Datei"
+        }
+        swatchBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        layerList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = (6 * dp).toInt()
+            setPadding(p, p, p, p)
+        }
+        // Layer panel: a card over the right edge of the canvas; clickable, so touches on it never reach the canvas.
         layerPanel = ScrollView(this).apply {
             addView(layerList)
-            setBackgroundColor(0xF2FAFAFA.toInt())
+            background = rounded(SURFACE, 16f, BORDER)
+            clipToOutline = true
             elevation = 8 * dp
             isClickable = true
+            isVerticalScrollBarEnabled = false
             visibility = View.GONE
         }
+        val sizeLabel = uiText("${paintView.size.toInt()}", 13f, TEXT, medium = true)
+        // Accent = the current tool or mode, raised = switched on (symmetry, selection, guides, layer panel).
         fun refresh() {
-            (colorChip.background as GradientDrawable).setColor(paintView.color)
+            val pv = paintView
+            (colorChip.background as GradientDrawable).setColor(pv.color)
             for (k in 0 until swatchBar.childCount) {
-                swatchBar.getChildAt(k).alpha = if (!paintView.eraser && palette[k] == paintView.color) 1f else 0.3f
+                swatchBar.getChildAt(k).background = swatch(palette[k], !pv.eraser && palette[k] == pv.color)
             }
-            eraserButton.alpha = if (paintView.eraser) 1f else 0.5f
-            pipetteButton.alpha = if (paintView.picking) 1f else 0.5f
-            brushButton.text = paintView.brush.name
-            toolButton.text = paintView.tool.label
-            symButton.text = paintView.symType?.let { if (it == SymType.RADIAL || it == SymType.KALEIDO) "${it.label} ${paintView.symN}" else it.label } ?: "Symmetrie"
-            symButton.alpha = if (paintView.symType == null) 0.5f else 1f
-            selectButton.text = when (paintView.mode) {
-                PaintView.Mode.TRANSFORM -> "Transformieren ▾"
-                PaintView.Mode.SELECT -> "Auswahl: ${paintView.selTool.label}"
+            brushChip.text = pv.brush.name
+            brushChip.contentDescription = "Pinsel: ${pv.brush.name}"
+            setActive(brushChip, if (pv.tool == Tool.BRUSH && !pv.eraser && !pv.picking) 2 else 0)
+            setActive(eraserButton, if (pv.eraser) 2 else 0)
+            setActive(pipetteButton, if (pv.picking) 2 else 0)
+            toolButton.setImageResource(toolIcon(pv.tool))
+            toolButton.contentDescription = "Werkzeug: ${pv.tool.label}"
+            setActive(toolButton, if (pv.tool != Tool.BRUSH) 2 else 0)
+            symButton.contentDescription = pv.symType?.let {
+                "Symmetrie: ${it.label}" + if (it == SymType.RADIAL || it == SymType.KALEIDO) " ${pv.symN}" else ""
+            } ?: "Symmetrie"
+            setActive(symButton, if (pv.symType != null) 1 else 0)
+            selectButton.contentDescription = when (pv.mode) {
+                PaintView.Mode.TRANSFORM -> "Transformieren"
+                PaintView.Mode.SELECT -> "Auswahl: ${pv.selTool.label}"
                 PaintView.Mode.DRAW, PaintView.Mode.GUIDE -> "Auswahl"
             }
-            selectButton.alpha = if (paintView.mode == PaintView.Mode.DRAW && paintView.selMask == null) 0.5f else 1f
-            guideButton.text = if (paintView.mode == PaintView.Mode.GUIDE) "Hilfslinien: Fertig" else paintView.guide?.type?.label ?: "Hilfen"
-            guideButton.alpha = if (paintView.guide == null && refBitmap == null) 0.5f else 1f
+            setActive(selectButton, when {
+                pv.mode == PaintView.Mode.SELECT || pv.mode == PaintView.Mode.TRANSFORM -> 2
+                pv.selMask != null -> 1
+                else -> 0
+            })
+            guideButton.contentDescription = if (pv.mode == PaintView.Mode.GUIDE) "Hilfslinien: Fertig" else pv.guide?.type?.label ?: "Hilfslinien und Referenzbild"
+            setActive(guideButton, when {
+                pv.mode == PaintView.Mode.GUIDE -> 2
+                pv.guide != null || refBitmap != null -> 1
+                else -> 0
+            })
             // Layers are created at first layout, after onCreate.
-            layerButton.text = (paintView.layers.getOrNull(paintView.active)?.name ?: "Ebene 1") +
-                if (paintView.editMask && paintView.layers.getOrNull(paintView.active)?.mask != null) " (Maske)" else ""
+            layerButton.contentDescription = "Ebenen: " + (pv.layers.getOrNull(pv.active)?.name ?: "Ebene 1") +
+                if (pv.editMask && pv.layers.getOrNull(pv.active)?.mask != null) " (Maske)" else ""
+            setActive(layerButton, if (layerPanel.visibility == View.VISIBLE) 1 else 0)
             refreshLayers()
         }
         paintView.onChange = { refresh() }
@@ -311,23 +369,27 @@ class MainActivity : Activity() {
         colorChip.setOnClickListener {
             pickColor(paintView.color) { paintView.color = it; paintView.eraser = false; refresh() }
         }
-        bar.addView(colorChip)
-        bar.addView(swatchBar)
         refreshSwatches()
+        // First tap goes back to the brush; while it is the tool, a tap picks another brush. Long press always picks
+        // (also for shapes, which draw with the brush).
+        brushChip.setOnClickListener {
+            val pv = paintView
+            if (pv.tool == Tool.BRUSH && !pv.eraser && !pv.picking) brushPicker()
+            else {
+                pv.tool = Tool.BRUSH
+                pv.eraser = false
+                pv.picking = false
+                refresh()
+            }
+        }
+        brushChip.setOnLongClickListener { brushPicker(); true }
         eraserButton.setOnClickListener { paintView.eraser = !paintView.eraser; refresh() }
-        bar.addView(eraserButton)
         // Pipette: the next touch takes the color from the picture. A long finger press does the same anytime.
         pipetteButton.setOnClickListener { paintView.picking = !paintView.picking; refresh() }
-        bar.addView(pipetteButton)
-
-        brushButton.setOnClickListener { brushPicker() }
-        bar.addView(brushButton)
-
         // Tool: brush, fill, gradients, shapes; options for all of them.
         toolButton.setOnClickListener {
             menu(toolButton, Tool.entries.map { t -> t.label to { paintView.tool = t } } + ("Optionen…" to { toolOptions() }))
         }
-        bar.addView(toolButton)
         symButton.setOnClickListener {
             menu(symButton, listOf<Pair<String, () -> Unit>>("Aus" to { paintView.symType = null }) + SymType.entries.map { s ->
                 s.label to {
@@ -335,10 +397,7 @@ class MainActivity : Activity() {
                 }
             })
         }
-        bar.addView(symButton)
-
         selectButton.setOnClickListener { selectionMenu(selectButton) }
-        bar.addView(selectButton)
         guideButton.setOnClickListener {
             if (paintView.mode == PaintView.Mode.GUIDE) {
                 paintView.endGuideEdit()
@@ -347,36 +406,30 @@ class MainActivity : Activity() {
                 guideMenu(guideButton)
             }
         }
-        bar.addView(guideButton)
-
-        bar.addView(SeekBar(this).apply {
-            min = 1
-            max = MAX_SIZE
-            progress = paintView.size.toInt()
-            onChange { paintView.size = it.toFloat() }
-        }, LinearLayout.LayoutParams((160 * dp).toInt(), WRAP_CONTENT))
-
+        imageButton.setOnClickListener { imageMenu(imageButton) }
         layerButton.setOnClickListener {
             layerPanel.visibility = if (layerPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            refreshLayers()
+            refresh()
         }
-        bar.addView(layerButton)
-
-        fun button(label: String, action: (Button) -> Unit) =
-            bar.addView(Button(this).apply { text = label; setOnClickListener { action(this); refresh() } })
         // Long press: slider through all undo steps.
-        bar.addView(Button(this).apply {
-            text = "Undo"
-            setOnClickListener { paintView.undo(); refresh() }
-            setOnLongClickListener { historySlider(); true }
-        })
-        button("Redo") { paintView.redo() }
-        button("Bild") { anchor -> imageMenu(anchor) }
-        button("Einpassen") { paintView.fit() }
-        button("Spiegeln") { paintView.flipView() }
-        button("Galerie") { gallery() }
-        button("Datei") { anchor ->
+        val undoButton = iconButton(R.drawable.ic_undo, "Rückgängig (lange drücken: Verlauf)") { paintView.undo(); refresh() }
+        undoButton.setOnLongClickListener { historySlider(); true }
+        val redoButton = iconButton(R.drawable.ic_redo, "Wiederholen") { paintView.redo(); refresh() }
+        val fitButton = iconButton(R.drawable.ic_fit, "Einpassen") { paintView.fit() }
+        val flipButton = iconButton(R.drawable.ic_flip, "Ansicht spiegeln") { paintView.flipView() }
+        // Logo = main menu (the gallery).
+        val logoButton = ImageView(this).apply {
+            setImageResource(R.drawable.logo)
+            scaleType = ImageView.ScaleType.CENTER
+            foreground = ripple(10f)
+            contentDescription = "YF Paint: Galerie"
+            tooltipText = "Galerie"
+            setOnClickListener { gallery() }
+        }
+        // Picture name = file menu.
+        titleView.setOnClickListener { anchor ->
             menu(anchor, listOf(
+                "Umbenennen…" to { renamePicture(currentId) {} },
                 "Neues Bild…" to { newPictureDialog() },
                 "Öffnen (.yfpaint, .psd)…" to { openDocument() },
                 "Versionen…" to { versionsDialog(currentId) },
@@ -389,39 +442,114 @@ class MainActivity : Activity() {
                 },
                 "Foto aufnehmen (neue Ebene)…" to { takePhoto() },
                 "Exportieren…" to { exportMenu(anchor) },
-                "Galerie sichern (ZIP)…" to {
-                    val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.GERMANY).format(java.util.Date())
-                    startActivityForResult(
-                        Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
-                            .putExtra(Intent.EXTRA_TITLE, "YFPaint-Galerie-$date.zip"),
-                        REQ_BACKUP,
-                    )
-                },
-                "Galerie wiederherstellen…" to {
-                    startActivityForResult(
-                        Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
-                        REQ_RESTORE,
-                    )
-                },
+                "Galerie sichern (ZIP)…" to { requestBackup() },
+                "Galerie wiederherstellen…" to { requestRestore() },
             ))
         }
         refresh()
 
-        // Toolbar scrolls sideways when it doesn't fit (portrait, small DeX window).
-        setContentView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val left = island().apply {
+            addView(logoButton, LinearLayout.LayoutParams((44 * dp).toInt(), (44 * dp).toInt()))
+            addView(divider())
+            addView(titleView, LinearLayout.LayoutParams(WRAP_CONTENT, (44 * dp).toInt()))
+        }
+        val middle = island().apply {
+            addView(brushChip)
+            addView(eraserButton)
+            addView(pipetteButton)
+            addView(divider())
+            addView(toolButton)
+            addView(selectButton)
+            addView(symButton)
+            addView(guideButton)
+            addView(divider())
+            addView(imageButton)
+        }
+        val right = island().apply {
+            addView(undoButton)
+            addView(redoButton)
+            addView(divider())
+            addView(fitButton)
+            addView(flipButton)
+            addView(divider())
+            addView(layerButton)
+        }
+        val margin = (16 * dp).toInt()
+        val topRow = LinearLayout(this).apply {
+            setPadding(margin, (12 * dp).toInt(), margin, (12 * dp).toInt())
+            addView(left)
+            addView(Space(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f).apply { marginStart = (12 * dp).toInt() })
+            addView(middle)
+            addView(Space(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f).apply { marginEnd = (12 * dp).toInt() })
+            addView(right)
+        }
+        // Scrolls sideways only when the toolbars don't fit (portrait, small DeX window). Otherwise it ignores touches,
+        // so the gaps between the toolbars still belong to the canvas.
+        val top = object : HorizontalScrollView(this) {
+            override fun onTouchEvent(e: MotionEvent) = (canScrollHorizontally(1) || canScrollHorizontally(-1)) && super.onTouchEvent(e)
+        }.apply {
+            isFillViewport = true
+            isHorizontalScrollBarEnabled = false
+            addView(topRow)
+        }
+        val sizeBar = SeekBar(this).apply {
+            min = 1
+            max = MAX_SIZE
+            progress = paintView.size.toInt()
+            rotation = 270f
+            progressTintList = ColorStateList.valueOf(ACCENT)
+            thumbTintList = ColorStateList.valueOf(ACCENT)
+            progressBackgroundTintList = ColorStateList.valueOf(BORDER)
+            contentDescription = "Pinselgröße"
+            onChange { paintView.size = it.toFloat(); sizeLabel.text = "$it" }
+        }
+        // Color, palette, size. The card scrolls if the window is too short for it.
+        val rail = ScrollView(this).apply {
+            background = rounded(SURFACE, 16f, BORDER)
+            clipToOutline = true
+            elevation = 8 * dp
+            isClickable = true
+            isVerticalScrollBarEnabled = false
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt())
+                addView(colorChip, LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()))
+                addView(divider(vertical = true))
+                addView(swatchBar)
+                addView(divider(vertical = true))
+                addView(sizeLabel)
+                addView(uiText("px", 11f, MUTED))
+                // A SeekBar stood upright: laid out 160 × 40 dp, centered in a 40 × 160 dp box, rotated about its center.
+                addView(FrameLayout(this@MainActivity).apply {
+                    addView(sizeBar, FrameLayout.LayoutParams((160 * dp).toInt(), (40 * dp).toInt(), Gravity.CENTER))
+                }, LinearLayout.LayoutParams((40 * dp).toInt(), (160 * dp).toInt()))
+            })
+        }
+
+        // The picture fits between the toolbars: rail on the left, toolbar row on top.
+        val belowTop = (76 * dp).toInt()
+        paintView.fitInsets.set((88 * dp).toInt(), belowTop, margin, margin)
+        setContentView(FrameLayout(this).apply {
             fitsSystemWindows = true
-            addView(HorizontalScrollView(this@MainActivity).apply { addView(bar) })
             // Wet layer lies exactly over the canvas; it ignores touches, so they reach the PaintView below.
             val wet = WetLayer(this@MainActivity)
             paintView.wet = wet
             refView = referenceView()
-            addView(FrameLayout(this@MainActivity).apply {
-                addView(paintView)
-                addView(wet.view)
-                addView(refView, FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START))
-                addView(layerPanel, FrameLayout.LayoutParams((280 * dp).toInt(), MATCH_PARENT, Gravity.END))
-            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(paintView)
+            addView(wet.view)
+            addView(refView, FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START))
+            addView(rail, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL).apply {
+                leftMargin = margin
+                topMargin = belowTop
+                bottomMargin = margin
+            })
+            addView(layerPanel, FrameLayout.LayoutParams((288 * dp).toInt(), WRAP_CONTENT, Gravity.END or Gravity.TOP).apply {
+                topMargin = belowTop
+                rightMargin = margin
+                bottomMargin = margin
+            })
+            addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
         })
         thread {
             val b = runCatching { if (refFile.exists()) BitmapFactory.decodeFile(refFile.path) else null }.getOrNull()
@@ -434,6 +562,7 @@ class MainActivity : Activity() {
             File(filesDir, "autosave.yfpaint").takeIf { it.exists() }?.renameTo(pictureFile(id))
             setCurrent(id)
         }
+        showTitle()
         val startFile = pictureFile(currentId)
         thread {
             val result = runCatching { if (startFile.exists()) startFile.inputStream().use { readProject(it) } else null }
@@ -448,34 +577,152 @@ class MainActivity : Activity() {
         }
     }
 
+    // Building blocks of the floating toolbars, layer panel and gallery.
+    private fun rounded(color: Int, radius: Float, stroke: Int = 0) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = radius * dp
+        if (stroke != 0) setStroke(dp.toInt().coerceAtLeast(1), stroke)
+    }
+
+    // Touch feedback over a view; its background shows the state.
+    private fun ripple(radius: Float) = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), null, rounded(Color.WHITE, radius))
+
+    // A toolbar card. Clickable, so touches between its buttons never reach the canvas.
+    private fun island() = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        val p = (4 * dp).toInt()
+        setPadding(p, p, p, p)
+        background = rounded(SURFACE, 14f, BORDER)
+        elevation = 8 * dp
+        isClickable = true
+    }
+
+    private fun divider(vertical: Boolean = false) = View(this).apply {
+        setBackgroundColor(BORDER)
+        val line = dp.toInt().coerceAtLeast(1)
+        val gap = (if (vertical) 6 else 4) * dp
+        layoutParams = if (vertical) {
+            LinearLayout.LayoutParams((24 * dp).toInt(), line).apply { topMargin = gap.toInt(); bottomMargin = gap.toInt() }
+        } else {
+            LinearLayout.LayoutParams(line, (24 * dp).toInt()).apply { marginStart = gap.toInt(); marginEnd = gap.toInt() }
+        }
+    }
+
+    // Square icon button (size in dp); the label is its tooltip (long press) and content description.
+    private fun iconButton(icon: Int, label: String, size: Int = 44, onClick: (View) -> Unit = {}) = ImageView(this).apply {
+        setImageResource(icon)
+        scaleType = ImageView.ScaleType.CENTER
+        imageTintList = ColorStateList.valueOf(ICON)
+        contentDescription = label
+        tooltipText = label
+        foreground = ripple(10f)
+        layoutParams = LinearLayout.LayoutParams((size * dp).toInt(), (size * dp).toInt()).apply {
+            marginStart = (2 * dp).toInt()
+            marginEnd = (2 * dp).toInt()
+        }
+        setOnClickListener(onClick)
+    }
+
+    // Icon + text button, 44 dp high.
+    private fun chip(icon: Int, label: String) = uiText(label, 14f, TEXT, medium = true).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setSingleLine()
+        setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0)
+        compoundDrawablePadding = (8 * dp).toInt()
+        compoundDrawableTintList = ColorStateList.valueOf(TEXT)
+        setPadding((12 * dp).toInt(), 0, (14 * dp).toInt(), 0)
+        foreground = ripple(10f)
+        layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, (44 * dp).toInt()).apply {
+            marginStart = (2 * dp).toInt()
+            marginEnd = (2 * dp).toInt()
+        }
+    }
+
+    // Gallery header button: accent (primary) or outlined.
+    private fun pill(label: String, icon: Int, primary: Boolean, onClick: (View) -> Unit) = chip(icon, label).apply {
+        val fg = if (primary) ON_ACCENT else TEXT
+        setTextColor(fg)
+        compoundDrawableTintList = ColorStateList.valueOf(fg)
+        background = if (primary) rounded(ACCENT, 10f) else rounded(Color.TRANSPARENT, 10f, BORDER)
+        layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, (44 * dp).toInt()).apply { marginStart = (8 * dp).toInt() }
+        setOnClickListener(onClick)
+    }
+
+    // 0 = normal, 1 = switched on (raised), 2 = the current tool or mode (accent).
+    private fun setActive(v: View, state: Int) {
+        v.background = when (state) {
+            2 -> rounded(ACCENT, 10f)
+            1 -> rounded(RAISED, 10f)
+            else -> null
+        }
+        val fg = if (state == 2) ON_ACCENT else ICON
+        if (v is ImageView) v.imageTintList = ColorStateList.valueOf(fg)
+        if (v is TextView) {
+            v.setTextColor(if (state == 2) ON_ACCENT else TEXT)
+            v.compoundDrawableTintList = ColorStateList.valueOf(fg)
+        }
+    }
+
+    // Round color swatch; the selected one gets an accent ring.
+    private fun swatch(c: Int, selected: Boolean) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(c)
+        if (selected) setStroke((3 * dp).toInt(), ACCENT) else setStroke(dp.toInt().coerceAtLeast(1), 0x30FFFFFF)
+    }
+
+    private fun toolIcon(t: Tool) = when {
+        t == Tool.FILL -> R.drawable.ic_fill
+        t.gradient -> R.drawable.ic_gradient
+        t == Tool.LIQUIFY -> R.drawable.ic_liquify
+        t == Tool.TEXT -> R.drawable.ic_text
+        else -> R.drawable.ic_shapes // shapes, and the plain tool button while the brush is the tool
+    }
+
+    private fun uiText(text: String, size: Float, color: Int, medium: Boolean = false) = TextView(this).apply {
+        this.text = text
+        textSize = size
+        setTextColor(color)
+        if (medium) typeface = MEDIUM
+    }
+
     // Layers top to bottom. Tap = select, eye = show/hide, ⋯ or long press = options.
     // ponytail: rebuilds all rows and thumbnails on every change while open; recycle rows if many layers lag.
     private fun refreshLayers() {
         if (!::layerPanel.isInitialized || layerPanel.visibility != View.VISIBLE || paintView.docW == 0) return
         layerList.removeAllViews()
-        layerList.addView(Button(this).apply {
-            text = "+ Neue Ebene"
-            setOnClickListener { paintView.addLayer(); paintView.onChange() }
+        layerList.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((10 * dp).toInt(), 0, 0, (4 * dp).toInt())
+            addView(uiText("Ebenen", 14f, TEXT, medium = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(iconButton(R.drawable.ic_plus, "Neue Ebene", 36) { paintView.addLayer(); paintView.onChange() })
         })
         for (i in paintView.layers.indices.reversed()) layerList.addView(layerRow(i))
     }
 
     private fun layerRow(i: Int): View {
         val l = paintView.layers[i]
-        val tw = (64 * dp).toInt()
+        val tw = (48 * dp).toInt()
         val th = (tw * paintView.docH / paintView.docW).coerceIn(1, 2 * tw)
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            // Clipped layers are indented under their base, like in other painting apps.
-            setPadding(((if (l.clip) 28 else 8) * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
-            if (i == paintView.active) setBackgroundColor(0xFFCFE3FF.toInt())
+            setPadding((6 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt())
+            if (i == paintView.active) background = rounded(RAISED, 10f)
+            foreground = ripple(10f)
             setOnClickListener { paintView.active = i; paintView.onChange() }
             setOnLongClickListener { layerMenu(it, i); true }
         }
+        // Clipped layers are indented under their base with an arrow, like in other painting apps.
+        if (l.clip) row.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_clip)
+            imageTintList = ColorStateList.valueOf(MUTED)
+            scaleX = 0.7f
+            scaleY = 0.7f
+        }, LinearLayout.LayoutParams((20 * dp).toInt(), (20 * dp).toInt()).apply { marginEnd = (4 * dp).toInt() })
         row.addView(ImageView(this).apply {
             setImageBitmap(Bitmap.createScaledBitmap(l.bitmap, tw, th, true))
-            setBackgroundColor(paintView.paper)
-            alpha = if (l.visible) 1f else 0.35f
+            background = rounded(paintView.paper, 5f, BORDER)
+            clipToOutline = true
+            alpha = if (l.visible) 1f else 0.4f
         }, LinearLayout.LayoutParams(tw, th))
         val details = listOfNotNull(
             "${(l.opacity * 100).roundToInt()} %",
@@ -485,25 +732,31 @@ class MainActivity : Activity() {
             l.mask?.let { if (paintView.editMask && i == paintView.active) "Maske (wird bearbeitet)" else "Maske" },
             l.adjust?.let { "Einstellung: ${it.kind.label}" },
         ).joinToString(" · ")
-        row.addView(TextView(this).apply {
-            text = "${l.name}\n$details"
-            setPadding((8 * dp).toInt(), 0, 0, 0)
+        row.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((10 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+            addView(uiText(l.name, 13f, if (l.visible) TEXT else MUTED, medium = true).apply {
+                setSingleLine()
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            addView(uiText(details, 11f, MUTED).apply {
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            })
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        row.addView(Button(this).apply {
-            text = if (l.visible) "An" else "Aus"
-            minWidth = 0
-            setOnClickListener {
-                paintView.commitSelection()
-                l.visible = !l.visible
-                paintView.invalidate()
-                paintView.onEdit()
-            }
-        }, LinearLayout.LayoutParams((56 * dp).toInt(), WRAP_CONTENT))
-        row.addView(Button(this).apply {
-            text = "⋯"
-            minWidth = 0
-            setOnClickListener { layerMenu(it, i) }
-        }, LinearLayout.LayoutParams((48 * dp).toInt(), WRAP_CONTENT))
+        row.addView(iconButton(
+            if (l.visible) R.drawable.ic_eye else R.drawable.ic_eye_off,
+            (if (l.visible) "Ausblenden: " else "Einblenden: ") + l.name,
+            36,
+        ) {
+            paintView.commitSelection()
+            l.visible = !l.visible
+            paintView.invalidate()
+            paintView.onEdit()
+        }.apply { if (!l.visible) imageTintList = ColorStateList.valueOf(MUTED) })
+        row.addView(iconButton(R.drawable.ic_more, "Optionen für ${l.name}", 36) { layerMenu(it, i) }.apply {
+            imageTintList = ColorStateList.valueOf(MUTED)
+        })
         return row
     }
 
@@ -671,9 +924,9 @@ class MainActivity : Activity() {
             list.addView(LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding((16 * dp).toInt(), (2 * dp).toInt(), (16 * dp).toInt(), (2 * dp).toInt())
-                if (b == paintView.brush) setBackgroundColor(0xFFCFE3FF.toInt())
+                if (b == paintView.brush) background = rounded(RAISED, 10f)
                 addView(ImageView(this@MainActivity).apply {
-                    setImageBitmap(brushPreview(b, paintView.curves, pw, ph, Color.BLACK))
+                    setImageBitmap(brushPreview(b, paintView.curves, pw, ph, TEXT))
                 }, LinearLayout.LayoutParams(pw, ph))
                 addView(TextView(this@MainActivity).apply {
                     text = if (b.custom) "${b.name} (eigen)" else b.name
@@ -702,7 +955,7 @@ class MainActivity : Activity() {
         val pw = (300 * dp).toInt()
         val ph = (64 * dp).toInt()
         val preview = ImageView(this)
-        fun update() = preview.setImageBitmap(brushPreview(edited, paintView.curves, pw, ph, Color.BLACK))
+        fun update() = preview.setImageBitmap(brushPreview(edited, paintView.curves, pw, ph, TEXT))
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val nameIn = EditText(this).apply {
             setText(original.name)
@@ -795,7 +1048,7 @@ class MainActivity : Activity() {
         val pw = (300 * dp).toInt()
         val ph = (64 * dp).toInt()
         val preview = ImageView(this)
-        fun update() = preview.setImageBitmap(brushPreview(paintView.brush, cv, pw, ph, Color.BLACK))
+        fun update() = preview.setImageBitmap(brushPreview(paintView.brush, cv, pw, ph, TEXT))
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         box.addView(TextView(this).apply {
             text = "Mitte = gleichmäßig. Links: reagiert schon bei wenig Druck, Neigung oder Tempo. Rechts: erst bei viel."
@@ -1086,9 +1339,13 @@ class MainActivity : Activity() {
     private fun refreshSwatches() {
         swatchBar.removeAllViews()
         for (c in palette.take(TOOLBAR_SWATCHES)) swatchBar.addView(View(this).apply {
-            setBackgroundColor(c)
+            background = swatch(c, false)
+            contentDescription = "Farbe #%06X".format(c and 0xFFFFFF)
             setOnClickListener { paintView.color = c; paintView.eraser = false; paintView.onChange() }
-        }, LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()).apply { marginEnd = (8 * dp).toInt() })
+        }, LinearLayout.LayoutParams((26 * dp).toInt(), (26 * dp).toInt()).apply {
+            topMargin = (4 * dp).toInt()
+            bottomMargin = (4 * dp).toInt()
+        })
     }
 
     private fun storePalette() {
@@ -1128,8 +1385,9 @@ class MainActivity : Activity() {
         scaleType = ImageView.ScaleType.FIT_XY
         elevation = 6 * dp
         visibility = View.GONE
-        translationX = 16 * dp
-        translationY = 16 * dp
+        // Starts below the toolbars, right of the color rail.
+        translationX = 88 * dp
+        translationY = 76 * dp
         var downX = 0f
         var downY = 0f
         var startTx = 0f
@@ -1565,112 +1823,220 @@ class MainActivity : Activity() {
         }
     }
 
-    // All pictures, newest change first. Tap = open, long press = duplicate or delete.
+    // Main menu: all pictures, newest change first, full screen. Tap = open (the open one: back to it),
+    // ⋯ or long press = rename, versions, duplicate, delete. Back closes it.
     private fun gallery() {
         val ids = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
             .sortedByDescending { if (it.nameWithoutExtension == currentId) Long.MAX_VALUE else it.lastModified() }
             .map { it.nameWithoutExtension }
             .ifEmpty { listOf(currentId) }
-        val cell = (180 * dp).toInt()
-        val perRow = maxOf(2, (resources.displayMetrics.widthPixels * 0.8f / (cell + 16 * dp)).toInt())
+        val dialog = Dialog(this, R.style.YF)
+        val metrics = resources.displayMetrics
+        val cols = if (metrics.widthPixels / dp >= 900) 3 else 2
+        val side = (40 * dp).toInt()
+        val gap = (24 * dp).toInt()
+        val cellW = (metrics.widthPixels - 2 * side - (cols - 1) * gap) / cols
         val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        lateinit var dialog: AlertDialog
-        val format = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.GERMANY)
-        ids.chunked(perRow).forEach { rowIds ->
-            val row = LinearLayout(this)
-            for (id in rowIds) row.addView(LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
-                if (id == currentId) setBackgroundColor(0xFFCFE3FF.toInt())
-                addView(ImageView(this@MainActivity).apply {
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                    setImageBitmap(if (id == currentId) paintView.preview(THUMB_SIDE) else BitmapFactory.decodeFile(thumbFile(id).path))
-                }, LinearLayout.LayoutParams(cell, cell))
-                addView(TextView(this@MainActivity).apply {
-                    text = (nameOf(id) ?: "Ohne Namen") + "\n" +
-                        if (id == currentId) "geöffnet" else format.format(java.util.Date(pictureFile(id).lastModified()))
-                    maxWidth = cell
-                })
-                setOnClickListener {
-                    dialog.dismiss()
-                    openPicture(id)
-                }
-                setOnLongClickListener { v ->
-                    menu(v, listOf(
-                        "Umbenennen…" to {
-                            val input = EditText(this@MainActivity).apply {
-                                setText(nameOf(id).orEmpty())
-                                hint = "Name"
-                                setSingleLine()
-                                selectAll()
-                            }
-                            AlertDialog.Builder(this@MainActivity)
-                                .setTitle("Bild umbenennen")
-                                .setView(padded(input))
-                                .setPositiveButton("OK") { _, _ ->
-                                    dialog.dismiss()
-                                    val name = input.text.toString()
-                                    autosaveQueue.execute {
-                                        runCatching { setName(id, name) }
-                                        runOnUiThread { gallery() }
-                                    }
-                                }
-                                .setNegativeButton("Abbrechen", null)
-                                .show()
-                        },
-                        "Versionen…" to {
-                            dialog.dismiss()
-                            versionsDialog(id)
-                        },
-                        "Duplizieren" to {
-                            dialog.dismiss()
-                            if (id == currentId) saveAutosave()
-                            val copy = newId()
-                            autosaveQueue.execute {
-                                runCatching {
-                                    pictureFile(id).copyTo(pictureFile(copy))
-                                    thumbFile(id).takeIf { it.exists() }?.copyTo(thumbFile(copy))
-                                    nameOf(id)?.let { setName(copy, "$it Kopie") }
-                                }
-                                runOnUiThread { gallery() }
-                            }
-                        },
-                        "Löschen" to {
-                            if (id == currentId) {
-                                Toast.makeText(this@MainActivity, "Das geöffnete Bild lässt sich nicht löschen. Erst ein anderes öffnen.", Toast.LENGTH_LONG).show()
-                            } else {
-                                AlertDialog.Builder(this@MainActivity)
-                                    .setMessage("Dieses Bild endgültig löschen? Das lässt sich nicht rückgängig machen.")
-                                    .setPositiveButton("Löschen") { _, _ ->
-                                        dialog.dismiss()
-                                        autosaveQueue.execute {
-                                            pictureFile(id).delete()
-                                            thumbFile(id).delete()
-                                            nameFile(id).delete()
-                                            framesDir(id).deleteRecursively()
-                                            versionsDir(id).deleteRecursively()
-                                            runOnUiThread { gallery() }
-                                        }
-                                    }
-                                    .setNegativeButton("Abbrechen", null)
-                                    .show()
-                            }
-                        },
-                    ))
-                    true
+        ids.chunked(cols).forEach { rowIds ->
+            grid.addView(LinearLayout(this).apply {
+                rowIds.forEachIndexed { k, id ->
+                    addView(pictureCard(id, cellW * 10 / 16, dialog), LinearLayout.LayoutParams(cellW, WRAP_CONTENT).apply {
+                        if (k < cols - 1) marginEnd = gap
+                        bottomMargin = (28 * dp).toInt()
+                    })
                 }
             })
-            grid.addView(row)
         }
-        dialog = AlertDialog.Builder(this)
-            .setTitle("Galerie (${pictures(ids.size)})")
-            .setView(ScrollView(this).apply { addView(padded(grid)) })
-            .setPositiveButton("Neues Bild…") { _, _ -> newPictureDialog() }
-            .setNeutralButton("Öffnen…") { _, _ -> openDocument() }
-            .setNegativeButton("Schließen", null)
+        val wordmark = SpannableString("YF Paint").apply { setSpan(StyleSpan(Typeface.BOLD), 0, 2, 0) }
+        dialog.setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            fitsSystemWindows = true
+            setPadding(side, (28 * dp).toInt(), side, 0)
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.logo)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    contentDescription = "YF Paint"
+                }, LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()))
+                addView(uiText("", 22f, TEXT).apply {
+                    text = wordmark
+                    letterSpacing = -0.02f
+                    setPadding((12 * dp).toInt(), 0, 0, 0)
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(pill("Öffnen", R.drawable.ic_folder, primary = false) { dialog.dismiss(); openDocument() })
+                addView(iconButton(R.drawable.ic_archive, "Galerie sichern oder wiederherstellen") { anchor ->
+                    menu(anchor, listOf(
+                        "Galerie sichern (ZIP)…" to { dialog.dismiss(); requestBackup() },
+                        "Galerie wiederherstellen…" to { dialog.dismiss(); requestRestore() },
+                    ))
+                }.apply {
+                    background = rounded(Color.TRANSPARENT, 10f, BORDER)
+                    layoutParams = (layoutParams as LinearLayout.LayoutParams).apply { marginStart = (8 * dp).toInt(); marginEnd = 0 }
+                })
+                addView(pill("Neues Bild", R.drawable.ic_plus, primary = true) { dialog.dismiss(); newPictureDialog() })
+            })
+            // Title and count share a baseline (LinearLayout aligns baselines by default).
+            addView(LinearLayout(this@MainActivity).apply {
+                setPadding(0, (28 * dp).toInt(), 0, (20 * dp).toInt())
+                addView(uiText("Galerie", 28f, TEXT, medium = true).apply { letterSpacing = -0.02f })
+                addView(uiText("${pictures(ids.size)} · alles automatisch gespeichert", 13f, MUTED).apply {
+                    setPadding((14 * dp).toInt(), 0, 0, 0)
+                })
+            })
+            addView(ScrollView(this@MainActivity).apply {
+                isVerticalScrollBarEnabled = false
+                addView(grid)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        })
+        dialog.show()
+    }
+
+    // One gallery picture: thumbnail (cropped to the card), name and last change. The open one has an accent frame.
+    private fun pictureCard(id: String, thumbH: Int, dialog: Dialog): View {
+        val open = id == currentId
+        val name = nameOf(id)
+        val thumb = FrameLayout(this).apply {
+            background = rounded(Color.WHITE, 14f)
+            clipToOutline = true
+            foreground = if (open) GradientDrawable().apply {
+                cornerRadius = 14 * dp
+                setStroke((3 * dp).toInt(), ACCENT)
+            } else ripple(14f)
+            addView(ImageView(this@MainActivity).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setImageBitmap(if (open) paintView.preview(THUMB_SIDE) else BitmapFactory.decodeFile(thumbFile(id).path))
+            }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            if (open) addView(uiText("Geöffnet", 11f, ON_ACCENT).apply {
+                typeface = Typeface.DEFAULT_BOLD
+                background = rounded(ACCENT, 7f)
+                setPadding((9 * dp).toInt(), (5 * dp).toInt(), (9 * dp).toInt(), (5 * dp).toInt())
+            }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                leftMargin = (12 * dp).toInt()
+                topMargin = (12 * dp).toInt()
+            })
+            contentDescription = if (open) "${name ?: "Bild"} weiterzeichnen" else "${name ?: "Bild ohne Namen"} öffnen"
+            setOnClickListener { dialog.dismiss(); openPicture(id) }
+            setOnLongClickListener { pictureMenu(it, id, dialog); true }
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(thumb, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (10 * dp).toInt(), 0, 0)
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(uiText(name ?: "Ohne Namen", 14f, if (name != null) TEXT else MUTED, medium = true).apply {
+                        setSingleLine()
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    addView(uiText(if (open) "Wird bearbeitet" else whenText(pictureFile(id).lastModified()), 12f, MUTED))
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(iconButton(R.drawable.ic_more, "Optionen für ${name ?: "Bild"}", 36) { pictureMenu(it, id, dialog) }.apply {
+                    imageTintList = ColorStateList.valueOf(MUTED)
+                })
+            })
+        }
+    }
+
+    private fun pictureMenu(anchor: View, id: String, dialog: Dialog) = menu(anchor, listOf(
+        "Umbenennen…" to { renamePicture(id) { dialog.dismiss(); gallery() } },
+        "Versionen…" to {
+            dialog.dismiss()
+            versionsDialog(id)
+        },
+        "Duplizieren" to {
+            dialog.dismiss()
+            if (id == currentId) saveAutosave()
+            val copy = newId()
+            autosaveQueue.execute {
+                runCatching {
+                    pictureFile(id).copyTo(pictureFile(copy))
+                    thumbFile(id).takeIf { it.exists() }?.copyTo(thumbFile(copy))
+                    nameOf(id)?.let { setName(copy, "$it Kopie") }
+                }
+                runOnUiThread { gallery() }
+            }
+        },
+        "Löschen" to {
+            if (id == currentId) {
+                Toast.makeText(this@MainActivity, "Das geöffnete Bild lässt sich nicht löschen. Erst ein anderes öffnen.", Toast.LENGTH_LONG).show()
+            } else {
+                AlertDialog.Builder(this@MainActivity)
+                    .setMessage("Dieses Bild endgültig löschen? Das lässt sich nicht rückgängig machen.")
+                    .setPositiveButton("Löschen") { _, _ ->
+                        dialog.dismiss()
+                        autosaveQueue.execute {
+                            pictureFile(id).delete()
+                            thumbFile(id).delete()
+                            nameFile(id).delete()
+                            framesDir(id).deleteRecursively()
+                            versionsDir(id).deleteRecursively()
+                            runOnUiThread { gallery() }
+                        }
+                    }
+                    .setNegativeButton("Abbrechen", null)
+                    .show()
+            }
+        },
+    ))
+
+    // The name is written on the save queue, after any pending save of that picture.
+    private fun renamePicture(id: String, after: () -> Unit) {
+        val input = EditText(this).apply {
+            setText(nameOf(id).orEmpty())
+            hint = "Name"
+            setSingleLine()
+            selectAll()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Bild umbenennen")
+            .setView(padded(input))
+            .setPositiveButton("OK") { _, _ ->
+                val name = input.text.toString()
+                autosaveQueue.execute {
+                    runCatching { setName(id, name) }
+                    runOnUiThread {
+                        if (id == currentId) showTitle()
+                        after()
+                    }
+                }
+            }
+            .setNegativeButton("Abbrechen", null)
             .show()
     }
+
+    // The open picture's name in the toolbar.
+    private fun showTitle() {
+        if (::titleView.isInitialized) titleView.text = nameOf(currentId) ?: "Ohne Namen"
+    }
+
+    // "Heute, 14:05", "Gestern, 09:30", else the date.
+    private fun whenText(t: Long): String {
+        val day = java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.GERMANY)
+        val now = System.currentTimeMillis()
+        val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.GERMANY).format(java.util.Date(t))
+        return when (day.format(java.util.Date(t))) {
+            day.format(java.util.Date(now)) -> "Heute, $time"
+            day.format(java.util.Date(now - 86_400_000L)) -> "Gestern, $time"
+            else -> java.text.SimpleDateFormat("dd.MM.yyyy, HH:mm", java.util.Locale.GERMANY).format(java.util.Date(t))
+        }
+    }
+
+    private fun requestBackup() {
+        val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.GERMANY).format(java.util.Date())
+        startActivityForResult(
+            Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
+                .putExtra(Intent.EXTRA_TITLE, "YFPaint-Galerie-$date.zip"),
+            REQ_BACKUP,
+        )
+    }
+
+    private fun requestRestore() = startActivityForResult(
+        Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
+        REQ_RESTORE,
+    )
 
     // Opens a gallery picture. The read waits on the save queue, so a save of that picture still pending lands first.
     private fun openPicture(id: String) {
@@ -1939,7 +2305,7 @@ class MainActivity : Activity() {
         fun fillPalette() {
             paletteRow.removeAllViews()
             for (c in palette) paletteRow.addView(View(this).apply {
-                setBackgroundColor(c)
+                background = swatch(c, false)
                 setOnClickListener { set(c) }
                 setOnLongClickListener {
                     palette.remove(c)

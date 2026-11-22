@@ -320,12 +320,17 @@ class PaintView(context: Context) : View(context) {
         fit()
     }
 
+    // Screen margins (px) the floating toolbars cover; fit() puts the picture in the area between them.
+    val fitInsets = Rect()
+
     // Whole picture in view, no rotation, no flip.
     fun fit() {
         if (width == 0 || docW == 0) return // not laid out yet; onSizeChanged fits later
-        val s = minOf(width.toFloat() / docW, height.toFloat() / docH)
+        val w = (width - fitInsets.left - fitInsets.right).coerceAtLeast(1)
+        val h = (height - fitInsets.top - fitInsets.bottom).coerceAtLeast(1)
+        val s = minOf(w.toFloat() / docW, h.toFloat() / docH)
         docToScreen.setScale(s, s)
-        docToScreen.postTranslate((width - docW * s) / 2, (height - docH * s) / 2)
+        docToScreen.postTranslate(fitInsets.left + (w - docW * s) / 2, fitInsets.top + (h - docH * s) / 2)
         matrixChanged()
     }
 
@@ -338,7 +343,7 @@ class PaintView(context: Context) : View(context) {
     // Finished strokes live in the layer bitmaps; only the active stroke is drawn live,
     // so a layer bitmap is re-uploaded to the GPU once per stroke, not every frame.
     override fun onDraw(canvas: Canvas) {
-        canvas.drawColor(Color.LTGRAY)
+        canvas.drawColor(BG)
         canvas.save()
         canvas.concat(docToScreen)
         canvas.save()

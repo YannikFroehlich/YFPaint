@@ -3,7 +3,7 @@
     <application
         android:label="YF Paint"
         android:icon="@mipmap/ic_launcher"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        android:theme="@style/YF">
         <!-- configChanges: rotation/DeX resize keeps the activity, PaintView replays strokes at new size -->
         <activity
             android:name=".MainActivity"
