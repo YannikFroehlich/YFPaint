@@ -2,16 +2,24 @@ package de.yf.paint
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.BlendMode
 import android.graphics.Color
+import android.graphics.ImageDecoder
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
+import android.view.MotionEvent
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -34,6 +42,7 @@ import android.widget.Toast
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -41,6 +50,12 @@ import org.json.JSONArray
 
 private const val REQ_SAVE = 1
 private const val REQ_OPEN = 2
+private const val REQ_IMPORT = 3
+private const val REQ_CAMERA = 4
+private const val REQ_REFERENCE = 5
+// Toolbar shows this many palette colors; the color dialog shows all.
+private const val TOOLBAR_SWATCHES = 10
+private val FONTS = listOf("Normal" to "sans-serif", "Serif" to "serif", "Mono" to "monospace", "Locker" to "casual", "Schreibschrift" to "cursive")
 // Autosave runs this long after the last edit, so a crash loses at most a few seconds of work.
 private const val AUTOSAVE_DELAY_MS = 2000L
 // Largest canvas: 8192 px per side (the file format's limit) and 16.7 MP (~67 MB per layer).
@@ -129,9 +144,22 @@ class MainActivity : Activity() {
     // snapshot() commits a floating selection, so while one floats the save waits instead of interrupting it.
     private val autosaveSoon = object : Runnable {
         override fun run() {
-            if (paintView.mode == PaintView.Mode.DRAW) saveAutosave() else paintView.postDelayed(this, AUTOSAVE_DELAY_MS)
+            if (paintView.mode != PaintView.Mode.TRANSFORM) saveAutosave() else paintView.postDelayed(this, AUTOSAVE_DELAY_MS)
         }
     }
+    // Saved colors: the toolbar shows the first ones, the color dialog all of them.
+    private val palette = ArrayList<Int>()
+    private lateinit var swatchBar: LinearLayout
+    // Reference picture over the canvas: drag to move, pinch to resize, tap to pick a color from it.
+    private lateinit var refView: ImageView
+    private var refBitmap: Bitmap? = null
+    private val refFile by lazy { File(filesDir, "reference.png") }
+    // Camera photo target while the camera app is open.
+    // ponytail: lost if Android kills the app while the camera is open; keep it in onSaveInstanceState if that happens.
+    private var pendingPhoto: Uri? = null
+    private var textSize = 96f
+    private var textFont = 0
+    private var textBold = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -149,6 +177,12 @@ class MainActivity : Activity() {
         paintView.fillAll = prefs.getBoolean("fillAll", paintView.fillAll)
         paintView.shapeFill = prefs.getBoolean("shapeFill", paintView.shapeFill)
         paintView.smoothing = prefs.getFloat("smoothing", paintView.smoothing)
+        paintView.snap = prefs.getBoolean("snap", true)
+        palette += runCatching {
+            val arr = JSONArray(prefs.getString("palette", null) ?: error("none"))
+            List(arr.length()) { arr.getInt(it) or 0xFF000000.toInt() }
+        }.getOrElse { COLORS.toList() }
+        paintView.onText = { x, y -> textDialog(x, y) }
         val bar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
@@ -170,13 +204,8 @@ class MainActivity : Activity() {
         val symButton = Button(this)
         val selectButton = Button(this)
         val layerButton = Button(this)
-        val swatches = COLORS.map { c ->
-            View(this).apply {
-                setBackgroundColor(c)
-                layoutParams = LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt())
-                    .apply { marginEnd = (8 * dp).toInt() }
-            }
-        }
+        val guideButton = Button(this)
+        swatchBar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         layerList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         // Layer panel over the right edge of the canvas; clickable, so touches on it never reach the canvas.
         layerPanel = ScrollView(this).apply {
@@ -188,7 +217,9 @@ class MainActivity : Activity() {
         }
         fun refresh() {
             (colorChip.background as GradientDrawable).setColor(paintView.color)
-            swatches.forEachIndexed { i, v -> v.alpha = if (!paintView.eraser && COLORS[i] == paintView.color) 1f else 0.3f }
+            for (k in 0 until swatchBar.childCount) {
+                swatchBar.getChildAt(k).alpha = if (!paintView.eraser && palette[k] == paintView.color) 1f else 0.3f
+            }
             eraserButton.alpha = if (paintView.eraser) 1f else 0.5f
             pipetteButton.alpha = if (paintView.picking) 1f else 0.5f
             brushButton.text = paintView.brush.name
@@ -198,9 +229,11 @@ class MainActivity : Activity() {
             selectButton.text = when (paintView.mode) {
                 PaintView.Mode.TRANSFORM -> "Transformieren ▾"
                 PaintView.Mode.SELECT -> "Auswahl: ${paintView.selTool.label}"
-                PaintView.Mode.DRAW -> "Auswahl"
+                PaintView.Mode.DRAW, PaintView.Mode.GUIDE -> "Auswahl"
             }
             selectButton.alpha = if (paintView.mode == PaintView.Mode.DRAW && paintView.selMask == null) 0.5f else 1f
+            guideButton.text = if (paintView.mode == PaintView.Mode.GUIDE) "Hilfslinien: Fertig" else paintView.guide?.type?.label ?: "Hilfen"
+            guideButton.alpha = if (paintView.guide == null && refBitmap == null) 0.5f else 1f
             // Layers are created at first layout, after onCreate.
             layerButton.text = (paintView.layers.getOrNull(paintView.active)?.name ?: "Ebene 1") +
                 if (paintView.editMask && paintView.layers.getOrNull(paintView.active)?.mask != null) " (Maske)" else ""
@@ -217,10 +250,8 @@ class MainActivity : Activity() {
             pickColor(paintView.color) { paintView.color = it; paintView.eraser = false; refresh() }
         }
         bar.addView(colorChip)
-        swatches.forEachIndexed { i, v ->
-            v.setOnClickListener { paintView.color = COLORS[i]; paintView.eraser = false; refresh() }
-            bar.addView(v)
-        }
+        bar.addView(swatchBar)
+        refreshSwatches()
         eraserButton.setOnClickListener { paintView.eraser = !paintView.eraser; refresh() }
         bar.addView(eraserButton)
         // Pipette: the next touch takes the color from the picture. A long finger press does the same anytime.
@@ -246,6 +277,15 @@ class MainActivity : Activity() {
 
         selectButton.setOnClickListener { selectionMenu(selectButton) }
         bar.addView(selectButton)
+        guideButton.setOnClickListener {
+            if (paintView.mode == PaintView.Mode.GUIDE) {
+                paintView.endGuideEdit()
+                refresh()
+            } else {
+                guideMenu(guideButton)
+            }
+        }
+        bar.addView(guideButton)
 
         bar.addView(SeekBar(this).apply {
             min = 1
@@ -292,6 +332,13 @@ class MainActivity : Activity() {
                         .setNegativeButton("Abbrechen", null)
                         .show()
                 },
+                "Bild importieren (neue Ebene)…" to {
+                    startActivityForResult(
+                        Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
+                        REQ_IMPORT,
+                    )
+                },
+                "Foto aufnehmen (neue Ebene)…" to { takePhoto() },
                 "Als Bild speichern (PNG)" to {
                     val bitmap = paintView.export()
                     background("Gespeichert in Bilder/YFPaint", "Speichern fehlgeschlagen") { savePng(bitmap) }
@@ -308,12 +355,18 @@ class MainActivity : Activity() {
             // Wet layer lies exactly over the canvas; it ignores touches, so they reach the PaintView below.
             val wet = WetLayer(this@MainActivity)
             paintView.wet = wet
+            refView = referenceView()
             addView(FrameLayout(this@MainActivity).apply {
                 addView(paintView)
                 addView(wet.view)
+                addView(refView, FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START))
                 addView(layerPanel, FrameLayout.LayoutParams((280 * dp).toInt(), MATCH_PARENT, Gravity.END))
             }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         })
+        thread {
+            val b = runCatching { if (refFile.exists()) BitmapFactory.decodeFile(refFile.path) else null }.getOrNull()
+            if (b != null) runOnUiThread { showReference(b) }
+        }
 
         // Restore the last picture. Until this is done, onStop must not overwrite the autosave with the empty start canvas.
         thread {
@@ -937,6 +990,220 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // Toolbar swatches = the first palette colors.
+    private fun refreshSwatches() {
+        swatchBar.removeAllViews()
+        for (c in palette.take(TOOLBAR_SWATCHES)) swatchBar.addView(View(this).apply {
+            setBackgroundColor(c)
+            setOnClickListener { paintView.color = c; paintView.eraser = false; paintView.onChange() }
+        }, LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()).apply { marginEnd = (8 * dp).toInt() })
+    }
+
+    private fun storePalette() {
+        prefs.edit().putString("palette", JSONArray(palette).toString()).apply()
+        refreshSwatches()
+        paintView.onChange()
+    }
+
+    // Perspective/isometric guides, snapping, reference picture.
+    private fun guideMenu(anchor: View) {
+        val pv = paintView
+        val g = pv.guide
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        for (t in GuideType.entries) items += (if (g?.type == t) "✓ " else "") + t.label to {
+            if (g?.type != t) pv.guide = Guide.default(t, pv.docW, pv.docH)
+            pv.onEdit()
+        }
+        if (g != null) {
+            items += "Hilfslinien aus" to { pv.guide = null; pv.onEdit() }
+            items += "Punkte verschieben" to { pv.startGuideEdit() }
+            items += (if (pv.snap) "✓ " else "") + "Pinsel rastet an Linien ein" to { pv.snap = !pv.snap }
+        }
+        items += "Referenzbild öffnen…" to {
+            startActivityForResult(
+                Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
+                REQ_REFERENCE,
+            )
+        }
+        if (refBitmap != null) items += "Referenzbild schließen" to {
+            showReference(null)
+            refFile.delete()
+        }
+        menu(anchor, items)
+    }
+
+    private fun referenceView() = ImageView(this).apply {
+        scaleType = ImageView.ScaleType.FIT_XY
+        elevation = 6 * dp
+        visibility = View.GONE
+        translationX = 16 * dp
+        translationY = 16 * dp
+        var downX = 0f
+        var downY = 0f
+        var startTx = 0f
+        var startTy = 0f
+        var moved = false
+        var pinch = 0f
+        var startW = 0
+        fun span(e: MotionEvent) = hypot(e.getRawX(0) - e.getRawX(1), e.getRawY(0) - e.getRawY(1))
+        setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX
+                    downY = e.rawY
+                    startTx = v.translationX
+                    startTy = v.translationY
+                    moved = false
+                    pinch = 0f
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> if (e.pointerCount == 2) {
+                    pinch = span(e)
+                    startW = v.width
+                    moved = true
+                }
+                MotionEvent.ACTION_MOVE -> if (pinch > 0f && e.pointerCount >= 2) {
+                    val b = refBitmap ?: return@setOnTouchListener true
+                    val w = (startW * span(e) / pinch).toInt().coerceIn((80 * dp).toInt(), resources.displayMetrics.widthPixels)
+                    v.layoutParams = v.layoutParams.apply {
+                        width = w
+                        height = w * b.height / b.width
+                    }
+                } else if (pinch == 0f) {
+                    if (hypot(e.rawX - downX, e.rawY - downY) > 12 * dp) moved = true
+                    if (moved) {
+                        v.translationX = startTx + e.rawX - downX
+                        v.translationY = startTy + e.rawY - downY
+                    }
+                }
+                MotionEvent.ACTION_UP -> if (!moved) refBitmap?.let { b ->
+                    // A tap takes the color under it.
+                    val x = (e.x / v.width * b.width).toInt().coerceIn(0, b.width - 1)
+                    val y = (e.y / v.height * b.height).toInt().coerceIn(0, b.height - 1)
+                    paintView.color = b.getPixel(x, y) or 0xFF000000.toInt()
+                    paintView.eraser = false
+                    paintView.picking = false
+                    paintView.onChange()
+                }
+            }
+            true
+        }
+    }
+
+    private fun showReference(b: Bitmap?) {
+        refBitmap = b
+        refView.setImageBitmap(b)
+        refView.visibility = if (b == null) View.GONE else View.VISIBLE
+        if (b != null) refView.layoutParams = refView.layoutParams.apply {
+            width = (240 * dp).toInt()
+            height = width * b.height / b.width
+        }
+        paintView.onChange()
+    }
+
+    // Text at document point (x, y): it becomes a new layer in free transform.
+    private fun textDialog(x: Float, y: Float) {
+        val input = EditText(this).apply {
+            hint = "Text"
+            minLines = 2
+        }
+        val sizeLabel = TextView(this)
+        fun showSize() { sizeLabel.text = "Größe: ${textSize.roundToInt()} px" }
+        showSize()
+        val fonts = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        FONTS.forEachIndexed { i, (label, family) ->
+            fonts.addView(RadioButton(this).apply {
+                id = i + 1
+                text = label
+                typeface = Typeface.create(family, Typeface.NORMAL)
+            })
+        }
+        fonts.check(textFont + 1)
+        val bold = CheckBox(this).apply {
+            text = "Fett"
+            isChecked = textBold
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(input)
+            addView(sizeLabel)
+            addView(SeekBar(this@MainActivity).apply {
+                min = 8
+                max = 400
+                progress = textSize.roundToInt()
+                onChange { textSize = it.toFloat(); showSize() }
+            })
+            addView(HorizontalScrollView(this@MainActivity).apply { addView(fonts) })
+            addView(bold)
+            addView(TextView(this@MainActivity).apply {
+                text = "Danach mit dem Stift verschieben, mit zwei Fingern drehen und skalieren, Auswahl ▸ Fertig."
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Text")
+            .setView(ScrollView(this).apply { addView(padded(box)) })
+            .setPositiveButton("OK") { _, _ ->
+                val text = input.text.toString().trimEnd()
+                textFont = fonts.checkedRadioButtonId - 1
+                textBold = bold.isChecked
+                if (text.isBlank()) return@setPositiveButton
+                try {
+                    val face = Typeface.create(FONTS[textFont].second, if (textBold) Typeface.BOLD else Typeface.NORMAL)
+                    val (b, pad) = textBitmap(text, textSize, paintView.color, face)
+                    paintView.placeImage(b, x - pad, y - pad, "Text: ${text.lines().first().take(16)}")
+                    b.recycle()
+                } catch (e: Throwable) {
+                    Toast.makeText(this, "Text geht nicht: ${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    // The camera app writes the photo into a new entry under Pictures/YFPaint; it is imported from there.
+    private fun takePhoto() {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "yfpaint_foto_${System.currentTimeMillis()}.jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/YFPaint")
+        }
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
+        pendingPhoto = uri
+        try {
+            startActivityForResult(
+                Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+                    .putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                    .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                REQ_CAMERA,
+            )
+        } catch (e: ActivityNotFoundException) {
+            contentResolver.delete(uri, null, null)
+            pendingPhoto = null
+            Toast.makeText(this, "Keine Kamera-App gefunden", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // Image file as a new layer, scaled down to fit the picture, centered, in free transform.
+    private fun importImage(uri: Uri, name: String) {
+        val w = paintView.docW
+        val h = paintView.docH
+        background("Importiert: mit dem Stift verschieben, zwei Finger drehen/skalieren, Auswahl ▸ Fertig", "Import fehlgeschlagen") {
+            val b = decodeImage(uri, w, h)
+            runOnUiThread {
+                paintView.placeImage(b, (w - b.width) / 2f, (h - b.height) / 2f, name)
+                b.recycle()
+            }
+        }
+    }
+
+    // Decodes at most maxW × maxH (keeping the aspect ratio), so a huge photo never gets allocated at full size.
+    // ImageDecoder also applies the EXIF rotation.
+    private fun decodeImage(uri: Uri, maxW: Int, maxH: Int): Bitmap =
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { d, info, _ ->
+            d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val s = minOf(1f, maxW.toFloat() / info.size.width, maxH.toFloat() / info.size.height)
+            if (s < 1f) d.setTargetSize(maxOf(1, (info.size.width * s).toInt()), maxOf(1, (info.size.height * s).toInt()))
+        }
+
     private fun padded(v: View) = FrameLayout(this).apply {
         setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), 0)
         addView(v)
@@ -956,6 +1223,7 @@ class MainActivity : Activity() {
             .putBoolean("fillAll", paintView.fillAll)
             .putBoolean("shapeFill", paintView.shapeFill)
             .putFloat("smoothing", paintView.smoothing)
+            .putBoolean("snap", paintView.snap)
             .apply()
         paintView.removeCallbacks(autosaveSoon)
         saveAutosave()
@@ -978,6 +1246,12 @@ class MainActivity : Activity() {
 
     @Deprecated("Plain Activity result API; no AndroidX in this project.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_CAMERA) {
+            val photo = pendingPhoto ?: return
+            pendingPhoto = null
+            if (resultCode == RESULT_OK) importImage(photo, "Foto") else contentResolver.delete(photo, null, null)
+            return
+        }
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) return
         when (requestCode) {
@@ -991,6 +1265,12 @@ class MainActivity : Activity() {
                 val project = contentResolver.openInputStream(uri)?.use { readProject(it) } ?: error("Datei nicht lesbar")
                 runOnUiThread { paintView.load(project) }
             }
+            REQ_IMPORT -> importImage(uri, "Import")
+            REQ_REFERENCE -> background("Referenzbild geöffnet", "Öffnen fehlgeschlagen") {
+                val b = decodeImage(uri, 2048, 2048)
+                refFile.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                runOnUiThread { showReference(b) }
+            }
         }
     }
 
@@ -1000,30 +1280,104 @@ class MainActivity : Activity() {
         show()
     }
 
-    // HSV picker: hue, saturation, brightness sliders with a live preview.
+    // Color wheel (hue, saturation) with brightness slider, hex field and the palette.
+    // Palette: tap = take the color, long press = remove it, + = add the current color.
     private fun pickColor(start: Int, onPick: (Int) -> Unit) {
-        val hsv = FloatArray(3).also { Color.colorToHSV(start, it) }
-        val preview = View(this).apply { setBackgroundColor(start) }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), 0)
-            addView(preview, LinearLayout.LayoutParams(MATCH_PARENT, (48 * dp).toInt()))
+        val wheel = ColorWheel(this)
+        Color.colorToHSV(start, wheel.hsv)
+        val old = View(this).apply { setBackgroundColor(start) }
+        val new = View(this).apply { setBackgroundColor(start) }
+        val hex = EditText(this).apply {
+            setSingleLine()
+            hint = "#RRGGBB"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         }
-        listOf("Farbton" to 360, "Sättigung" to 100, "Helligkeit" to 100).forEachIndexed { i, (label, max) ->
-            box.addView(TextView(this).apply { text = label; setPadding(0, (16 * dp).toInt(), 0, 0) })
-            box.addView(SeekBar(this).apply {
-                this.max = max
-                progress = if (i == 0) hsv[0].roundToInt() else (hsv[i] * 100).roundToInt()
-                onChange {
-                    hsv[i] = if (i == 0) it.toFloat() else it / 100f
-                    preview.setBackgroundColor(Color.HSVToColor(hsv))
+        val value = SeekBar(this).apply { max = 100 }
+        val paletteRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        var syncing = false
+        fun color() = Color.HSVToColor(wheel.hsv)
+        // Shows the color everywhere except in the view it came from.
+        fun show(fromHex: Boolean = false) {
+            val c = color()
+            new.setBackgroundColor(c)
+            wheel.invalidate()
+            syncing = true
+            value.progress = (wheel.hsv[2] * 100).roundToInt()
+            if (!fromHex) hex.setText("#%06X".format(c and 0xFFFFFF))
+            syncing = false
+        }
+        fun set(c: Int) {
+            Color.colorToHSV(c, wheel.hsv)
+            show()
+        }
+        wheel.onPick = { show() }
+        value.onChange {
+            if (!syncing) {
+                wheel.hsv[2] = it / 100f
+                show()
+            }
+        }
+        hex.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (syncing) return
+                val t = s.toString().trim().removePrefix("#")
+                val c = t.takeIf { it.length == 6 }?.toIntOrNull(16) ?: return
+                Color.colorToHSV(c or 0xFF000000.toInt(), wheel.hsv)
+                show(fromHex = true)
+            }
+        })
+        fun fillPalette() {
+            paletteRow.removeAllViews()
+            for (c in palette) paletteRow.addView(View(this).apply {
+                setBackgroundColor(c)
+                setOnClickListener { set(c) }
+                setOnLongClickListener {
+                    palette.remove(c)
+                    storePalette()
+                    fillPalette()
+                    true
+                }
+            }, LinearLayout.LayoutParams((36 * dp).toInt(), (36 * dp).toInt()).apply { marginEnd = (6 * dp).toInt() })
+            paletteRow.addView(Button(this).apply {
+                text = "+"
+                minWidth = 0
+                setOnClickListener {
+                    val c = color()
+                    if (c !in palette) {
+                        palette += c
+                        storePalette()
+                        fillPalette()
+                    }
                 }
             })
         }
+        fillPalette()
+        show()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(wheel)
+            addView(TextView(this@MainActivity).apply { text = "Helligkeit" }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(value, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            // Old color left, new right, hex field next to them.
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(old, LinearLayout.LayoutParams((48 * dp).toInt(), (36 * dp).toInt()))
+                addView(new, LinearLayout.LayoutParams((48 * dp).toInt(), (36 * dp).toInt()))
+                addView(hex, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = (12 * dp).toInt() })
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(TextView(this@MainActivity).apply {
+                text = "Palette (lange drücken entfernt)"
+                setPadding(0, (12 * dp).toInt(), 0, 0)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(HorizontalScrollView(this@MainActivity).apply { addView(paletteRow) }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
         AlertDialog.Builder(this)
             .setTitle("Farbe")
-            .setView(box)
-            .setPositiveButton("OK") { _, _ -> onPick(Color.HSVToColor(hsv)) }
+            .setView(ScrollView(this).apply { addView(padded(box)) })
+            .setPositiveButton("OK") { _, _ -> onPick(color()) }
             .setNegativeButton("Abbrechen", null)
             .show()
     }

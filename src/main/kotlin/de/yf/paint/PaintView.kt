@@ -41,10 +41,13 @@ private const val MAX_CHECKPOINTS = 3
 private const val SHAPE_HOLD_MS = 600L
 // Screen distance within which the pen grabs a transform handle or closes a polygon.
 private const val GRAB_PX = 48f
+// Screen distance the pen moves before a snapping stroke picks the guide line it follows.
+private const val SNAP_DECIDE_PX = 12f
 
 class PaintView(context: Context) : View(context) {
     // DRAW: paint with the current tool. SELECT: draw a selection. TRANSFORM: move/distort/warp floating pixels.
-    enum class Mode { DRAW, SELECT, TRANSFORM }
+    // GUIDE: the pen drags the guide's vanishing points.
+    enum class Mode { DRAW, SELECT, TRANSFORM, GUIDE }
 
     // p = pressure, tilt = pen tilt (0 upright .. 1 flat), v = speed (0 .. 1 at VELOCITY_FULL), all 0..1.
     class Point(val x: Float, val y: Float, val p: Float, val tilt: Float = 0f, val v: Float = 0f)
@@ -82,7 +85,7 @@ class PaintView(context: Context) : View(context) {
 
     class Project(
         val w: Int, val h: Int, val layers: List<Layer>, val active: Int, val layerCount: Int,
-        val paper: Int = Color.WHITE,
+        val paper: Int = Color.WHITE, val guide: Guide? = null,
     )
 
     // History entries. Undo replays all ops of a layer, so every op must render the same way every time.
@@ -151,6 +154,19 @@ class PaintView(context: Context) : View(context) {
             invalidate()
         }
     var symN = 6
+    // Perspective or isometric guide; with snap on, brush strokes follow its lines.
+    var guide: Guide? = null
+        set(v) {
+            field = v
+            if (v == null) endGuideEdit()
+            invalidate()
+        }
+    var snap = true
+    // Guide of the stroke in progress (null = not snapping) and the line it follows, once its direction is clear.
+    private var snapGuide: Guide? = null
+    private var snapDir: PointF? = null
+    // Text tool: a touch at this document point asks for the text.
+    var onText: (Float, Float) -> Unit = { _, _ -> }
     var liquifyMode = LiquifyMode.PUSH
     var liquifyStrength = 0.5f
     // Paint on the active layer's mask instead of its pixels (paint shows, eraser hides).
@@ -213,7 +229,7 @@ class PaintView(context: Context) : View(context) {
     private var shaped = false
     private val holdToShape = Runnable {
         val s = current ?: return@Runnable
-        if (direct != null || shaped) return@Runnable
+        if (direct != null || shaped || snapGuide != null) return@Runnable
         val pts = recognizeShape(s.points) ?: return@Runnable
         s.points.clear()
         s.points.addAll(pts)
@@ -283,6 +299,10 @@ class PaintView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         color = 0x9000A0FF.toInt()
     }
+    private val perspPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0x60FF6000
+    }
     private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
@@ -318,6 +338,7 @@ class PaintView(context: Context) : View(context) {
         canvas.drawColor(Color.LTGRAY)
         canvas.save()
         canvas.concat(docToScreen)
+        canvas.save()
         canvas.clipRect(docRect)
         composite(canvas, live = true)
         val zoom = docToScreen.mapRadius(1f)
@@ -327,6 +348,19 @@ class PaintView(context: Context) : View(context) {
             canvas.drawPaint(selTint)
             Masks.keepInside(canvas, it)
             canvas.restore()
+        }
+        canvas.restore()
+        // Guide lines and their points also outside the picture: vanishing points often lie beyond it.
+        guide?.let { g ->
+            perspPaint.strokeWidth = 1f / zoom
+            g.draw(canvas, perspPaint, docW, docH)
+            val r = if (mode == Mode.GUIDE) 12f else 6f
+            for (k in g.pts.indices step 2) {
+                handlePaint.color = Color.WHITE
+                canvas.drawCircle(g.pts[k], g.pts[k + 1], (r + 3) / zoom, handlePaint)
+                handlePaint.color = 0xFFFF6000.toInt()
+                canvas.drawCircle(g.pts[k], g.pts[k + 1], r / zoom, handlePaint)
+            }
         }
         selectionOutline()?.let { outline(canvas, it, zoom) }
         floating?.let { f ->
@@ -417,6 +451,10 @@ class PaintView(context: Context) : View(context) {
                         // this.tool: the local `tool` here is the pointer's tool type.
                         val t = this.tool
                         when {
+                            t == Tool.TEXT -> {
+                                onText(startX, startY)
+                                pointerId = -1
+                            }
                             l.adjust != null -> pointerId = -1 // an adjustment layer has no pixels to paint on
                             t == Tool.LIQUIFY -> {
                                 val op = Liquify(l, liquifyMode, size, liquifyStrength)
@@ -440,7 +478,12 @@ class PaintView(context: Context) : View(context) {
                     Mode.TRANSFORM -> {
                         lastX = pt[0]
                         lastY = pt[1]
-                        dragHandle = nearestHandle(e.getX(i), e.getY(i))
+                        dragHandle = nearestHandle(floating?.place?.handles, e.getX(i), e.getY(i))
+                    }
+                    Mode.GUIDE -> {
+                        lastX = pt[0]
+                        lastY = pt[1]
+                        dragHandle = nearestHandle(guide?.pts, e.getX(i), e.getY(i))
                     }
                 }
             }
@@ -509,6 +552,15 @@ class PaintView(context: Context) : View(context) {
                         lastX = pt[0]
                         lastY = pt[1]
                     }
+                    Mode.GUIDE -> {
+                        toDoc(e.getX(i), e.getY(i))
+                        guide?.pts?.takeIf { dragHandle >= 0 }?.let {
+                            it[2 * dragHandle] += pt[0] - lastX
+                            it[2 * dragHandle + 1] += pt[1] - lastY
+                        }
+                        lastX = pt[0]
+                        lastY = pt[1]
+                    }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
@@ -533,6 +585,7 @@ class PaintView(context: Context) : View(context) {
                         finishStroke(s)
                     }
                     if (mode == Mode.SELECT) selectUp()
+                    if (mode == Mode.GUIDE && dragHandle >= 0) onEdit() // the guide is saved with the picture
                 }
                 release()
             }
@@ -857,18 +910,45 @@ class PaintView(context: Context) : View(context) {
                 }
             }
         }
-        load(Project(w, h, out, active, layerCount, paper))
+        load(Project(w, h, out, active, layerCount, paper, guide))
         onEdit()
+    }
+
+    // A picture (imported image, text) as a new layer above the active one with its top-left at (x, y), then in free
+    // transform so it can be moved, scaled and rotated right away.
+    fun placeImage(b: Bitmap, x: Float, y: Float, name: String) {
+        commitSelection()
+        val full = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
+        Canvas(full).drawBitmap(b, x, y, bitmapPaint)
+        editMask = false
+        restructure(layers.toMutableList().apply { add(active + 1, Layer(name, full, full.copy(Bitmap.Config.ARGB_8888, false))) }, active + 1)
+        startTransform(TransformKind.FREE, whole = true)
+    }
+
+    // --- Guide ---
+
+    fun startGuideEdit() {
+        if (guide == null) return
+        commitSelection()
+        cancelSelect()
+        mode = Mode.GUIDE
+        invalidate()
+    }
+
+    fun endGuideEdit() {
+        if (mode == Mode.GUIDE) mode = Mode.DRAW
+        invalidate()
     }
 
     // --- Transform ---
 
     // Lifts the selected pixels of the active layer (or all of it) so they can be moved, distorted or warped.
-    fun startTransform(kind: TransformKind) {
+    // whole: the whole layer even if there is a selection.
+    fun startTransform(kind: TransformKind, whole: Boolean = false) {
         commitSelection()
         cancelSelect()
         val l = layers[active]
-        val m = selMask
+        val m = if (whole) null else selMask
         val r = (if (m != null) Masks.bounds(m) else Masks.contentBounds(l.bitmap)) ?: return
         floating = Floating(l, m, Masks.lift(l.bitmap, m, r), Placement(kind, r))
         mode = Mode.TRANSFORM
@@ -899,8 +979,9 @@ class PaintView(context: Context) : View(context) {
         return Bitmap.createBitmap(docW, docH, Bitmap.Config.ALPHA_8).also { place.draw(Canvas(it), cropped, bitmapPaint) }
     }
 
-    private fun nearestHandle(sx: Float, sy: Float): Int {
-        val h = floating?.place?.handles ?: return -1
+    // Index of the point in h (x, y pairs in document coordinates) within grab distance of screen point (sx, sy), or -1.
+    private fun nearestHandle(h: FloatArray?, sx: Float, sy: Float): Int {
+        if (h == null) return -1
         val s = h.copyOf()
         docToScreen.mapPoints(s)
         var best = -1
@@ -1069,7 +1150,7 @@ class PaintView(context: Context) : View(context) {
                 l.mask?.let { n.mask = Layer(it.name, it.bitmap.copy(Bitmap.Config.ARGB_8888, false)) }
             }
         }
-        return Project(docW, docH, copies, active, layerCount, paper)
+        return Project(docW, docH, copies, active, layerCount, paper, guide?.copy())
     }
 
     // Starts over with one empty layer.
@@ -1091,6 +1172,7 @@ class PaintView(context: Context) : View(context) {
         docRect.set(0f, 0f, p.w.toFloat(), p.h.toFloat())
         layerCount = p.layerCount
         paper = p.paper
+        guide = p.guide
         active = p.active
         editMask = false
         selMask = null
@@ -1181,6 +1263,7 @@ class PaintView(context: Context) : View(context) {
         direct = null
         current = null
         preview = null
+        snapGuide = null
         shaped = false
         selDragging = false
         if (selTool == SelTool.LASSO) selPts = null // a polygon keeps its corners between touches
@@ -1257,6 +1340,21 @@ class PaintView(context: Context) : View(context) {
         }
         lastTilt = tilt
         toDoc(x, y)
+        val g = snapGuide
+        if (g != null && current?.points?.isNotEmpty() == true) {
+            val dx = pt[0] - startX
+            val dy = pt[1] - startY
+            if (snapDir == null) {
+                // Wait until the pen has moved far enough to tell which guide line it follows.
+                if (hypot(dx, dy) * docToScreen.mapRadius(1f) < SNAP_DECIDE_PX) return
+                snapDir = g.direction(startX, startY, dx, dy)
+            }
+            snapDir?.let { d ->
+                val t = dx * d.x + dy * d.y
+                pt[0] = startX + d.x * t
+                pt[1] = startY + d.y * t
+            }
+        }
         rawX = pt[0]
         rawY = pt[1]
         var dx = pt[0]
@@ -1288,6 +1386,8 @@ class PaintView(context: Context) : View(context) {
             sym = if (smudge) null else currentSym(), mask = if (smudge) null else selMask,
         )
         current = s
+        snapGuide = guide?.takeIf { snap }
+        snapDir = null
         smoothP = e.getPressure(i)
         smoothV = 0f
         lastSX = e.getX(i)
