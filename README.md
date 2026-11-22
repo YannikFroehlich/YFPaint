@@ -5,6 +5,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 
 ## Funktionen
 
+- **Oberfläche:** dunkles Grafit-Design mit schwebenden Werkzeugleisten über der Leinwand: oben links Logo (Galerie) und Bildname (Datei-Menü), in der Mitte die Malwerkzeuge, rechts Verlauf, Ansicht und Ebenen, am linken Rand Farbe, Palette und Größe. Das aktive Werkzeug ist bernsteinfarben hinterlegt, eingeschaltete Funktionen (Symmetrie, Auswahl, Hilfslinien, Ebenen-Panel) grau. Lange drücken auf einen Knopf zeigt seinen Namen.
 - **S Pen:** Strichbreite folgt dem Druck, Seitentaste radiert, Hover zeigt Pinselgröße und Farbe, Handballen werden ignoriert
 - **Pinsel:** 21 Vorlagen (Stifte, Marker, Bleistifte, Kohle, Kreide, Airbrush, weiche und harte Pinsel, Aquarell, Tusche, Kalligraphie, Spritzer, Sprühdose, Verwischen), Auswahl mit Vorschau
 - **Pinsel-Editor:** Form (rund, körnig, Kreide, Spritzer), Härte, Rundheit, Winkel (auch der Strichrichtung folgend), Abstand, Streuung, Zufall für Größe, Winkel und Fluss, Deckkraft, Fluss, Papierkörnung, Verwischen, Dynamik über Druck, Neigung und Tempo. Eigene Pinsel werden gespeichert.
@@ -26,7 +27,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Verflüssigen:** Schieben, Aufblähen, Zusammenziehen, Wirbeln
 - **Leinwand:** auf die Auswahl zuschneiden, Größe ändern (mit oder ohne Seitenverhältnis)
 - **Farbwähler:** Farbrad (Farbton, Sättigung), Helligkeit, Hex-Eingabe (`#RRGGBB`), alte und neue Farbe nebeneinander, Pipette
-- **Palette:** eigene Farben sammeln und entfernen, die ersten zehn stehen als Schnellfarben in der Werkzeugleiste
+- **Palette:** eigene Farben sammeln und entfernen, die ersten acht stehen als Schnellfarben in der Farbleiste links
 - **Hilfslinien:** 1-, 2- und 3-Punkt-Perspektive und isometrisches Raster. Fluchtpunkte lassen sich verschieben, auch außerhalb der Leinwand. Pinselstriche rasten an den Linien ein (abschaltbar). Die Hilfslinien werden mit dem Bild gespeichert.
 - **Text:** mehrzeilig, Größe, fünf Schriften, fett; landet als neue Ebene und lässt sich gleich verschieben, drehen und skalieren
 - **Bilder importieren** aus der Galerie oder direkt von der Kamera, als neue Ebene
@@ -35,7 +36,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Gesten:** mit zwei Fingern tippen = Undo, mit drei Fingern tippen = Redo
 - **Verlauf:** Undo lange drücken öffnet einen Schieberegler durch alle Schritte, mit Namen (z. B. „Bleistift · Ebene 1“). Die Leinwand geht live mit; „Abbrechen“ springt zurück.
 - **Versionen:** Jedes Bild bekommt automatisch eine Version, wenn du es verlässt (anderes Bild, App im Hintergrund), und beim Malen höchstens alle 10 Minuten, aber nur wenn sich etwas geändert hat. Dazu kommen Sicherungspunkte mit Namen. Eine Version lässt sich wiederherstellen (der aktuelle Stand wird vorher selbst zur Version, nichts geht verloren) oder als neues Bild öffnen. Die letzten 20 automatischen Versionen bleiben, benannte bis du sie löschst.
-- **Galerie:** beliebig viele Bilder mit Vorschau und Namen. Öffnen, neu anlegen, umbenennen, duplizieren, löschen. Geöffnete Dateien heißen wie die Datei. Jedes Bild wird automatisch gespeichert.
+- **Galerie (Hauptmenü):** ganzer Bildschirm, beliebig viele Bilder mit Vorschau, Namen und Datum („Heute“, „Gestern“). Öffnen, neu anlegen, umbenennen, duplizieren, löschen, Galerie sichern. Geöffnete Dateien heißen wie die Datei. Jedes Bild wird automatisch gespeichert.
 - **Export:** PNG, JPEG, WebP (in `Bilder/YFPaint`), PSD mit Ebenen, alle Ebenen als PNGs in einer ZIP, Projekt als `.yfpaint`
 - **Öffnen:** `.yfpaint` und `.psd` (8 Bit RGB, mit Ebenen), jeweils als neues Bild in der Galerie
 - **Zeitraffer:** jedes Bild nimmt beim Malen kleine Einzelbilder auf; Export als MP4-Video (in `Filme/YFPaint`)
@@ -49,29 +50,30 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Was | Wie |
 |---|---|
 | Malen | S Pen. Ohne Stift (Emulator, Handy) malt ein Finger. |
-| Radieren | Seitentaste gedrückt halten oder „Radierer“ antippen |
-| Farbe wählen | Runder Farb-Knopf: Farbrad, Helligkeit, Hex-Feld. Palette darunter: antippen = Farbe nehmen, lange drücken = entfernen, „+“ = aktuelle Farbe aufnehmen |
-| Hilfslinien | „Hilfen“: Perspektive oder isometrisch wählen, „Punkte verschieben“ (dann die orangen Punkte mit dem Stift ziehen, Button „Hilfslinien: Fertig“), „Pinsel rastet an Linien ein“ an/aus, „Hilfslinien aus“. Ein Strich nimmt die Linie, deren Richtung am besten zur ersten Bewegung passt. |
+| Radieren | Seitentaste gedrückt halten oder den Radierer antippen |
+| Größe | Senkrechter Regler unten in der Farbleiste links, darüber die Größe in px |
+| Farbe wählen | Runder Farb-Knopf oben in der Farbleiste: Farbrad, Helligkeit, Hex-Feld. Palette darunter: antippen = Farbe nehmen, lange drücken = entfernen, „+“ = aktuelle Farbe aufnehmen. Die Schnellfarben darunter antippen = Farbe nehmen. |
+| Hilfslinien | Hilfslinien-Button (Fluchtpunkt-Symbol): Perspektive oder isometrisch wählen, „Punkte verschieben“ (dann die orangen Punkte mit dem Stift ziehen, zum Beenden den nun bernsteinfarbenen Button antippen), „Pinsel rastet an Linien ein“ an/aus, „Hilfslinien aus“. Ein Strich nimmt die Linie, deren Richtung am besten zur ersten Bewegung passt. |
 | Text | Werkzeug „Text“, an die gewünschte Stelle tippen, Text eingeben. Danach verschieben, drehen, skalieren wie beim Transformieren, „Auswahl“ → „Fertig“. Farbe = aktuelle Farbe. |
-| Bild importieren | „Datei“ → „Bild importieren…“ oder „Foto aufnehmen…“. Das Bild wird auf die Leinwand verkleinert, mittig als neue Ebene eingefügt und kann gleich transformiert werden. Fotos landen auch in `Bilder/YFPaint`. |
-| Referenzbild | „Hilfen“ → „Referenzbild öffnen…“. Ziehen = verschieben, zwei Finger = Größe, antippen = Farbe übernehmen. „Referenzbild schließen“ im selben Menü. |
-| Werkzeug | Werkzeug-Button: Pinsel, Füllen, Verläufe, Linie, Rechteck, Ellipse, Verflüssigen, Text, „Optionen…“ (Toleranz, Bild als Ganzes füllen, Formen gefüllt, Glättung). Verlauf und Formen: mit dem Stift ziehen. Füllen: antippen. |
-| Anpassungen, Filter, Leinwand | „Bild“: Anpassung oder Filter wählen (wirkt auf die aktive Ebene oder ihre Maske), „Einstellungsebene…“, „Auf Auswahl zuschneiden“, „Größe ändern…“ |
-| Ebenenmaske | Ebenen-Panel → „⋯“ → „Maske hinzufügen“ oder „Maske aus Auswahl“. Danach wird die Maske bearbeitet (Ebenen-Button zeigt „(Maske)“): Malen zeigt, Radierer verbirgt. Umschalten mit „Maske bearbeiten“. |
+| Bild importieren | Bildname oben links → „Bild importieren…“ oder „Foto aufnehmen…“. Das Bild wird auf die Leinwand verkleinert, mittig als neue Ebene eingefügt und kann gleich transformiert werden. Fotos landen auch in `Bilder/YFPaint`. |
+| Referenzbild | Hilfslinien-Button → „Referenzbild öffnen…“. Ziehen = verschieben, zwei Finger = Größe, antippen = Farbe übernehmen. „Referenzbild schließen“ im selben Menü. |
+| Werkzeug | Werkzeug-Button (zeigt das Symbol des gewählten Werkzeugs): Pinsel, Füllen, Verläufe, Linie, Rechteck, Ellipse, Verflüssigen, Text, „Optionen…“ (Toleranz, Bild als Ganzes füllen, Formen gefüllt, Glättung). Verlauf und Formen: mit dem Stift ziehen. Füllen: antippen. |
+| Anpassungen, Filter, Leinwand | Bild-Button (Regler-Symbol): Anpassung oder Filter wählen (wirkt auf die aktive Ebene oder ihre Maske), „Einstellungsebene…“, „Auf Auswahl zuschneiden“, „Größe ändern…“ |
+| Ebenenmaske | Ebenen-Panel → „⋯“ → „Maske hinzufügen“ oder „Maske aus Auswahl“. Danach wird die Maske bearbeitet (das Panel zeigt „Maske (wird bearbeitet)“): Malen zeigt, Radierer verbirgt. Umschalten mit „Maske bearbeiten“. |
 | Verflüssigen | Werkzeug „Verflüssigen“, Art und Stärke unter „Optionen…“, Größe über den Größen-Regler |
 | Symmetrie | Symmetrie-Button: Aus, Vertikal, Horizontal, Vertikal + horizontal, Radial…, Kaleidoskop… |
-| Pinsel wählen, bearbeiten | Pinsel-Button (zeigt den Namen des aktuellen Pinsels): Pinsel antippen, „Bearbeiten…“ für den aktuellen, „Stift-Kalibrierung…“. Eine Vorlage bearbeiten speichert einen neuen eigenen Pinsel. Eigene Pinsel lassen sich überschreiben und löschen. |
+| Pinsel wählen, bearbeiten | Pinsel-Button (zeigt den Namen des aktuellen Pinsels). Ist gerade Radierer, Pipette oder ein anderes Werkzeug aktiv, schaltet der erste Tipp zurück auf den Pinsel, der nächste öffnet die Auswahl; lange drücken öffnet sie immer (auch für Formen, die mit dem Pinsel gezeichnet werden). In der Auswahl: Pinsel antippen, „Bearbeiten…“ für den aktuellen, „Stift-Kalibrierung…“. Eine Vorlage bearbeiten speichert einen neuen eigenen Pinsel. Eigene Pinsel lassen sich überschreiben und löschen. |
 | Zoomen, verschieben, drehen | Zwei Finger. Sobald der Stift einmal benutzt wurde, malen Finger nicht mehr. |
 | Undo, Redo | Mit zwei bzw. drei Fingern kurz tippen, oder die Buttons. Undo lange drücken = Verlauf-Schieberegler |
-| Versionen | „Datei“ → „Versionen…“ (oder in der Galerie lange drücken → „Versionen…“): Version antippen = wiederherstellen, als neues Bild öffnen, benennen (dann bleibt sie) oder löschen. „Sicherungspunkt…“ sichert den jetzigen Stand mit Namen. |
-| Farbe aus dem Bild nehmen | „Pipette“ und dann ins Bild tippen, oder mit einem Finger lange drücken (sobald der Stift benutzt wurde) |
-| Ganze Leinwand zeigen | „Einpassen“ (setzt auch Drehung und Spiegeln zurück) |
-| Ansicht spiegeln | „Spiegeln“ |
-| Auswahl | „Auswahl“ → „Auswählen…“ → Werkzeug wählen, mit dem Stift ziehen (Polygon: Ecken antippen, erste Ecke schließt; Zauberstab und Farbbereich: antippen). Die Auswahl ist blau getönt. Im selben Menü: umkehren, weiche Kante, aufheben, füllen, leeren, kopieren, ausschneiden, einfügen. |
-| Transformieren | „Auswahl“ → Transformieren, Verzerren oder Verformen. Mit dem Stift ziehen = verschieben, blaue Punkte ziehen = verzerren/verformen, zwei Finger = skalieren und drehen (nur Transformieren). Menü: Fertig, spiegeln, Abbrechen. Undo bricht ebenfalls ab. |
-| Ebenen | Ebenen-Button öffnet das Panel. Zeile antippen = Ebene wählen, „An/Aus“ = ein-/ausblenden, „⋯“ oder lange drücken = Optionen |
-| Galerie | „Galerie“: Bild antippen = öffnen, lange drücken = umbenennen, Versionen, duplizieren oder löschen. „Neues Bild…“ und „Öffnen…“ im selben Dialog. Das aktuelle Bild ist blau hinterlegt und lässt sich nicht löschen. |
-| Speichern, öffnen, exportieren | „Datei“: Neues Bild (Größe, Papierfarbe), Öffnen (`.yfpaint`, `.psd`), Versionen, Papierfarbe, Bild importieren, Foto aufnehmen, „Exportieren…“ (PNG, JPEG, WebP, PSD, Ebenen als ZIP, Projekt, Zeitraffer-Video), „Galerie sichern (ZIP)…“, „Galerie wiederherstellen…“ |
+| Versionen | Bildname oben links → „Versionen…“ (oder in der Galerie „⋯“ → „Versionen…“): Version antippen = wiederherstellen, als neues Bild öffnen, benennen (dann bleibt sie) oder löschen. „Sicherungspunkt…“ sichert den jetzigen Stand mit Namen. |
+| Farbe aus dem Bild nehmen | Pipette und dann ins Bild tippen, oder mit einem Finger lange drücken (sobald der Stift benutzt wurde) |
+| Ganze Leinwand zeigen | Einpassen (vier Ecken, rechts oben; setzt auch Drehung und Spiegeln zurück) |
+| Ansicht spiegeln | Spiegeln (rechts oben neben Einpassen) |
+| Auswahl | Auswahl-Button (Lasso) → „Auswählen…“ → Werkzeug wählen, mit dem Stift ziehen (Polygon: Ecken antippen, erste Ecke schließt; Zauberstab und Farbbereich: antippen). Die Auswahl ist blau getönt. Im selben Menü: umkehren, weiche Kante, aufheben, füllen, leeren, kopieren, ausschneiden, einfügen. |
+| Transformieren | Auswahl-Button → Transformieren, Verzerren oder Verformen. Mit dem Stift ziehen = verschieben, blaue Punkte ziehen = verzerren/verformen, zwei Finger = skalieren und drehen (nur Transformieren). Menü: Fertig, spiegeln, Abbrechen. Undo bricht ebenfalls ab. |
+| Ebenen | Ebenen-Button (rechts oben) öffnet das Panel. Zeile antippen = Ebene wählen, Auge = ein-/ausblenden, „+“ = neue Ebene, „⋯“ oder lange drücken = Optionen. Ebenen mit Schnittmaske sind mit einem Pfeil eingerückt. |
+| Galerie | Logo oben links: Bild antippen = öffnen, „⋯“ oder lange drücken = umbenennen, Versionen, duplizieren oder löschen. Oben „Öffnen“, Sichern/Wiederherstellen und „Neues Bild“. Das aktuelle Bild hat einen bernsteinfarbenen Rahmen, antippen führt zurück; es lässt sich nicht löschen. Zurück-Geste schließt die Galerie. |
+| Speichern, öffnen, exportieren | Bildname oben links: Umbenennen, Neues Bild (Größe, Papierfarbe), Öffnen (`.yfpaint`, `.psd`), Versionen, Papierfarbe, Bild importieren, Foto aufnehmen, „Exportieren…“ (PNG, JPEG, WebP, PSD, Ebenen als ZIP, Projekt, Zeitraffer-Video), „Galerie sichern (ZIP)…“, „Galerie wiederherstellen…“ |
 
 ## Bauen und installieren
 
@@ -92,13 +94,13 @@ Gradle braucht den SDK-Pfad, entweder über die Umgebungsvariable `ANDROID_HOME`
 sdk.dir=C\:\\Users\\<name>\\AppData\\Local\\Android\\Sdk
 ```
 
-Die Bilder der Galerie liegen im App-Speicher unter `files/pictures/`. Wird die App deinstalliert, sind sie weg; regelmäßig „Datei“ → „Galerie sichern (ZIP)…“ schützt davor. Vor einer Neuinstallation die App einmal verlassen (Home), damit Autosave das aktuelle Bild sichert. `adb install` beendet die App sonst ohne Sicherung.
+Die Bilder der Galerie liegen im App-Speicher unter `files/pictures/`. Wird die App deinstalliert, sind sie weg; regelmäßig „Galerie sichern (ZIP)…“ (Bildname oben links oder in der Galerie) schützt davor. Vor einer Neuinstallation die App einmal verlassen (Home), damit Autosave das aktuelle Bild sichert. `adb install` beendet die App sonst ohne Sicherung.
 
 ## Aufbau
 
 | Datei | Inhalt |
 |---|---|
-| `MainActivity.kt` | Werkzeugleiste, Menüs, Farbwähler, Dateidialoge, Autosave |
+| `MainActivity.kt` | Werkzeugleisten, Ebenen-Panel, Galerie, Menüs, Farbwähler, Dateidialoge, Autosave |
 | `PaintView.kt` | Ebenen, Undo-Historie, Touch- und Stift-Eingabe, Zoom, Auswahl, Darstellung |
 | `Brush.kt` | Pinsel-Definitionen und `StrokeRenderer`, der Striche zeichnet |
 | `WetLayer.kt` | Front-Buffer-Ebene für den laufenden Strich, mit Vorhersage |
