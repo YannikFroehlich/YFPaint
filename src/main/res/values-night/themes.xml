@@ -5,5 +5,4 @@
         <item name="android:windowLightNavigationBar">false</item>
     </style>
     <style name="YF.DialogBase" parent="@android:style/Theme.Material.Dialog.Alert" />
-    <style name="YF.PopupBase" parent="@android:style/Widget.Material.PopupMenu" />
 </resources>

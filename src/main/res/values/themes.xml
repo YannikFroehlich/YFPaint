@@ -6,9 +6,8 @@
         <item name="android:windowLightNavigationBar">true</item>
     </style>
     <style name="YF.DialogBase" parent="@android:style/Theme.Material.Light.Dialog.Alert" />
-    <style name="YF.PopupBase" parent="@android:style/Widget.Material.Light.PopupMenu" />
 
-    <!-- Dialogs and popup menus follow the theme with rounded cards. -->
+    <!-- Dialogs follow the theme with rounded cards. -->
     <style name="YF" parent="YF.Base">
         <item name="android:windowBackground">@color/bg</item>
         <item name="android:colorBackground">@color/surface</item>
@@ -21,7 +20,6 @@
         <item name="android:statusBarColor">@color/bg</item>
         <item name="android:navigationBarColor">@color/bg</item>
         <item name="android:alertDialogTheme">@style/YF.Dialog</item>
-        <item name="android:popupMenuStyle">@style/YF.Popup</item>
     </style>
     <style name="YF.Dialog" parent="YF.DialogBase">
         <item name="android:windowBackground">@drawable/dialog_bg</item>
@@ -30,8 +28,19 @@
         <item name="android:colorControlActivated">@color/accent</item>
         <item name="android:textColorPrimary">@color/text</item>
         <item name="android:textColorSecondary">@color/muted</item>
+        <item name="android:windowAnimationStyle">@style/YF.CardAnimation</item>
     </style>
-    <style name="YF.Popup" parent="YF.PopupBase">
-        <item name="android:popupBackground">@drawable/popup_bg</item>
+    <!-- The gallery: full screen like the activity, with its own window animation. -->
+    <style name="YF.Gallery" parent="YF">
+        <item name="android:windowAnimationStyle">@style/YF.GalleryAnimation</item>
+    </style>
+
+    <style name="YF.CardAnimation">
+        <item name="android:windowEnterAnimation">@anim/card_enter</item>
+        <item name="android:windowExitAnimation">@anim/card_exit</item>
+    </style>
+    <style name="YF.GalleryAnimation">
+        <item name="android:windowEnterAnimation">@anim/gallery_enter</item>
+        <item name="android:windowExitAnimation">@anim/gallery_exit</item>
     </style>
 </resources>

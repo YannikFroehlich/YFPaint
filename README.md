@@ -5,7 +5,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 
 ## Funktionen
 
-- **Oberfläche:** helles oder dunkles Grafit-Design (folgt dem Android-Dunkelmodus, in den Einstellungen umschaltbar) mit schwebenden Werkzeugleisten über der Leinwand: oben links Logo (Galerie) und Bildname (Datei-Menü), in der Mitte die Malwerkzeuge, rechts Verlauf, Ansicht und Ebenen, am linken Rand Farbe, Palette und Größe. Das aktive Werkzeug ist bernsteinfarben hinterlegt, eingeschaltete Funktionen (Symmetrie, Auswahl, Hilfslinien, Ebenen-Panel) grau. Lange drücken auf einen Knopf zeigt seinen Namen.
+- **Oberfläche:** helles oder dunkles Grafit-Design (folgt dem Android-Dunkelmodus, in den Einstellungen umschaltbar) mit schwebenden Werkzeugleisten über der Leinwand: oben links Logo (Galerie) und Bildname (Datei-Menü), in der Mitte die Malwerkzeuge, rechts Verlauf, Ansicht und Ebenen, am linken Rand Farbe, Palette und Größe. Das aktive Werkzeug ist bernsteinfarben hinterlegt, eingeschaltete Funktionen (Symmetrie, Auswahl, Hilfslinien, Ebenen-Panel) grau. Lange drücken auf einen Knopf zeigt seinen Namen. Menüs und Popover wachsen aus ihrem Knopf heraus, Karten und Galerie blenden weich ein und aus (aus, wenn in Android „Animationen entfernen“ an ist).
 - **S Pen:** Strichbreite folgt dem Druck, Seitentaste radiert (oder nimmt Farbe auf), Hover zeigt Pinselgröße und Farbe, Handballen werden ignoriert
 - **Einstellungen:** was ein Finger beim Ziehen macht (automatisch, zeichnen, Bild verschieben, nichts), Farbe aufnehmen per langem Druck, Drehen mit zwei Fingern, Tipp-Gesten für Undo/Redo, Funktion der Stift-Seitentaste, Stift-Kalibrierung, hell oder dunkel. Alles gilt sofort und bleibt gespeichert.
 - **Pinsel:** 21 Vorlagen (Stifte, Marker, Bleistifte, Kohle, Kreide, Airbrush, weiche und harte Pinsel, Aquarell, Tusche, Kalligraphie, Spritzer, Sprühdose, Verwischen), Auswahl mit Vorschau
@@ -113,6 +113,7 @@ Die Bilder der Galerie liegen im App-Speicher unter `files/pictures/`. Wird die 
 | `ProjectFile.kt` | Lesen und Schreiben von `.yfpaint`-Dateien |
 | `Guides.kt` | Perspektive- und Isometrie-Hilfslinien, Farbrad |
 | `Export.kt` | PSD lesen und schreiben, Ebenen als ZIP, Zeitraffer-Video |
+| `Motion.kt` | Feder-Kurve und Auf-/Zu-Animation von Menüs und Popovern |
 
 Wie es funktioniert:
 
