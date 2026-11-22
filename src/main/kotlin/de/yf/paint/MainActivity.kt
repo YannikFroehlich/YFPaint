@@ -55,6 +55,15 @@ private const val REQ_CAMERA = 4
 private const val REQ_REFERENCE = 5
 private const val REQ_PSD = 6
 private const val REQ_ZIP = 7
+private const val REQ_BACKUP = 8
+private const val REQ_RESTORE = 9
+// Gallery files that go into a backup, relative to the pictures folder. Restore accepts nothing else (no paths
+// outside the folder, no other files).
+private val BACKUP_NAME = Regex("""\d+(\.yfpaint|\.png|-frames/\d+\.jpg)""")
+// Largest single file a restore writes; anything bigger is not from YF Paint.
+private const val MAX_BACKUP_ENTRY = 1L shl 30
+
+private fun pictures(n: Int) = if (n == 1) "1 Bild" else "$n Bilder"
 // Gallery thumbnails and timelapse frames: long side in pixels.
 private const val THUMB_SIDE = 400
 private const val FRAME_SIDE = 1280
@@ -356,6 +365,20 @@ class MainActivity : Activity() {
                 },
                 "Foto aufnehmen (neue Ebene)…" to { takePhoto() },
                 "Exportieren…" to { exportMenu(anchor) },
+                "Galerie sichern (ZIP)…" to {
+                    val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.GERMANY).format(java.util.Date())
+                    startActivityForResult(
+                        Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
+                            .putExtra(Intent.EXTRA_TITLE, "YFPaint-Galerie-$date.zip"),
+                        REQ_BACKUP,
+                    )
+                },
+                "Galerie wiederherstellen…" to {
+                    startActivityForResult(
+                        Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
+                        REQ_RESTORE,
+                    )
+                },
             ))
         }
         refresh()
@@ -1340,7 +1363,7 @@ class MainActivity : Activity() {
             grid.addView(row)
         }
         dialog = AlertDialog.Builder(this)
-            .setTitle("Galerie (${ids.size} Bilder)")
+            .setTitle("Galerie (${pictures(ids.size)})")
             .setView(ScrollView(this).apply { addView(padded(grid)) })
             .setPositiveButton("Neues Bild…") { _, _ -> newPictureDialog() }
             .setNeutralButton("Öffnen…") { _, _ -> openDocument() }
@@ -1362,6 +1385,87 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Bild lässt sich nicht öffnen: ${it.message ?: it.javaClass.simpleName}", Toast.LENGTH_LONG).show()
                 }
             }
+        }
+    }
+
+    // The whole gallery (pictures, thumbnails, timelapse frames) as one ZIP. Runs on the save queue, after the
+    // current picture's save, so the backup has its latest state.
+    private fun backupGallery(uri: Uri) {
+        saveAutosave()
+        autosaveQueue.execute {
+            val message = try {
+                var n = 0
+                contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                    java.util.zip.ZipOutputStream(out.buffered()).use { zip ->
+                        // The files are PNG/JPEG/zip already; stronger compression only costs time.
+                        zip.setLevel(1)
+                        for (f in picturesDir.walkTopDown()) {
+                            val name = f.relativeTo(picturesDir).invariantSeparatorsPath
+                            if (!f.isFile || !BACKUP_NAME.matches(name)) continue
+                            if (name.endsWith(".yfpaint")) n++
+                            zip.putNextEntry(java.util.zip.ZipEntry(name))
+                            f.inputStream().use { it.copyTo(zip) }
+                            zip.closeEntry()
+                        }
+                    }
+                } ?: error("Datei nicht beschreibbar")
+                "Galerie gesichert: ${pictures(n)}"
+            } catch (e: Throwable) {
+                "Sichern fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}"
+            }
+            runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
+        }
+    }
+
+    // Adds the pictures of a backup ZIP to the gallery. Pictures that are already here (same id, e.g. the backup
+    // of this tablet) are skipped, so nothing in the gallery is overwritten. The ZIP is untrusted: only gallery
+    // file names are written, each through a temp file, each below MAX_BACKUP_ENTRY.
+    private fun restoreGallery(uri: Uri) {
+        autosaveQueue.execute {
+            val message = try {
+                val existing = picturesDir.list().orEmpty().map { it.takeWhile { c -> c.isDigit() } }.toSet()
+                var added = 0
+                var skipped = 0
+                contentResolver.openInputStream(uri)?.use { input ->
+                    java.util.zip.ZipInputStream(input.buffered()).use { zip ->
+                        for (e in generateSequence { zip.nextEntry }) {
+                            val name = e.name
+                            if (e.isDirectory || !BACKUP_NAME.matches(name)) continue
+                            val isPicture = name.endsWith(".yfpaint")
+                            if (name.takeWhile { it.isDigit() } in existing) {
+                                if (isPicture) skipped++
+                                continue
+                            }
+                            val target = File(picturesDir, name)
+                            target.parentFile?.mkdirs()
+                            val part = File(target.path + ".part")
+                            try {
+                                part.outputStream().use { out ->
+                                    val buf = ByteArray(1 shl 16)
+                                    var total = 0L
+                                    while (true) {
+                                        val r = zip.read(buf)
+                                        if (r < 0) break
+                                        total += r
+                                        require(total <= MAX_BACKUP_ENTRY) { "$name ist zu groß" }
+                                        out.write(buf, 0, r)
+                                    }
+                                }
+                            } catch (t: Throwable) {
+                                part.delete()
+                                throw t
+                            }
+                            part.renameTo(target)
+                            if (isPicture) added++
+                        }
+                    }
+                } ?: error("Datei nicht lesbar")
+                require(added + skipped > 0) { "keine YF-Paint-Galerie" }
+                "${pictures(added)} wiederhergestellt" + if (skipped > 0) ", ${pictures(skipped)} schon vorhanden" else ""
+            } catch (e: Throwable) {
+                "Wiederherstellen fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}"
+            }
+            runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
         }
     }
 
@@ -1459,6 +1563,8 @@ class MainActivity : Activity() {
                 }
             }
             REQ_IMPORT -> importImage(uri, "Import")
+            REQ_BACKUP -> backupGallery(uri)
+            REQ_RESTORE -> restoreGallery(uri)
             REQ_REFERENCE -> background("Referenzbild geöffnet", "Öffnen fehlgeschlagen") {
                 val b = decodeImage(uri, 2048, 2048)
                 refFile.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
