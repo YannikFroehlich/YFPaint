@@ -195,8 +195,12 @@ class MainActivity : Activity() {
             toolButton.text = paintView.tool.label
             symButton.text = paintView.symType?.let { if (it == SymType.RADIAL || it == SymType.KALEIDO) "${it.label} ${paintView.symN}" else it.label } ?: "Symmetrie"
             symButton.alpha = if (paintView.symType == null) 0.5f else 1f
-            selectButton.text = if (paintView.mode == PaintView.Mode.TRANSFORM) "Fertig" else "Auswahl"
-            selectButton.alpha = if (paintView.mode == PaintView.Mode.DRAW) 0.5f else 1f
+            selectButton.text = when (paintView.mode) {
+                PaintView.Mode.TRANSFORM -> "Transformieren ▾"
+                PaintView.Mode.SELECT -> "Auswahl: ${paintView.selTool.label}"
+                PaintView.Mode.DRAW -> "Auswahl"
+            }
+            selectButton.alpha = if (paintView.mode == PaintView.Mode.DRAW && paintView.selMask == null) 0.5f else 1f
             // Layers are created at first layout, after onCreate.
             layerButton.text = paintView.layers.getOrNull(paintView.active)?.name ?: "Ebene 1"
             refreshLayers()
@@ -239,8 +243,7 @@ class MainActivity : Activity() {
         }
         bar.addView(symButton)
 
-        // Auswahl: draw a lasso, then drag to move, two fingers to scale/rotate, "Fertig" to apply, Undo to cancel.
-        selectButton.setOnClickListener { paintView.toggleSelect(); refresh() }
+        selectButton.setOnClickListener { selectionMenu(selectButton) }
         bar.addView(selectButton)
 
         bar.addView(SeekBar(this).apply {
@@ -674,6 +677,68 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // Selection tools and what to do with a selection; while transforming: finish, flip, cancel.
+    private fun selectionMenu(anchor: View) {
+        val pv = paintView
+        if (pv.mode == PaintView.Mode.TRANSFORM) {
+            menu(anchor, listOf(
+                "Fertig" to { pv.commitSelection() },
+                "Horizontal spiegeln" to { pv.flipFloating(true) },
+                "Vertikal spiegeln" to { pv.flipFloating(false) },
+                "Abbrechen" to { pv.undo() },
+            ))
+            return
+        }
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        if (pv.mode == PaintView.Mode.SELECT) items += "Auswählen beenden" to { pv.cancelSelect() }
+        // Tools in their own menu, so the list fits on screen in landscape too.
+        items += "Auswählen…" to {
+            val tools = ArrayList<Pair<String, () -> Unit>>()
+            SelTool.entries.forEach { t -> tools += t.label to { pv.startSelect(t) } }
+            tools += "Verknüpfung: ${pv.selCombine.label}" to {
+                pv.selCombine = SelCombine.entries[(pv.selCombine.ordinal + 1) % SelCombine.entries.size]
+            }
+            tools += "Alles auswählen" to { pv.selectAll() }
+            menu(anchor, tools)
+        }
+        val sel = pv.selMask != null
+        if (sel) {
+            items += "Auswahl umkehren" to { pv.invertSelection() }
+            items += "Weiche Kante…" to { featherDialog() }
+            items += "Auswahl aufheben" to { pv.deselect() }
+            items += "Auswahl füllen" to { pv.fillSelection() }
+            items += "Auswahl leeren" to { pv.clear() }
+        }
+        val what = if (sel) "" else " (ganze Ebene)"
+        TransformKind.entries.forEach { k -> items += k.label + what to { pv.startTransform(k) } }
+        items += "Kopieren$what" to { pv.copySelection() }
+        items += "Ausschneiden$what" to { pv.cutSelection() }
+        if (pv.hasClipboard) items += "Einfügen (neue Ebene)" to { pv.paste() }
+        menu(anchor, items)
+    }
+
+    private fun featherDialog() {
+        val label = TextView(this)
+        val bar = SeekBar(this).apply {
+            min = 1
+            max = 100
+            progress = 10
+            onChange { label.text = "Radius: $it px" }
+        }
+        label.text = "Radius: 10 px"
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label)
+            addView(bar)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Weiche Kante")
+            .setView(padded(box))
+            .setPositiveButton("OK") { _, _ -> paintView.featherSelection(bar.progress.toFloat()) }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
     // Settings for fill, shapes and stroke smoothing.
     private fun toolOptions() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -688,9 +753,9 @@ class MainActivity : Activity() {
                 onChange { show(it / 100f); set(it / 100f) }
             })
         }
-        slider("Füllen: Toleranz", paintView.fillTolerance) { paintView.fillTolerance = it }
+        slider("Füllen, Zauberstab, Farbbereich: Toleranz", paintView.fillTolerance) { paintView.fillTolerance = it }
         box.addView(CheckBox(this).apply {
-            text = "Füllen: Bild als Ganzes (alle sichtbaren Ebenen)"
+            text = "Füllen, Zauberstab, Farbbereich: Bild als Ganzes (alle sichtbaren Ebenen)"
             isChecked = paintView.fillAll
             setOnCheckedChangeListener { _, on -> paintView.fillAll = on }
         })

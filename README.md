@@ -16,7 +16,9 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Ebenen:** beliebig viele, im Ebenen-Panel mit Vorschaubild. Deckkraft, 17 Mischmodi, Sichtbarkeit, Umbenennen, Duplizieren, Nach oben/unten, Mit unterer zusammenführen, Transparenz sperren, Schnittmaske
 - **Leinwand:** Größe beim neuen Bild wählbar (Bildschirm, Vorlagen bis 4K oder eigene Größe bis 16,7 Megapixel), Papierfarbe frei wählbar
 - **Ansicht:** zoomen (10 % bis 1600 %), verschieben und drehen mit zwei Fingern, waagerecht spiegeln
-- **Lasso-Auswahl:** verschieben, skalieren, drehen
+- **Auswahl:** Lasso, Rechteck, Ellipse, Polygon, Zauberstab, Farbbereich; neu, hinzufügen oder abziehen; alles auswählen, umkehren, weiche Kante, aufheben. Malen, Füllen, Verläufe und Leeren wirken nur innerhalb der Auswahl.
+- **Transformieren:** frei (verschieben, mit zwei Fingern skalieren und drehen), spiegeln, verzerren (vier Ecken, auch Perspektive), verformen (4 × 4 Gitter). Ohne Auswahl die ganze Ebene. Die Auswahl wandert mit.
+- **Kopieren, Ausschneiden, Einfügen:** Einfügen legt eine neue Ebene an derselben Stelle an.
 - **Farbwähler** (Farbton, Sättigung, Helligkeit) plus sechs Schnellfarben, Pipette
 - **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen). Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
 - **Gesten:** mit zwei Fingern tippen = Undo, mit drei Fingern tippen = Redo
@@ -39,7 +41,8 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Farbe aus dem Bild nehmen | „Pipette“ und dann ins Bild tippen, oder mit einem Finger lange drücken (sobald der Stift benutzt wurde) |
 | Ganze Leinwand zeigen | „Einpassen“ (setzt auch Drehung und Spiegeln zurück) |
 | Ansicht spiegeln | „Spiegeln“ |
-| Auswahl | „Auswahl“ → Lasso mit dem Stift ziehen → mit dem Stift verschieben, mit zwei Fingern skalieren/drehen → „Fertig“. Undo bricht ab. |
+| Auswahl | „Auswahl“ → „Auswählen…“ → Werkzeug wählen, mit dem Stift ziehen (Polygon: Ecken antippen, erste Ecke schließt; Zauberstab und Farbbereich: antippen). Die Auswahl ist blau getönt. Im selben Menü: umkehren, weiche Kante, aufheben, füllen, leeren, kopieren, ausschneiden, einfügen. |
+| Transformieren | „Auswahl“ → Transformieren, Verzerren oder Verformen. Mit dem Stift ziehen = verschieben, blaue Punkte ziehen = verzerren/verformen, zwei Finger = skalieren und drehen (nur Transformieren). Menü: Fertig, spiegeln, Abbrechen. Undo bricht ebenfalls ab. |
 | Ebenen | Ebenen-Button öffnet das Panel. Zeile antippen = Ebene wählen, „An/Aus“ = ein-/ausblenden, „⋯“ oder lange drücken = Optionen |
 | Speichern, öffnen | „Datei“: Neues Bild (Größe, Papierfarbe), Papierfarbe, Projekt speichern/öffnen, als PNG speichern (landet in `Bilder/YFPaint`) |
 
@@ -95,10 +98,12 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Gelöschte und zusammengeführte Ebenen bleiben im Speicher, solange sie im Undo-Verlauf stehen.
 - Den Front-Buffer mit niedriger Latenz nutzen nur deckende Pinsel ohne Körnung und ohne Verwischen. Verwischen, Körnung, Radierer und halbtransparente Pinsel (Marker, Aquarell) laufen über die normale Darstellung.
 - Bei glatten Pinseln (Abstand 0) wirken die Kopf-Einstellungen, Zufall und „Druck → Fluss“ nicht.
-- Verwischen ignoriert „Transparenz sperren“ und Symmetrie.
+- Verwischen ignoriert „Transparenz sperren“, Symmetrie und die Auswahl.
+- Auswahl-Änderungen selbst (neu, umkehren, weiche Kante) lassen sich nicht rückgängig machen, nur was damit am Bild passiert.
+- Transformieren wirkt nur auf die aktive Ebene, nicht auf mehrere gleichzeitig.
+- Die Zwischenablage ist app-intern, nicht die von Android.
 - Symmetrie, gefüllte Formen, Verläufe und Füllen laufen ohne den Front-Buffer.
 - Füllen rechnet auf dem ganzen Bild im Vordergrund. Bei 4096 × 4096 dauert das spürbar.
 - Jede Füllung behält ihre Maske für Undo im Speicher (ein Byte pro Pixel der gefüllten Fläche).
 - Kein Lineal und kein Polygon-Werkzeug. Gerade Linien gehen mit dem Werkzeug „Linie“ oder über die Form-Erkennung.
 - Ein Absturz verliert die Änderungen der letzten zwei Sekunden.
-- Die Ränder der Lasso-Auswahl sind beim Übernehmen hart.
