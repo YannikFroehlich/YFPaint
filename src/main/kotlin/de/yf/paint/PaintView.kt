@@ -44,6 +44,12 @@ private const val GRAB_PX = 48f
 // Screen distance the pen moves before a snapping stroke picks the guide line it follows.
 private const val SNAP_DECIDE_PX = 12f
 
+// What dragging one finger does. AUTO: draws until a pen was used, then nothing (palm rejection).
+enum class FingerDrag(val label: String) { AUTO("Automatisch"), DRAW("Zeichnen"), PAN("Verschieben"), NONE("Nichts") }
+
+// What the pen's side button does while drawing.
+enum class PenButton(val label: String) { ERASE("Radieren"), PICK("Farbe aufnehmen"), NONE("Nichts") }
+
 class PaintView(context: Context) : View(context) {
     // DRAW: paint with the current tool. SELECT: draw a selection. TRANSFORM: move/distort/warp floating pixels.
     // GUIDE: the pen drags the guide's vanishing points.
@@ -151,6 +157,12 @@ class PaintView(context: Context) : View(context) {
     var shapeFill = false
     // 0 = raw pen position, 1 = strongest smoothing (the line trails behind the pen).
     var smoothing = 0f
+    // Input settings (MainActivity.settings()).
+    var fingerDrag = FingerDrag.AUTO
+    var fingerPick = true   // finger long press picks a color, when the finger doesn't draw
+    var fingerRotate = true // two fingers also rotate the view (always rotate floating pixels)
+    var tapGestures = true  // two-finger tap = undo, three = redo
+    var penButton = PenButton.ERASE
     var symType: SymType? = null
         set(v) {
             field = v
@@ -253,7 +265,14 @@ class PaintView(context: Context) : View(context) {
     // Transform handle the pen holds; -1 = moving everything.
     private var dragHandle = -1
     private var pointerId = -1
+    // The running action (pointerId) comes from a pen, not a finger.
+    private var activePen = false
     private var stylusSeen = false
+    private val fingerDraws get() = fingerDrag == FingerDrag.DRAW || (fingerDrag == FingerDrag.AUTO && !stylusSeen)
+    // One-finger pan (FingerDrag.PAN): its pointer, -1 = none, and where it was.
+    private var panId = -1
+    private var panX = 0f
+    private var panY = 0f
     private var smoothP = 0f
     private var smoothV = 0f
     private var lastTilt = 0f
@@ -282,7 +301,7 @@ class PaintView(context: Context) : View(context) {
     private var tapFingers = 0
     private var tapMoved = false
     private val tapDown = HashMap<Int, PointF>()
-    // Finger long press picks a color (fingers don't draw once a pen was used).
+    // Finger long press picks a color (when fingers don't draw, see fingerPick).
     private val longPress = Runnable {
         pickAt(lastX, lastY)
         release()
@@ -424,7 +443,7 @@ class PaintView(context: Context) : View(context) {
         runCatching { predictor.record(e) }
         trackTap(e)
         // A pinch cancels a one-finger action that its first finger just started.
-        if (twoFingers(e) && !stylusSeen) release()
+        if (twoFingers(e) && !activePen) release()
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = e.actionIndex
@@ -436,21 +455,32 @@ class PaintView(context: Context) : View(context) {
                     pickAt(pt[0], pt[1])
                     return true
                 }
-                if (tool == MotionEvent.TOOL_TYPE_FINGER && stylusSeen && e.pointerCount == 1 && mode == Mode.DRAW) {
+                val oneFinger = tool == MotionEvent.TOOL_TYPE_FINGER && e.pointerCount == 1
+                if (oneFinger && !fingerDraws && fingerPick && mode == Mode.DRAW) {
                     toDoc(e.getX(i), e.getY(i))
                     lastX = pt[0]
                     lastY = pt[1]
                     postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
                 }
-                // Palm rejection: once a pen was used, fingers only navigate. Without a pen (emulator, phone) one finger acts.
-                if (pointerId != -1 || (tool == MotionEvent.TOOL_TYPE_FINGER && (stylusSeen || navIds != null))) return true
+                // Any further pointer (second finger, pen) ends a one-finger pan.
+                panId = if (oneFinger && fingerDrag == FingerDrag.PAN) e.getPointerId(i) else -1
+                panX = e.getX(i)
+                panY = e.getY(i)
+                // Palm rejection: fingers that don't draw only navigate. AUTO: one finger draws until a pen was used.
+                if (pointerId != -1 || (tool == MotionEvent.TOOL_TYPE_FINGER && (!fingerDraws || navIds != null))) return true
                 requestUnbufferedDispatch(e)
                 pointerId = e.getPointerId(i)
+                activePen = tool != MotionEvent.TOOL_TYPE_FINGER
                 toDoc(e.getX(i), e.getY(i))
                 when (mode) {
                     Mode.DRAW -> {
                         val sideButton = e.buttonState and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_SECONDARY) != 0
-                        val erase = eraser || sideButton || tool == MotionEvent.TOOL_TYPE_ERASER
+                        if (sideButton && penButton == PenButton.PICK) {
+                            pickAt(pt[0], pt[1])
+                            pointerId = -1
+                            return true
+                        }
+                        val erase = eraser || (sideButton && penButton == PenButton.ERASE) || tool == MotionEvent.TOOL_TYPE_ERASER
                         val layer = layers[active].also { it.visible = true }
                         // Editing the mask: everything below paints on the mask layer instead.
                         val l = if (editMask) layer.mask ?: layer else layer
@@ -497,6 +527,13 @@ class PaintView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_MOVE -> {
                 if (tapMoved) removeCallbacks(longPress)
+                val j = if (panId != -1 && e.pointerCount == 1) e.findPointerIndex(panId) else -1
+                if (j >= 0) {
+                    docToScreen.postTranslate(e.getX(j) - panX, e.getY(j) - panY)
+                    panX = e.getX(j)
+                    panY = e.getY(j)
+                    matrixChanged()
+                }
                 val i = e.findPointerIndex(pointerId)
                 if (i < 0) return true
                 when (mode) {
@@ -573,6 +610,7 @@ class PaintView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 removeCallbacks(longPress)
+                if (e.getPointerId(e.actionIndex) == panId) panId = -1
                 if (e.getPointerId(e.actionIndex) != pointerId) return true
                 removeCallbacks(holdToShape)
                 // FLAG_CANCELED: the system decided this pointer was a palm after all; release() drops the stroke.
@@ -599,6 +637,7 @@ class PaintView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPress)
+                panId = -1
                 release()
             }
         }
@@ -627,7 +666,7 @@ class PaintView(context: Context) : View(context) {
             tapDown[e.getPointerId(i)] = PointF(e.getX(i), e.getY(i))
             tapFingers = maxOf(tapFingers, e.pointerCount)
         }
-        if (e.actionMasked == MotionEvent.ACTION_UP && !tapMoved && e.eventTime - tapStart < TAP_MS) {
+        if (tapGestures && e.actionMasked == MotionEvent.ACTION_UP && !tapMoved && e.eventTime - tapStart < TAP_MS) {
             when (tapFingers) {
                 2 -> undo()
                 3 -> redo()
@@ -641,7 +680,7 @@ class PaintView(context: Context) : View(context) {
     // Blocked while a pen action runs, so a resting palm cannot move anything.
     private fun twoFingers(e: MotionEvent): Boolean {
         val f = (0 until e.pointerCount).filter { e.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER }
-        if (f.size < 2 || e.actionMasked == MotionEvent.ACTION_CANCEL || (stylusSeen && pointerId != -1)) {
+        if (f.size < 2 || e.actionMasked == MotionEvent.ACTION_CANCEL || (activePen && pointerId != -1)) {
             navIds = null
             return false
         }
@@ -671,7 +710,7 @@ class PaintView(context: Context) : View(context) {
                 val zoom = docToScreen.mapRadius(1f)
                 val s = (zoom * span / lastSpan).coerceIn(MIN_ZOOM, MAX_ZOOM) / zoom
                 t.postScale(s, s, fx, fy)
-                t.postRotate(rot, fx, fy)
+                if (fingerRotate) t.postRotate(rot, fx, fy)
                 docToScreen.postConcat(t)
                 matrixChanged()
             }
