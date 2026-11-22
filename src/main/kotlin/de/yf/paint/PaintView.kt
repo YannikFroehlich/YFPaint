@@ -15,12 +15,16 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import androidx.input.motionprediction.MotionEventPredictor
+import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.random.Random
 
-// Calibration knob: 1 = raw pressure, lower = less width jitter.
+// Calibration knobs: 1 = raw input, lower = less jitter.
 private const val PRESSURE_SMOOTHING = 0.4f
+private const val VELOCITY_SMOOTHING = 0.2f
+// Pen speed (screen px per ms) that counts as full speed for velocity dynamics.
+private const val VELOCITY_FULL = 4f
 private const val MIN_ZOOM = 0.1f
 private const val MAX_ZOOM = 16f
 // A finger tap (2 fingers = undo, 3 = redo) is shorter than this and does not move.
@@ -33,7 +37,8 @@ private const val MAX_CHECKPOINTS = 3
 class PaintView(context: Context) : View(context) {
     enum class Mode { DRAW, LASSO, TRANSFORM }
 
-    class Point(val x: Float, val y: Float, val p: Float)
+    // p = pressure, tilt = pen tilt (0 upright .. 1 flat), v = speed (0 .. 1 at VELOCITY_FULL), all 0..1.
+    class Point(val x: Float, val y: Float, val p: Float, val tilt: Float = 0f, val v: Float = 0f)
 
     // ponytail: one full-size bitmap per layer (~18 MB at screen size), no layer limit, no tiling.
     // base: pixels the layer started with (loaded, duplicated, merged); undo replays the layer's ops on top of it.
@@ -65,12 +70,14 @@ class PaintView(context: Context) : View(context) {
 
     // History entries. Undo replays all ops of a layer, so every op must render the same way every time.
     sealed class Op(val layer: Layer)
-    // seed: stamp rotation, identical on every replay. lockAlpha: the layer's lock at the time of the stroke.
+    // seed: stamp randomness, identical on every replay. lockAlpha and curves: as they were when the stroke was drawn.
     class Stroke(
         layer: Layer, val color: Int, val size: Float, val brush: Brush, val erase: Boolean,
-        val seed: Int = Random.nextInt(), val lockAlpha: Boolean = false,
+        val seed: Int = Random.nextInt(), val lockAlpha: Boolean = false, val curves: Curves = Curves(),
     ) : Op(layer) {
         val points = ArrayList<Point>()
+
+        fun emptyCopy() = Stroke(layer, color, size, brush, erase, seed, lockAlpha, curves)
     }
     class Clear(layer: Layer) : Op(layer)
     class Transform(layer: Layer, val path: Path, val matrix: Matrix) : Op(layer)
@@ -92,7 +99,8 @@ class PaintView(context: Context) : View(context) {
     var color = Color.BLACK
     var size = 12f
     var eraser = false
-    var brush = Brush.PEN
+    var brush = Brushes.presets[0]
+    var curves = Curves()
     // Next touch picks a color instead of drawing.
     var picking = false
     var paper = Color.WHITE
@@ -131,6 +139,13 @@ class PaintView(context: Context) : View(context) {
     private var pointerId = -1
     private var stylusSeen = false
     private var smoothP = 0f
+    private var smoothV = 0f
+    private var lastTilt = 0f
+    private var lastSX = 0f
+    private var lastSY = 0f
+    private var lastT = 0L
+    // Smudge strokes are drawn straight into their layer as they go, since they read its pixels. null = normal stroke.
+    private var direct: StrokeRenderer.Cursor? = null
     private var lastX = 0f
     private var lastY = 0f
     private var hovering = false
@@ -161,7 +176,6 @@ class PaintView(context: Context) : View(context) {
     private val strokeRenderer = StrokeRenderer()
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val layerPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val opPaint = Paint()
     private val maskPaint = Paint().apply { blendMode = BlendMode.DST_IN }
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
@@ -252,10 +266,18 @@ class PaintView(context: Context) : View(context) {
                         val sideButton = e.buttonState and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_SECONDARY) != 0
                         val erase = eraser || sideButton || tool == MotionEvent.TOOL_TYPE_ERASER
                         val l = layers[active].also { it.visible = true }
-                        val s = Stroke(l, color, size, brush, erase, lockAlpha = l.lockAlpha)
+                        val s = Stroke(l, color, size, brush, erase, lockAlpha = l.lockAlpha, curves = curves)
                         current = s
                         smoothP = e.getPressure(i)
-                        add(e.getX(i), e.getY(i), e.getPressure(i))
+                        smoothV = 0f
+                        lastSX = e.getX(i)
+                        lastSY = e.getY(i)
+                        lastT = e.eventTime
+                        add(e.getX(i), e.getY(i), e.getPressure(i), tiltOf(e, i, -1), e.eventTime)
+                        if (brush.smudge > 0f && !erase) {
+                            direct = StrokeRenderer.Cursor(s)
+                            drawDirect()
+                        }
                         wet?.takeIf { wetExact(s) }?.let {
                             it.begin(s, docToScreen, docRect)
                             wetActive = true
@@ -277,8 +299,11 @@ class PaintView(context: Context) : View(context) {
                 when (mode) {
                     // The pen samples faster than the display refreshes: use the batched points too.
                     Mode.DRAW -> {
-                        for (h in 0 until e.historySize) add(e.getHistoricalX(i, h), e.getHistoricalY(i, h), e.getHistoricalPressure(i, h))
-                        add(e.getX(i), e.getY(i), e.getPressure(i))
+                        for (h in 0 until e.historySize) {
+                            add(e.getHistoricalX(i, h), e.getHistoricalY(i, h), e.getHistoricalPressure(i, h), tiltOf(e, i, h), e.getHistoricalEventTime(h))
+                        }
+                        add(e.getX(i), e.getY(i), e.getPressure(i), tiltOf(e, i, -1), e.eventTime)
+                        drawDirect()
                         // The wet layer shows the stroke; redrawing this whole view per move is exactly the latency we skip.
                         if (wetActive) {
                             sendWet()
@@ -300,9 +325,8 @@ class PaintView(context: Context) : View(context) {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 removeCallbacks(longPress)
                 if (e.getPointerId(e.actionIndex) != pointerId) return true
-                // FLAG_CANCELED: the system decided this pointer was a palm after all.
-                if (e.flags and MotionEvent.FLAG_CANCELED != 0) current = null
-                current?.let { push(it) }
+                // FLAG_CANCELED: the system decided this pointer was a palm after all; release() drops the stroke.
+                if (e.flags and MotionEvent.FLAG_CANCELED == 0) current?.let { finishStroke(it) }
                 lasso?.let { closeLasso(it) }
                 release()
             }
@@ -596,7 +620,7 @@ class PaintView(context: Context) : View(context) {
             if (!l.clip) base = l
             val clipTo = base.takeIf { l.clip && it != null }
             if (!l.visible || clipTo?.visible == false) continue
-            val stroke = current?.takeIf { live && !wetActive && it.layer === l }
+            val stroke = current?.takeIf { live && !wetActive && direct == null && it.layer === l }
             val sel = selection?.takeIf { live && it.layer === l }
             layerPaint.alpha = (l.opacity * 255).toInt()
             layerPaint.blendMode = l.blend
@@ -653,7 +677,11 @@ class PaintView(context: Context) : View(context) {
         }
 
     // Also ends the wet stroke: a finished stroke was pushed into its layer before, so both show up in the same frame.
+    // A stroke still in `current` was not finished (palm, pinch, cancel); a smudge stroke is taken out of its layer again.
     private fun release() {
+        val c = current
+        if (direct != null && c != null) rebuild(c.layer)
+        direct = null
         current = null
         lasso = null
         pointerId = -1
@@ -677,21 +705,22 @@ class PaintView(context: Context) : View(context) {
         if (i >= 0) {
             for (h in 0 until ev.historySize) {
                 toDoc(ev.getHistoricalX(i, h), ev.getHistoricalY(i, h))
-                out.add(Point(pt[0], pt[1], smoothP))
+                out.add(Point(pt[0], pt[1], smoothP, lastTilt, smoothV))
             }
             toDoc(ev.getX(i), ev.getY(i))
-            out.add(Point(pt[0], pt[1], smoothP))
+            out.add(Point(pt[0], pt[1], smoothP, lastTilt, smoothV))
         }
         ev.recycle()
         return out
     }
 
     // The wet layer floats above everything, so it is only exact when nothing changes how the stroke looks
-    // in the finished picture: no eraser, no stroke or layer transparency, no blend mode, no locked
-    // transparency, no clipping, no visible layer above.
+    // in the finished picture: no eraser, no stroke or layer transparency, no grain, no smudge, no blend mode,
+    // no locked transparency, no clipping, no visible layer above.
     private fun wetExact(s: Stroke): Boolean {
         val above = layers.subList(layers.indexOf(s.layer) + 1, layers.size)
-        return !s.erase && !s.lockAlpha && s.brush.opacity == 1f && s.layer.opacity == 1f && !s.layer.clip &&
+        return !s.erase && !s.lockAlpha && s.brush.opacity == 1f && s.brush.grain == 0f && s.brush.smudge == 0f &&
+            s.layer.opacity == 1f && !s.layer.clip &&
             s.layer.blend == BlendMode.SRC_OVER && above.none { it.visible }
     }
 
@@ -715,10 +744,46 @@ class PaintView(context: Context) : View(context) {
         screenToDoc.mapPoints(pt)
     }
 
-    private fun add(x: Float, y: Float, p: Float) {
+    // x, y in screen coordinates; speed is measured on screen, so it feels the same at any zoom.
+    private fun add(x: Float, y: Float, p: Float, tilt: Float, t: Long) {
+        if (t > lastT) {
+            val speed = hypot(x - lastSX, y - lastSY) / (t - lastT) / VELOCITY_FULL
+            smoothV += (speed.coerceIn(0f, 1f) - smoothV) * VELOCITY_SMOOTHING
+            lastSX = x
+            lastSY = y
+            lastT = t
+        }
+        lastTilt = tilt
         toDoc(x, y)
         smoothP += (p - smoothP) * PRESSURE_SMOOTHING
-        current?.points?.add(Point(pt[0], pt[1], smoothP))
+        current?.points?.add(Point(pt[0], pt[1], smoothP, tilt, smoothV))
+    }
+
+    // Pen tilt as 0 (upright) .. 1 (flat). h = history index, -1 = current sample. Fingers report 0.
+    private fun tiltOf(e: MotionEvent, i: Int, h: Int): Float {
+        val rad = if (h < 0) e.getAxisValue(MotionEvent.AXIS_TILT, i) else e.getHistoricalAxisValue(MotionEvent.AXIS_TILT, i, h)
+        return (rad / (PI / 2).toFloat()).coerceIn(0f, 1f)
+    }
+
+    private fun drawDirect() {
+        val d = direct ?: return
+        strokeRenderer.drawMore(d.stroke.layer.canvas, d, complete = false)
+    }
+
+    private fun finishStroke(s: Stroke) {
+        val d = direct
+        if (d == null) {
+            push(s)
+        } else {
+            // Already in the layer up to the last point; draw the rest and record it.
+            strokeRenderer.drawMore(s.layer.canvas, d, complete = true)
+            history.add(s)
+            redoStack.clear()
+            checkpoint(s.layer)
+            invalidate()
+            onEdit()
+        }
+        current = null
     }
 
     private fun layerOps(l: Layer) = history.filter { it.layer === l && it !is Structure }
@@ -760,19 +825,7 @@ class PaintView(context: Context) : View(context) {
                 canvas.drawBitmap(lifted, op.matrix, bitmapPaint)
                 lifted.recycle()
             }
-            is Stroke -> {
-                // Stroke opacity (marker) is applied once to the finished stroke, so overlaps inside it don't darken.
-                // Locked transparency: the finished stroke is put on with SRC_ATOP, so it only lands on existing pixels.
-                val faded = op.brush.opacity < 1f && !op.erase
-                val atop = op.lockAlpha && !op.erase
-                if (faded || atop) {
-                    opPaint.alpha = if (faded) (op.brush.opacity * 255).toInt() else 255
-                    opPaint.blendMode = if (atop) BlendMode.SRC_ATOP else BlendMode.SRC_OVER
-                    canvas.saveLayer(docRect, opPaint)
-                }
-                strokeRenderer.draw(canvas, op)
-                if (faded || atop) canvas.restore()
-            }
+            is Stroke -> strokeRenderer.drawFinished(canvas, op)
             is Structure -> {}
         }
     }

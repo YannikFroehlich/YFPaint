@@ -18,6 +18,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -33,7 +34,10 @@ import android.widget.Toast
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
+import kotlin.math.ln
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import org.json.JSONArray
 
 private const val REQ_SAVE = 1
 private const val REQ_OPEN = 2
@@ -42,6 +46,7 @@ private const val AUTOSAVE_DELAY_MS = 2000L
 // Largest canvas: 8192 px per side (the file format's limit) and 16.7 MP (~67 MB per layer).
 private const val MAX_SIDE = 8192
 private const val MAX_PIXELS = 4096 * 4096
+private const val MAX_SIZE = 200
 
 private val COLORS = intArrayOf(
     Color.BLACK, 0xFFE53935.toInt(), 0xFF1E88E5.toInt(),
@@ -69,6 +74,41 @@ private val BLENDS = listOf(
 )
 
 private fun blendName(b: BlendMode) = BLENDS.firstOrNull { it.second == b }?.first ?: b.name
+
+// One slider in the brush editor.
+private class Param(val label: String, val min: Float, val max: Float, val get: (Brush) -> Float, val set: (Brush, Float) -> Brush)
+
+private val BRUSH_PARAMS = listOf(
+    "Kopf" to listOf(
+        Param("Härte (Form Rund)", 0f, 1f, { it.hardness }) { b, v -> b.copy(hardness = v) },
+        Param("Rundheit", 0.05f, 1f, { it.roundness }) { b, v -> b.copy(roundness = v) },
+        Param("Winkel °", 0f, 180f, { it.angle }) { b, v -> b.copy(angle = v) },
+        Param("Winkel-Zufall", 0f, 1f, { it.angleJitter }) { b, v -> b.copy(angleJitter = v) },
+    ),
+    "Strich" to listOf(
+        Param("Abstand (0 = glatte Linie, ohne Kopf-Einstellungen)", 0f, 1f, { it.spacing }) { b, v -> b.copy(spacing = v) },
+        Param("Streuung", 0f, 2f, { it.scatter }) { b, v -> b.copy(scatter = v) },
+        Param("Größe-Zufall", 0f, 1f, { it.sizeJitter }) { b, v -> b.copy(sizeJitter = v) },
+    ),
+    "Farbe" to listOf(
+        Param("Deckkraft", 0.05f, 1f, { it.opacity }) { b, v -> b.copy(opacity = v) },
+        Param("Fluss", 0.01f, 1f, { it.flow }) { b, v -> b.copy(flow = v) },
+        Param("Fluss-Zufall", 0f, 1f, { it.flowJitter }) { b, v -> b.copy(flowJitter = v) },
+        Param("Körnung", 0f, 1f, { it.grain }) { b, v -> b.copy(grain = v) },
+        Param("Verwischen (0 = malt Farbe)", 0f, 1f, { it.smudge }) { b, v -> b.copy(smudge = v) },
+    ),
+    "Dynamik" to listOf(
+        Param("Druck → Größe", 0f, 1f, { it.pressureSize }) { b, v -> b.copy(pressureSize = v) },
+        Param("Mindestgröße", 0f, 1f, { it.minSize }) { b, v -> b.copy(minSize = v) },
+        Param("Druck → Fluss", 0f, 1f, { it.pressureFlow }) { b, v -> b.copy(pressureFlow = v) },
+        Param("Neigung → Größe", 0f, 3f, { it.tiltSize }) { b, v -> b.copy(tiltSize = v) },
+        Param("Tempo → Größe (links dünner, rechts breiter)", -1f, 1f, { it.velocitySize }) { b, v -> b.copy(velocitySize = v) },
+    ),
+)
+
+// Curve slider 0..100 <-> gamma 1/3..3, 50 = linear.
+private fun gammaOf(progress: Int) = 3f.pow((progress - 50) / 50f)
+private fun progressOf(gamma: Float) = (50 + 50 * ln(gamma) / ln(3f)).roundToInt().coerceIn(0, 100)
 
 private fun SeekBar.onChange(f: (Int) -> Unit) = setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
     override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) = f(p)
@@ -98,9 +138,13 @@ class MainActivity : Activity() {
         paintView = PaintView(this)
         dp = resources.displayMetrics.density
         // Last used tools; the eraser always starts off.
+        loadCustomBrushes()
         paintView.color = prefs.getInt("color", paintView.color)
-        paintView.size = prefs.getFloat("size", paintView.size).coerceIn(1f, 100f)
-        paintView.brush = Brush.entries.find { it.name == prefs.getString("brush", null) } ?: paintView.brush
+        paintView.size = prefs.getFloat("size", paintView.size).coerceIn(1f, MAX_SIZE.toFloat())
+        paintView.brush = (Brushes.presets + customBrushes).find { it.name == prefs.getString("brush", null) } ?: paintView.brush
+        paintView.curves = Curves(
+            prefs.getFloat("curvePressure", 1f), prefs.getFloat("curveTilt", 1f), prefs.getFloat("curveVelocity", 1f),
+        )
         val bar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
@@ -141,7 +185,7 @@ class MainActivity : Activity() {
             swatches.forEachIndexed { i, v -> v.alpha = if (!paintView.eraser && COLORS[i] == paintView.color) 1f else 0.3f }
             eraserButton.alpha = if (paintView.eraser) 1f else 0.5f
             pipetteButton.alpha = if (paintView.picking) 1f else 0.5f
-            brushButton.text = paintView.brush.label
+            brushButton.text = paintView.brush.name
             selectButton.text = if (paintView.mode == PaintView.Mode.TRANSFORM) "Fertig" else "Auswahl"
             selectButton.alpha = if (paintView.mode == PaintView.Mode.DRAW) 0.5f else 1f
             // Layers are created at first layout, after onCreate.
@@ -169,7 +213,7 @@ class MainActivity : Activity() {
         pipetteButton.setOnClickListener { paintView.picking = !paintView.picking; refresh() }
         bar.addView(pipetteButton)
 
-        brushButton.setOnClickListener { menu(brushButton, Brush.entries.map { b -> b.label to { paintView.brush = b } }) }
+        brushButton.setOnClickListener { brushPicker() }
         bar.addView(brushButton)
 
         // Auswahl: draw a lasso, then drag to move, two fingers to scale/rotate, "Fertig" to apply, Undo to cancel.
@@ -178,7 +222,7 @@ class MainActivity : Activity() {
 
         bar.addView(SeekBar(this).apply {
             min = 1
-            max = 100
+            max = MAX_SIZE
             progress = paintView.size.toInt()
             onChange { paintView.size = it.toFloat() }
         }, LinearLayout.LayoutParams((160 * dp).toInt(), WRAP_CONTENT))
@@ -434,6 +478,179 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private val customBrushes = ArrayList<Brush>()
+
+    private fun loadCustomBrushes() {
+        runCatching {
+            val arr = JSONArray(prefs.getString("brushes", "[]"))
+            for (i in 0 until arr.length()) customBrushes += Brush.fromJson(arr.getJSONObject(i))
+        }.onFailure { Log.w("YFPaint", "custom brushes unreadable", it) }
+    }
+
+    private fun storeCustomBrushes() =
+        prefs.edit().putString("brushes", JSONArray(customBrushes.map { it.toJson() }).toString()).apply()
+
+    // Brush list with a sample stroke each. Tap = use it.
+    private fun brushPicker() {
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val pw = (220 * dp).toInt()
+        val ph = (44 * dp).toInt()
+        lateinit var dialog: AlertDialog
+        for (b in Brushes.presets + customBrushes) {
+            list.addView(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((16 * dp).toInt(), (2 * dp).toInt(), (16 * dp).toInt(), (2 * dp).toInt())
+                if (b == paintView.brush) setBackgroundColor(0xFFCFE3FF.toInt())
+                addView(ImageView(this@MainActivity).apply {
+                    setImageBitmap(brushPreview(b, paintView.curves, pw, ph, Color.BLACK))
+                }, LinearLayout.LayoutParams(pw, ph))
+                addView(TextView(this@MainActivity).apply {
+                    text = if (b.custom) "${b.name} (eigen)" else b.name
+                    setPadding((12 * dp).toInt(), 0, 0, 0)
+                })
+                setOnClickListener {
+                    paintView.brush = b
+                    paintView.eraser = false
+                    paintView.onChange()
+                    dialog.dismiss()
+                }
+            })
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Pinsel")
+            .setView(ScrollView(this).apply { addView(list) })
+            .setPositiveButton("Bearbeiten…") { _, _ -> brushEditor(paintView.brush) }
+            .setNeutralButton("Stift-Kalibrierung…") { _, _ -> calibration() }
+            .setNegativeButton("Schließen", null)
+            .show()
+    }
+
+    // Editing a built-in brush saves a new own brush; editing an own brush overwrites it.
+    private fun brushEditor(original: Brush) {
+        var edited = original
+        val pw = (300 * dp).toInt()
+        val ph = (64 * dp).toInt()
+        val preview = ImageView(this)
+        fun update() = preview.setImageBitmap(brushPreview(edited, paintView.curves, pw, ph, Color.BLACK))
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val nameIn = EditText(this).apply {
+            setText(original.name)
+            setSingleLine()
+            hint = "Name"
+        }
+        box.addView(nameIn)
+        box.addView(preview, LinearLayout.LayoutParams(pw, ph))
+        fun header(t: String) = TextView(this).apply {
+            text = t
+            textSize = 18f
+            setPadding(0, (16 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+
+        box.addView(header("Form"))
+        val tipButtons = ArrayList<Button>()
+        fun refreshTips() = tipButtons.forEachIndexed { i, b -> b.alpha = if (Tip.entries[i] == edited.tip) 1f else 0.4f }
+        box.addView(LinearLayout(this).apply {
+            Tip.entries.forEach { t ->
+                val b = Button(this@MainActivity).apply {
+                    text = t.label
+                    minWidth = 0
+                    setOnClickListener { edited = edited.copy(tip = t); refreshTips(); update() }
+                }
+                tipButtons += b
+                addView(b)
+            }
+        })
+        refreshTips()
+        box.addView(CheckBox(this).apply {
+            text = "Winkel folgt der Strichrichtung"
+            isChecked = edited.followStroke
+            setOnCheckedChangeListener { _, on -> edited = edited.copy(followStroke = on); update() }
+        })
+
+        for ((section, params) in BRUSH_PARAMS) {
+            box.addView(header(section))
+            for (p in params) {
+                val label = TextView(this)
+                fun show() { label.text = "${p.label}: ${"%.2f".format(p.get(edited))}" }
+                show()
+                box.addView(label)
+                box.addView(SeekBar(this).apply {
+                    max = 100
+                    progress = ((p.get(edited) - p.min) / (p.max - p.min) * 100).roundToInt()
+                    onChange {
+                        edited = p.set(edited, p.min + (p.max - p.min) * it / 100f)
+                        show()
+                        update()
+                    }
+                })
+            }
+        }
+        update()
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(if (original.custom) "Pinsel bearbeiten" else "Neuer Pinsel aus „${original.name}“")
+            .setView(ScrollView(this).apply { addView(padded(box)) })
+            .setPositiveButton("Speichern") { _, _ ->
+                val name = uniqueBrushName(nameIn.text.toString().trim().ifEmpty { "Eigener Pinsel" }, original.takeIf { it.custom })
+                val saved = edited.copy(name = name, custom = true)
+                val i = customBrushes.indexOf(original)
+                if (original.custom && i >= 0) customBrushes[i] = saved else customBrushes += saved
+                storeCustomBrushes()
+                paintView.brush = saved
+                paintView.eraser = false
+                paintView.onChange()
+            }
+            .setNegativeButton("Abbrechen", null)
+        if (original.custom) builder.setNeutralButton("Löschen") { _, _ ->
+            customBrushes.remove(original)
+            storeCustomBrushes()
+            if (paintView.brush == original) paintView.brush = Brushes.presets[0]
+            paintView.onChange()
+        }
+        builder.show()
+    }
+
+    private fun uniqueBrushName(name: String, except: Brush?): String {
+        val taken = (Brushes.presets + customBrushes).filter { it !== except }.map { it.name }.toSet()
+        if (name !in taken) return name
+        var n = 2
+        while ("$name $n" in taken) n++
+        return "$name $n"
+    }
+
+    // Pen response curves for all brushes: pressure, tilt and speed.
+    private fun calibration() {
+        var cv = paintView.curves
+        val pw = (300 * dp).toInt()
+        val ph = (64 * dp).toInt()
+        val preview = ImageView(this)
+        fun update() = preview.setImageBitmap(brushPreview(paintView.brush, cv, pw, ph, Color.BLACK))
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(TextView(this).apply {
+            text = "Mitte = gleichmäßig. Links: reagiert schon bei wenig Druck, Neigung oder Tempo. Rechts: erst bei viel."
+        })
+        box.addView(preview, LinearLayout.LayoutParams(pw, ph))
+        listOf<Triple<String, (Curves) -> Float, (Curves, Float) -> Curves>>(
+            Triple("Druck", { it.pressure }, { c, g -> c.copy(pressure = g) }),
+            Triple("Neigung", { it.tilt }, { c, g -> c.copy(tilt = g) }),
+            Triple("Tempo", { it.velocity }, { c, g -> c.copy(velocity = g) }),
+        ).forEach { (label, get, set) ->
+            box.addView(TextView(this).apply { text = label; setPadding(0, (12 * dp).toInt(), 0, 0) })
+            box.addView(SeekBar(this).apply {
+                max = 100
+                progress = progressOf(get(cv))
+                onChange { cv = set(cv, gammaOf(it)); update() }
+            })
+        }
+        update()
+        AlertDialog.Builder(this)
+            .setTitle("Stift-Kalibrierung")
+            .setView(padded(box))
+            .setPositiveButton("OK") { _, _ -> paintView.curves = cv }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
     private fun padded(v: View) = FrameLayout(this).apply {
         setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), 0)
         addView(v)
@@ -446,6 +663,9 @@ class MainActivity : Activity() {
             .putInt("color", paintView.color)
             .putFloat("size", paintView.size)
             .putString("brush", paintView.brush.name)
+            .putFloat("curvePressure", paintView.curves.pressure)
+            .putFloat("curveTilt", paintView.curves.tilt)
+            .putFloat("curveVelocity", paintView.curves.velocity)
             .apply()
         paintView.removeCallbacks(autosaveSoon)
         saveAutosave()

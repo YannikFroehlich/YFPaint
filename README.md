@@ -6,7 +6,9 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 ## Funktionen
 
 - **S Pen:** Strichbreite folgt dem Druck, Seitentaste radiert, Hover zeigt Pinselgröße und Farbe, Handballen werden ignoriert
-- **Pinsel:** Stift, Marker (halbtransparent), Bleistift (körnig), Airbrush (weich)
+- **Pinsel:** 21 Vorlagen (Stifte, Marker, Bleistifte, Kohle, Kreide, Airbrush, weiche und harte Pinsel, Aquarell, Tusche, Kalligraphie, Spritzer, Sprühdose, Verwischen), Auswahl mit Vorschau
+- **Pinsel-Editor:** Form (rund, körnig, Kreide, Spritzer), Härte, Rundheit, Winkel (auch der Strichrichtung folgend), Abstand, Streuung, Zufall für Größe, Winkel und Fluss, Deckkraft, Fluss, Papierkörnung, Verwischen, Dynamik über Druck, Neigung und Tempo. Eigene Pinsel werden gespeichert.
+- **Stift-Kalibrierung:** Kurven für Druck, Neigung und Tempo, gelten für alle Pinsel
 - **Ebenen:** beliebig viele, im Ebenen-Panel mit Vorschaubild. Deckkraft, 17 Mischmodi, Sichtbarkeit, Umbenennen, Duplizieren, Nach oben/unten, Mit unterer zusammenführen, Transparenz sperren, Schnittmaske
 - **Leinwand:** Größe beim neuen Bild wählbar (Bildschirm, Vorlagen bis 4K oder eigene Größe bis 16,7 Megapixel), Papierfarbe frei wählbar
 - **Ansicht:** zoomen (10 % bis 1600 %), verschieben und drehen mit zwei Fingern, waagerecht spiegeln
@@ -25,6 +27,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 |---|---|
 | Malen | S Pen. Ohne Stift (Emulator, Handy) malt ein Finger. |
 | Radieren | Seitentaste gedrückt halten oder „Radierer“ antippen |
+| Pinsel wählen, bearbeiten | Pinsel-Button (zeigt den Namen des aktuellen Pinsels): Pinsel antippen, „Bearbeiten…“ für den aktuellen, „Stift-Kalibrierung…“. Eine Vorlage bearbeiten speichert einen neuen eigenen Pinsel. Eigene Pinsel lassen sich überschreiben und löschen. |
 | Zoomen, verschieben, drehen | Zwei Finger. Sobald der Stift einmal benutzt wurde, malen Finger nicht mehr. |
 | Undo, Redo | Mit zwei bzw. drei Fingern kurz tippen, oder die Buttons |
 | Farbe aus dem Bild nehmen | „Pipette“ und dann ins Bild tippen, oder mit einem Finger lange drücken (sobald der Stift benutzt wurde) |
@@ -67,7 +70,7 @@ Wie es funktioniert:
 - **Der laufende Strich** wird von `WetLayer` über `LowLatencyCanvasView` (androidx.graphics) direkt in den Front-Buffer gezeichnet und ist damit beim nächsten Display-Refresh sichtbar. Am Strich-Ende landet er in der Ebene, und der Front-Buffer wird im selben Frame geleert.
 - **Die Vorhersage** (androidx.input.motionprediction) zeichnet ein kurzes Stück voraus. Im nächsten Frame wird dieses Stück weggewischt und die echte Tinte darunter pixelgenau neu gezeichnet.
 - **Der schnelle Weg** wird nur genommen, wenn er exakt aussieht. Radierer, Marker, Ebenen mit Deckkraft oder Mischmodus und Ebenen unter einer sichtbaren Ebene laufen über die normale Darstellung.
-- **Pinselgefühl einstellen:** `MIN_WIDTH` und `PRESSURE_GAMMA` in `Brush.kt`, `PRESSURE_SMOOTHING` in `PaintView.kt`.
+- **Pinselgefühl einstellen:** pro Pinsel im Pinsel-Editor, für alle Pinsel in der Stift-Kalibrierung. Im Code: `PRESSURE_SMOOTHING`, `VELOCITY_SMOOTHING` und `VELOCITY_FULL` in `PaintView.kt`.
 
 ## Dateiformat `.yfpaint`
 
@@ -84,5 +87,8 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Jede Ebene belegt Breite × Höhe × 4 Byte (18 MB bei Bildschirmgröße, 67 MB bei 4096 × 4096), eine Obergrenze für die Ebenen-Anzahl gibt es nicht.
 - Undo spielt höchstens 25 Operationen pro Ebene neu ab, dafür hält jede Ebene bis zu drei Zwischenstände im Speicher. Weiter zurück wird es langsamer.
 - Gelöschte und zusammengeführte Ebenen bleiben im Speicher, solange sie im Undo-Verlauf stehen.
+- Den Front-Buffer mit niedriger Latenz nutzen nur deckende Pinsel ohne Körnung und ohne Verwischen. Verwischen, Körnung, Radierer und halbtransparente Pinsel (Marker, Aquarell) laufen über die normale Darstellung.
+- Bei glatten Pinseln (Abstand 0) wirken die Kopf-Einstellungen, Zufall und „Druck → Fluss“ nicht.
+- Verwischen ignoriert „Transparenz sperren“.
 - Ein Absturz verliert die Änderungen der letzten zwei Sekunden.
 - Die Ränder der Lasso-Auswahl sind beim Übernehmen hart.

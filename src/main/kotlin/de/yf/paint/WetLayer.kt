@@ -75,7 +75,7 @@ class WetLayer(context: Context) {
         // Prediction: continue from the last real point(s) as if the stroke ended at the predicted point.
         if (prediction.isNotEmpty()) {
             val start = maxOf(c.next - 1, 0)
-            val tail = PaintView.Stroke(s.layer, s.color, s.size, s.brush, s.erase, s.seed)
+            val tail = s.emptyCopy()
             tail.points.addAll(s.points.subList(start, s.points.size))
             tail.points.addAll(prediction)
             val tc = StrokeRenderer.Cursor(tail)
@@ -98,7 +98,7 @@ class WetLayer(context: Context) {
 
     // UI thread. The render thread gets its own copy of the stroke, the points are immutable and shared.
     fun begin(s: PaintView.Stroke, toScreen: Matrix, rect: RectF) {
-        val copy = PaintView.Stroke(s.layer, s.color, s.size, s.brush, s.erase, s.seed)
+        val copy = s.emptyCopy()
         val m = Matrix(toScreen)
         val r = RectF(rect)
         view.execute {
