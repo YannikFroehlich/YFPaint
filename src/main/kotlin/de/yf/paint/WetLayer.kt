@@ -11,7 +11,7 @@ import androidx.graphics.lowlatency.LowLatencyCanvasView
 
 // Draws the stroke in progress into a front-buffered layer above the canvas. Front-buffered pixels
 // reach the display on its next refresh instead of waiting 2–3 frames in the normal render queue.
-// When the stroke ends, PaintView draws it into its layer and this layer is cleared in the same frame.
+// When the stroke ends, PaintView draws it into its layer; this layer moves off screen in that same frame (end()).
 //
 // On top of the real ink it draws a short predicted tail. The front buffer keeps whatever was drawn,
 // so each frame first wipes last frame's prediction (a pixel-aligned rect) and redraws the real ink
@@ -33,6 +33,7 @@ class WetLayer(context: Context) {
     // The renderer merges queued requests into one frame but still calls draw once per request.
     // Everything handed over before the frame is already applied, so only the first call has work to do.
     private var dirty = false
+    private var stale = false // UI thread: the last stroke's ink is still in the (off screen) buffer
 
     init {
         view.setRenderCallback(object : LowLatencyCanvasView.Callback {
@@ -101,6 +102,13 @@ class WetLayer(context: Context) {
         val copy = s.emptyCopy()
         val m = Matrix(toScreen)
         val r = RectF(rect)
+        // Wipe the last stroke while the overlay is still off screen (see end()), then bring it back.
+        if (stale) {
+            stale = false
+            view.clear()
+        }
+        view.translationX = 0f
+        view.translationY = 0f
         view.execute {
             cursor = StrokeRenderer.Cursor(copy)
             prediction.clear()
@@ -123,12 +131,19 @@ class WetLayer(context: Context) {
         view.renderFrontBufferedLayer()
     }
 
+    // UI thread. Clearing the front buffer shows on the display at once, but the finished stroke in
+    // PaintView's layer only after the normal render queue (several frames with a big texture upload),
+    // so clearing here made the whole stroke blink out. Instead the overlay is moved off screen: a View
+    // property, so it changes in the same frame that shows the stroke in the layer, however late that is.
+    // The SurfaceView inside follows its parent's position in sync. The ink is wiped at the next begin().
     fun end() {
         view.execute {
             cursor = null
             prediction.clear()
             predScreen.setEmpty()
         }
-        view.clear()
+        view.translationX = view.width.toFloat()
+        view.translationY = view.height.toFloat()
+        stale = true
     }
 }
