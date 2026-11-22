@@ -31,9 +31,9 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Text:** mehrzeilig, Größe, fünf Schriften, fett; landet als neue Ebene und lässt sich gleich verschieben, drehen und skalieren
 - **Bilder importieren** aus der Galerie oder direkt von der Kamera, als neue Ebene
 - **Referenzbild:** ein Bild schwebt über der Leinwand, lässt sich verschieben und mit zwei Fingern skalieren; antippen nimmt die Farbe daraus
-- **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen). Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
+- **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen), Filter, Masken hinzufügen/löschen/anwenden und Einstellungsebenen bearbeiten. Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
 - **Gesten:** mit zwei Fingern tippen = Undo, mit drei Fingern tippen = Redo
-- **Galerie:** beliebig viele Bilder mit Vorschau. Öffnen, neu anlegen, duplizieren, löschen. Jedes Bild wird automatisch gespeichert.
+- **Galerie:** beliebig viele Bilder mit Vorschau und Namen. Öffnen, neu anlegen, umbenennen, duplizieren, löschen. Geöffnete Dateien heißen wie die Datei. Jedes Bild wird automatisch gespeichert.
 - **Export:** PNG, JPEG, WebP (in `Bilder/YFPaint`), PSD mit Ebenen, alle Ebenen als PNGs in einer ZIP, Projekt als `.yfpaint`
 - **Öffnen:** `.yfpaint` und `.psd` (8 Bit RGB, mit Ebenen), jeweils als neues Bild in der Galerie
 - **Zeitraffer:** jedes Bild nimmt beim Malen kleine Einzelbilder auf; Export als MP4-Video (in `Filme/YFPaint`)
@@ -67,7 +67,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Auswahl | „Auswahl“ → „Auswählen…“ → Werkzeug wählen, mit dem Stift ziehen (Polygon: Ecken antippen, erste Ecke schließt; Zauberstab und Farbbereich: antippen). Die Auswahl ist blau getönt. Im selben Menü: umkehren, weiche Kante, aufheben, füllen, leeren, kopieren, ausschneiden, einfügen. |
 | Transformieren | „Auswahl“ → Transformieren, Verzerren oder Verformen. Mit dem Stift ziehen = verschieben, blaue Punkte ziehen = verzerren/verformen, zwei Finger = skalieren und drehen (nur Transformieren). Menü: Fertig, spiegeln, Abbrechen. Undo bricht ebenfalls ab. |
 | Ebenen | Ebenen-Button öffnet das Panel. Zeile antippen = Ebene wählen, „An/Aus“ = ein-/ausblenden, „⋯“ oder lange drücken = Optionen |
-| Galerie | „Galerie“: Bild antippen = öffnen, lange drücken = duplizieren oder löschen. „Neues Bild…“ und „Öffnen…“ im selben Dialog. Das aktuelle Bild ist blau hinterlegt und lässt sich nicht löschen. |
+| Galerie | „Galerie“: Bild antippen = öffnen, lange drücken = umbenennen, duplizieren oder löschen. „Neues Bild…“ und „Öffnen…“ im selben Dialog. Das aktuelle Bild ist blau hinterlegt und lässt sich nicht löschen. |
 | Speichern, öffnen, exportieren | „Datei“: Neues Bild (Größe, Papierfarbe), Öffnen (`.yfpaint`, `.psd`), Papierfarbe, Bild importieren, Foto aufnehmen, „Exportieren…“ (PNG, JPEG, WebP, PSD, Ebenen als ZIP, Projekt, Zeitraffer-Video), „Galerie sichern (ZIP)…“, „Galerie wiederherstellen…“ |
 
 ## Bauen und installieren
@@ -133,9 +133,8 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Auswahl-Änderungen selbst (neu, umkehren, weiche Kante) lassen sich nicht rückgängig machen, nur was damit am Bild passiert.
 - Transformieren wirkt nur auf die aktive Ebene, nicht auf mehrere gleichzeitig.
 - Die Zwischenablage ist app-intern, nicht die von Android.
-- Filter rechnen im Vordergrund auf dem ganzen Bild. Bei großen Leinwänden und großen Radien dauert das einige Sekunden.
+- Filter rechnen beim Anwenden im Hintergrund (mit „Wird berechnet…“), beim Rückgängig machen späterer Schritte aber im Vordergrund. Bei großen Leinwänden und großen Radien kann Undo dann kurz hängen.
 - Zuschneiden und Größe ändern beginnen einen neuen Undo-Verlauf.
-- Maske hinzufügen und löschen sowie Einstellungen von Einstellungsebenen ändern lassen sich nicht rückgängig machen. „Maske anwenden“ schon.
 - Einstellungsebenen ignorieren Deckkraft und Mischmodus. Tonwerte, Kurven und Filter gibt es nicht als Einstellungsebene, nur direkt auf einer Ebene.
 - Verflüssigen ignoriert die Auswahl.
 - Symmetrie, gefüllte Formen, Verläufe und Füllen laufen ohne den Front-Buffer.
@@ -148,7 +147,6 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Wird die App beendet, während die Kamera offen ist, geht das Foto nicht ins Bild (es liegt aber in `Bilder/YFPaint`).
 - Zuschneiden und Größe ändern verschieben die Hilfslinien nicht mit.
 - Ein Absturz verliert die Änderungen der letzten zwei Sekunden.
-- PSD-Export schreibt unkomprimiert: etwa Breite × Höhe × 4 Byte pro Ebene (bei Bildschirmgröße 18 MB pro Ebene). Ebenenmasken werden dabei in die Pixel eingerechnet, Einstellungsebenen fehlen.
+- PSD-Export: Ebenenmasken werden in die Pixel eingerechnet, Einstellungsebenen fehlen. Komprimiert wird wie bei Photoshop (RLE): Zeichnungen werden klein, Fotos bleiben groß.
 - PSD-Import: nur 8 Bit RGB, keine PSB. Gruppen werden aufgelöst, Masken, Effekte und Einstellungsebenen ignoriert, Textebenen kommen als Pixel.
 - Der Zeitraffer nimmt ein Bild pro Änderung auf (nach kurzer Pause), höchstens 1280 px groß, als JPEG. Lange Bilder sammeln viele Einzelbilder (rund 50–100 KB pro Strich). Er beginnt mit dem Öffnen oder Anlegen in der App, nicht mit dem ursprünglichen Bild.
-- Bilder in der Galerie haben keine Namen, nur das Datum der letzten Änderung.

@@ -59,7 +59,7 @@ private const val REQ_BACKUP = 8
 private const val REQ_RESTORE = 9
 // Gallery files that go into a backup, relative to the pictures folder. Restore accepts nothing else (no paths
 // outside the folder, no other files).
-private val BACKUP_NAME = Regex("""\d+(\.yfpaint|\.png|-frames/\d+\.jpg)""")
+private val BACKUP_NAME = Regex("""\d+(\.yfpaint|\.png|\.name|-frames/\d+\.jpg)""")
 // Largest single file a restore writes; anything bigger is not from YF Paint.
 private const val MAX_BACKUP_ENTRY = 1L shl 30
 
@@ -158,6 +158,12 @@ class MainActivity : Activity() {
     private var currentId = ""
     private fun pictureFile(id: String) = File(picturesDir, "$id.yfpaint")
     private fun thumbFile(id: String) = File(picturesDir, "$id.png")
+    // A picture's name, if it has one: a small text file next to it, so renaming never rewrites the picture.
+    private fun nameFile(id: String) = File(picturesDir, "$id.name")
+    private fun nameOf(id: String) = runCatching { nameFile(id).readText().trim().take(100) }.getOrNull()?.ifEmpty { null }
+    private fun setName(id: String, name: String?) {
+        if (name.isNullOrBlank()) nameFile(id).delete() else nameFile(id).writeText(name.trim().take(100))
+    }
     private fun framesDir(id: String) = File(picturesDir, "$id-frames")
     private fun newId() = System.currentTimeMillis().toString()
     private fun setCurrent(id: String) {
@@ -864,7 +870,7 @@ class MainActivity : Activity() {
         val pv = paintView
         val items = ArrayList<Pair<String, () -> Unit>>()
         for (k in FilterKind.entries) items += (k.label + if (k.params.isEmpty()) "" else "…") to {
-            if (k.params.isEmpty()) pv.applyFilter(k, FloatArray(0)) else filterDialog(k, whole = false, start = k.defaults()) { pv.applyFilter(k, it) }
+            if (k.params.isEmpty()) runFilter(k, FloatArray(0)) else filterDialog(k, whole = false, start = k.defaults()) { runFilter(k, it) }
         }
         items += "Einstellungsebene…" to {
             menu(anchor, FilterKind.entries.filter { it.matrix }.map { k ->
@@ -879,6 +885,29 @@ class MainActivity : Activity() {
         }
         items += "Größe ändern…" to { resizeDialog() }
         menu(anchor, items)
+    }
+
+    // A filter on the whole layer can take seconds: it runs in the background behind a modal "please wait" dialog,
+    // which also keeps the pen and fingers off the picture until it is done.
+    private fun runFilter(kind: FilterKind, params: FloatArray) {
+        val wait = AlertDialog.Builder(this)
+            .setTitle(kind.label)
+            .setView(padded(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, (16 * dp).toInt())
+                addView(android.widget.ProgressBar(this@MainActivity))
+                addView(TextView(this@MainActivity).apply {
+                    text = "Wird berechnet…"
+                    setPadding((16 * dp).toInt(), 0, 0, 0)
+                })
+            }))
+            .setCancelable(false)
+            .show()
+        paintView.applyFilter(kind, params) { error ->
+            wait.dismiss()
+            if (error != null) Toast.makeText(this, "${kind.label} fehlgeschlagen: ${error.message ?: error.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+            paintView.onChange()
+        }
     }
 
     // Sliders for the filter's settings with a small preview. whole = preview the whole picture (adjustment layers).
@@ -1317,7 +1346,9 @@ class MainActivity : Activity() {
                     setImageBitmap(if (id == currentId) paintView.preview(THUMB_SIDE) else BitmapFactory.decodeFile(thumbFile(id).path))
                 }, LinearLayout.LayoutParams(cell, cell))
                 addView(TextView(this@MainActivity).apply {
-                    text = if (id == currentId) "Aktuelles Bild" else format.format(java.util.Date(pictureFile(id).lastModified()))
+                    text = (nameOf(id) ?: "Ohne Namen") + "\n" +
+                        if (id == currentId) "geöffnet" else format.format(java.util.Date(pictureFile(id).lastModified()))
+                    maxWidth = cell
                 })
                 setOnClickListener {
                     dialog.dismiss()
@@ -1325,6 +1356,27 @@ class MainActivity : Activity() {
                 }
                 setOnLongClickListener { v ->
                     menu(v, listOf(
+                        "Umbenennen…" to {
+                            val input = EditText(this@MainActivity).apply {
+                                setText(nameOf(id).orEmpty())
+                                hint = "Name"
+                                setSingleLine()
+                                selectAll()
+                            }
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle("Bild umbenennen")
+                                .setView(padded(input))
+                                .setPositiveButton("OK") { _, _ ->
+                                    dialog.dismiss()
+                                    val name = input.text.toString()
+                                    autosaveQueue.execute {
+                                        runCatching { setName(id, name) }
+                                        runOnUiThread { gallery() }
+                                    }
+                                }
+                                .setNegativeButton("Abbrechen", null)
+                                .show()
+                        },
                         "Duplizieren" to {
                             dialog.dismiss()
                             if (id == currentId) saveAutosave()
@@ -1333,6 +1385,7 @@ class MainActivity : Activity() {
                                 runCatching {
                                     pictureFile(id).copyTo(pictureFile(copy))
                                     thumbFile(id).takeIf { it.exists() }?.copyTo(thumbFile(copy))
+                                    nameOf(id)?.let { setName(copy, "$it Kopie") }
                                 }
                                 runOnUiThread { gallery() }
                             }
@@ -1348,6 +1401,7 @@ class MainActivity : Activity() {
                                         autosaveQueue.execute {
                                             pictureFile(id).delete()
                                             thumbFile(id).delete()
+                                            nameFile(id).delete()
                                             framesDir(id).deleteRecursively()
                                             runOnUiThread { gallery() }
                                         }
@@ -1546,11 +1600,19 @@ class MainActivity : Activity() {
                     input.reset()
                     if (String(magic, Charsets.ISO_8859_1) == "8BPS") readPsd(input) else readProject(input)
                 } ?: error("Datei nicht lesbar")
+                // The file name (without extension) becomes the picture's name in the gallery.
+                val title = runCatching {
+                    contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0)?.substringBeforeLast('.') else null
+                    }
+                }.getOrNull()
                 runOnUiThread {
                     saveAutosave()
-                    setCurrent(newId())
+                    val id = newId()
+                    setCurrent(id)
                     paintView.load(project)
                     paintView.onEdit()
+                    autosaveQueue.execute { runCatching { setName(id, title) } }
                 }
             }
             REQ_PSD, REQ_ZIP -> {
