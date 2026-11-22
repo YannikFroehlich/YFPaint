@@ -281,6 +281,48 @@ private class Dial(
     }
 }
 
+// The brush in the middle of the window while size or opacity change (three fingers or a dial): a disc of the
+// current color at the current opacity, as wide on screen as the brush paints at this zoom, so the picture below
+// shows through. A dark and a light ring keep its edge visible on any color; the eraser (color null) only has the
+// rings. Lies over the canvas and takes no touches.
+private class BrushPreview(context: Context) : View(context) {
+    private var diameter = 0f
+    private var color: Int? = null
+    private var opacity = 1f
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    fun show(diameter: Float, color: Int?, opacity: Float) {
+        this.diameter = diameter
+        this.color = color
+        this.opacity = opacity
+        invalidate()
+    }
+
+    // Disc and rings overlap, but fading them without an offscreen layer looks the same and skips a full-window
+    // layer per frame.
+    override fun hasOverlappingRendering() = false
+
+    override fun onDraw(c: Canvas) {
+        val d = resources.displayMetrics.density
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = diameter / 2
+        color?.let {
+            paint.style = Paint.Style.FILL
+            paint.color = it or 0xFF000000.toInt()
+            paint.alpha = (255 * opacity).roundToInt()
+            c.drawCircle(cx, cy, r, paint)
+        }
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 3 * d
+        paint.color = 0x66000000
+        c.drawCircle(cx, cy, r, paint)
+        paint.strokeWidth = d
+        paint.color = 0xE6FFFFFF.toInt()
+        c.drawCircle(cx, cy, r, paint)
+    }
+}
+
 class MainActivity : Activity() {
     private lateinit var paintView: PaintView
     private lateinit var layerPanel: ScrollView
@@ -597,6 +639,7 @@ class MainActivity : Activity() {
             setPadding((16 * dp).toInt(), (10 * dp).toInt(), (16 * dp).toInt(), (10 * dp).toInt())
             visibility = View.GONE
         }
+        val brushPreview = BrushPreview(this).apply { visibility = View.GONE }
         val toolPill = SlidingPill(ACCENT, 10 * dp)
         // Accent = the current tool or mode, raised = switched on (symmetry, selection, guides, layer panel).
         fun refresh() {
@@ -674,8 +717,12 @@ class MainActivity : Activity() {
                 2 -> pv.opacity = (opacity0 + delta / (400 * dp)).coerceIn(0.05f, 1f)
                 else -> adjustFrom = null
             }
-            if (axis != 0) hud.text = if (axis == 1) "Größe ${pv.size.roundToInt()} px" else "Deckkraft ${(pv.opacity * 100).roundToInt()} %"
+            if (axis != 0) {
+                hud.text = if (axis == 1) "Größe ${pv.size.roundToInt()} px" else "Deckkraft ${(pv.opacity * 100).roundToInt()} %"
+                brushPreview.show(pv.size * pv.viewScale, if (pv.eraser) null else pv.color, pv.opacity)
+            }
             hud.reveal(axis != 0)
+            brushPreview.reveal(axis != 0)
             refresh()
         }
         paintView.onEdit = {
@@ -876,6 +923,8 @@ class MainActivity : Activity() {
             // Wet layer lies exactly over the canvas; it ignores touches, so they reach the PaintView below.
             addView(wet.view)
             addView(refView, refView.layoutParams ?: FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START))
+            // Under the toolbars, so a big brush doesn't cover them.
+            addView(brushPreview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(rail, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL).apply {
                 leftMargin = margin
                 topMargin = belowTop

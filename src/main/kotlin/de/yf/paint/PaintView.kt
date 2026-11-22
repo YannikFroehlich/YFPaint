@@ -452,6 +452,8 @@ class PaintView(context: Context) : View(context) {
 
     // The picture's bounds on screen as the view shows it now (view coordinates; the bounding box when turned).
     fun docOnScreen() = RectF(docRect).also { docToScreen.mapRect(it) }
+    // Screen pixels per document pixel at the current zoom.
+    val viewScale get() = docToScreen.mapRadius(1f)
 
     // Mirrors the view only, the picture stays as it is. It turns over like a card, about its own center, so it
     // stays where it is on screen.
