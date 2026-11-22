@@ -1,3 +1,5 @@
+import java.util.Properties
+
 // AGP 9 compiles Kotlin itself (built-in Kotlin), no kotlin-android plugin needed.
 plugins {
     id("com.android.application") version "9.2.1"
@@ -10,8 +12,26 @@ android {
         applicationId = "de.yf.paint"
         minSdk = 30
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "1.0"
+    }
+    // One key for debug and release builds, so either can be installed over the other without uninstalling
+    // (uninstalling deletes the gallery). keystore.properties is gitignored; without it the default debug key is used.
+    val keys = rootProject.file("keystore.properties").takeIf { it.exists() }?.let { f ->
+        Properties().apply { f.inputStream().use { load(it) } }
+    }
+    signingConfigs {
+        if (keys != null) create("yf") {
+            storeFile = file(keys.getProperty("storeFile"))
+            storePassword = keys.getProperty("storePassword")
+            keyAlias = keys.getProperty("keyAlias")
+            keyPassword = keys.getProperty("keyPassword")
+        }
+    }
+    buildTypes {
+        val yf = signingConfigs.findByName("yf")
+        debug { if (yf != null) signingConfig = yf }
+        release { signingConfig = yf }
     }
 }
 

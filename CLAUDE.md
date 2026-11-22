@@ -11,16 +11,20 @@ Requirements: JDK 17, Android SDK platform 36. `local.properties` (gitignored) h
 ```powershell
 .\gradlew.bat assembleDebug      # APK in build/outputs/apk/debug/
 .\gradlew.bat installDebug       # build + install on the connected device
+.\gradlew.bat installRelease     # release build, same signature
 ```
+
+Signing: debug and release both use the release key when `keystore.properties` (gitignored, holds the passwords and `storeFile`, the key is `~/.android/yfpaint-release.jks`) exists, so builds install over each other. Without that file debug falls back to the default debug key and release is unsigned. Never commit the properties file or the key.
 
 There are no tests and no lint setup. To verify a change, install it on the tablet. adb is at `$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe` (not on PATH).
 
 - Before reinstalling, leave the app once (Home) so autosave runs. `adb install` kills the app without saving.
-- `INSTALL_FAILED_UPDATE_INCOMPATIBLE` means the installed build was signed with a different debug key. Uninstalling deletes all gallery pictures in `files/pictures/`. The app is debuggable, so back them up first, e.g. `adb exec-out run-as de.yf.paint tar c files/pictures > backup.tar`.
+- `INSTALL_FAILED_UPDATE_INCOMPATIBLE` means the installed build was signed with a different key (e.g. built without `keystore.properties`). Uninstalling deletes all gallery pictures in `files/pictures/`. Only a debug build is debuggable, so back them up first with a debug build installed, e.g. `adb exec-out run-as de.yf.paint tar c files/pictures > backup.tar`. `run-as` does not work on the release build.
+- The launcher icon is an adaptive vector icon in `src/main/res` (the only resources in the project).
 
 ## Project layout
 
-Single-module project: the root `build.gradle.kts` is the app module (no `app/` folder), sources are in `src/main/kotlin/de/yf/paint/`. AGP 9 compiles Kotlin itself, so there is no `kotlin-android` plugin. The UI is built in code in `MainActivity`; there are no XML layouts or resources. It uses the plain `Activity` API (`startActivityForResult`), not AppCompat or Jetpack.
+Single-module project: the root `build.gradle.kts` is the app module (no `app/` folder), sources are in `src/main/kotlin/de/yf/paint/`. AGP 9 compiles Kotlin itself, so there is no `kotlin-android` plugin. The UI is built in code in `MainActivity`; there are no XML layouts (the only resources are the launcher icon). It uses the plain `Activity` API (`startActivityForResult`), not AppCompat or Jetpack.
 
 UI strings and the README are German; code comments are English.
 
