@@ -33,11 +33,13 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Referenzbild:** ein Bild schwebt über der Leinwand, lässt sich verschieben und mit zwei Fingern skalieren; antippen nimmt die Farbe daraus
 - **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen), Filter, Masken hinzufügen/löschen/anwenden und Einstellungsebenen bearbeiten. Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
 - **Gesten:** mit zwei Fingern tippen = Undo, mit drei Fingern tippen = Redo
+- **Verlauf:** Undo lange drücken öffnet einen Schieberegler durch alle Schritte, mit Namen (z. B. „Bleistift · Ebene 1“). Die Leinwand geht live mit; „Abbrechen“ springt zurück.
+- **Versionen:** Jedes Bild bekommt automatisch eine Version, wenn du es verlässt (anderes Bild, App im Hintergrund), und beim Malen höchstens alle 10 Minuten, aber nur wenn sich etwas geändert hat. Dazu kommen Sicherungspunkte mit Namen. Eine Version lässt sich wiederherstellen (der aktuelle Stand wird vorher selbst zur Version, nichts geht verloren) oder als neues Bild öffnen. Die letzten 20 automatischen Versionen bleiben, benannte bis du sie löschst.
 - **Galerie:** beliebig viele Bilder mit Vorschau und Namen. Öffnen, neu anlegen, umbenennen, duplizieren, löschen. Geöffnete Dateien heißen wie die Datei. Jedes Bild wird automatisch gespeichert.
 - **Export:** PNG, JPEG, WebP (in `Bilder/YFPaint`), PSD mit Ebenen, alle Ebenen als PNGs in einer ZIP, Projekt als `.yfpaint`
 - **Öffnen:** `.yfpaint` und `.psd` (8 Bit RGB, mit Ebenen), jeweils als neues Bild in der Galerie
 - **Zeitraffer:** jedes Bild nimmt beim Malen kleine Einzelbilder auf; Export als MP4-Video (in `Filme/YFPaint`)
-- **Galerie-Backup:** alle Bilder samt Vorschau und Zeitraffer in eine ZIP-Datei sichern (z. B. nach Downloads oder Google Drive) und wieder einlesen. Beim Wiederherstellen kommen nur fehlende Bilder dazu, nichts wird überschrieben.
+- **Galerie-Backup:** alle Bilder samt Vorschau, Zeitraffer und Versionen in eine ZIP-Datei sichern (z. B. nach Downloads oder Google Drive) und wieder einlesen. Beim Wiederherstellen kommen nur fehlende Bilder dazu, nichts wird überschrieben.
 - **Autosave:** das Bild wird zwei Sekunden nach jeder Änderung und beim Verlassen der App gesichert und beim Start wiederhergestellt
 - **Werkzeug merken:** Pinsel, Farbe, Größe, Palette und Referenzbild bleiben nach einem Neustart erhalten
 - **Niedrige Latenz:** der laufende Strich wird in einen Front-Buffer gezeichnet, dazu eine Bewegungsvorhersage
@@ -60,15 +62,16 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Symmetrie | Symmetrie-Button: Aus, Vertikal, Horizontal, Vertikal + horizontal, Radial…, Kaleidoskop… |
 | Pinsel wählen, bearbeiten | Pinsel-Button (zeigt den Namen des aktuellen Pinsels): Pinsel antippen, „Bearbeiten…“ für den aktuellen, „Stift-Kalibrierung…“. Eine Vorlage bearbeiten speichert einen neuen eigenen Pinsel. Eigene Pinsel lassen sich überschreiben und löschen. |
 | Zoomen, verschieben, drehen | Zwei Finger. Sobald der Stift einmal benutzt wurde, malen Finger nicht mehr. |
-| Undo, Redo | Mit zwei bzw. drei Fingern kurz tippen, oder die Buttons |
+| Undo, Redo | Mit zwei bzw. drei Fingern kurz tippen, oder die Buttons. Undo lange drücken = Verlauf-Schieberegler |
+| Versionen | „Datei“ → „Versionen…“ (oder in der Galerie lange drücken → „Versionen…“): Version antippen = wiederherstellen, als neues Bild öffnen, benennen (dann bleibt sie) oder löschen. „Sicherungspunkt…“ sichert den jetzigen Stand mit Namen. |
 | Farbe aus dem Bild nehmen | „Pipette“ und dann ins Bild tippen, oder mit einem Finger lange drücken (sobald der Stift benutzt wurde) |
 | Ganze Leinwand zeigen | „Einpassen“ (setzt auch Drehung und Spiegeln zurück) |
 | Ansicht spiegeln | „Spiegeln“ |
 | Auswahl | „Auswahl“ → „Auswählen…“ → Werkzeug wählen, mit dem Stift ziehen (Polygon: Ecken antippen, erste Ecke schließt; Zauberstab und Farbbereich: antippen). Die Auswahl ist blau getönt. Im selben Menü: umkehren, weiche Kante, aufheben, füllen, leeren, kopieren, ausschneiden, einfügen. |
 | Transformieren | „Auswahl“ → Transformieren, Verzerren oder Verformen. Mit dem Stift ziehen = verschieben, blaue Punkte ziehen = verzerren/verformen, zwei Finger = skalieren und drehen (nur Transformieren). Menü: Fertig, spiegeln, Abbrechen. Undo bricht ebenfalls ab. |
 | Ebenen | Ebenen-Button öffnet das Panel. Zeile antippen = Ebene wählen, „An/Aus“ = ein-/ausblenden, „⋯“ oder lange drücken = Optionen |
-| Galerie | „Galerie“: Bild antippen = öffnen, lange drücken = umbenennen, duplizieren oder löschen. „Neues Bild…“ und „Öffnen…“ im selben Dialog. Das aktuelle Bild ist blau hinterlegt und lässt sich nicht löschen. |
-| Speichern, öffnen, exportieren | „Datei“: Neues Bild (Größe, Papierfarbe), Öffnen (`.yfpaint`, `.psd`), Papierfarbe, Bild importieren, Foto aufnehmen, „Exportieren…“ (PNG, JPEG, WebP, PSD, Ebenen als ZIP, Projekt, Zeitraffer-Video), „Galerie sichern (ZIP)…“, „Galerie wiederherstellen…“ |
+| Galerie | „Galerie“: Bild antippen = öffnen, lange drücken = umbenennen, Versionen, duplizieren oder löschen. „Neues Bild…“ und „Öffnen…“ im selben Dialog. Das aktuelle Bild ist blau hinterlegt und lässt sich nicht löschen. |
+| Speichern, öffnen, exportieren | „Datei“: Neues Bild (Größe, Papierfarbe), Öffnen (`.yfpaint`, `.psd`), Versionen, Papierfarbe, Bild importieren, Foto aufnehmen, „Exportieren…“ (PNG, JPEG, WebP, PSD, Ebenen als ZIP, Projekt, Zeitraffer-Video), „Galerie sichern (ZIP)…“, „Galerie wiederherstellen…“ |
 
 ## Bauen und installieren
 
@@ -135,6 +138,8 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Die Zwischenablage ist app-intern, nicht die von Android.
 - Filter rechnen beim Anwenden im Hintergrund (mit „Wird berechnet…“), beim Rückgängig machen späterer Schritte aber im Vordergrund. Bei großen Leinwänden und großen Radien kann Undo dann kurz hängen.
 - Zuschneiden und Größe ändern beginnen einen neuen Undo-Verlauf.
+- Jede Version ist eine volle Kopie des Bildes (meist einige 100 KB bis wenige MB). Viele benannte Versionen großer Bilder brauchen entsprechend Platz.
+- Der Verlauf-Schieberegler rechnet jeden Schritt sofort; mit vielen Filtern im Verlauf kann er ruckeln.
 - Einstellungsebenen ignorieren Deckkraft und Mischmodus. Tonwerte, Kurven und Filter gibt es nicht als Einstellungsebene, nur direkt auf einer Ebene.
 - Verflüssigen ignoriert die Auswahl.
 - Symmetrie, gefüllte Formen, Verläufe und Füllen laufen ohne den Front-Buffer.

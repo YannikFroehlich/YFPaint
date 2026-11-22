@@ -59,7 +59,11 @@ private const val REQ_BACKUP = 8
 private const val REQ_RESTORE = 9
 // Gallery files that go into a backup, relative to the pictures folder. Restore accepts nothing else (no paths
 // outside the folder, no other files).
-private val BACKUP_NAME = Regex("""\d+(\.yfpaint|\.png|\.name|-frames/\d+\.jpg)""")
+private val BACKUP_NAME = Regex("""\d+(\.yfpaint|\.png|\.name|-frames/\d+\.jpg|-versions/\d+\.(yfpaint|png|name))""")
+// Versions: one when you leave a changed picture (other picture, app in background) and at most every
+// VERSION_EVERY_MS while painting. The newest MAX_AUTO_VERSIONS automatic ones are kept, named ones until deleted.
+private const val VERSION_EVERY_MS = 10 * 60_000L
+private const val MAX_AUTO_VERSIONS = 20
 // Largest single file a restore writes; anything bigger is not from YF Paint.
 private const val MAX_BACKUP_ENTRY = 1L shl 30
 
@@ -165,11 +169,18 @@ class MainActivity : Activity() {
         if (name.isNullOrBlank()) nameFile(id).delete() else nameFile(id).writeText(name.trim().take(100))
     }
     private fun framesDir(id: String) = File(picturesDir, "$id-frames")
+    // Earlier states of a picture: <id>-versions/<time>.yfpaint with <time>.png thumbnail and optional <time>.name.
+    private fun versionsDir(id: String) = File(picturesDir, "$id-versions")
     private fun newId() = System.currentTimeMillis().toString()
     private fun setCurrent(id: String) {
         currentId = id
         prefs.edit().putString("current", id).apply()
+        changedSinceVersion = false
+        lastVersionTime = System.currentTimeMillis()
     }
+    // UI thread: whether the current picture changed since its last version, and when that version was made.
+    private var changedSinceVersion = false
+    private var lastVersionTime = System.currentTimeMillis()
     // Timelapse: a small frame of the picture after each change (debounced), written on the save queue.
     private val captureFrame = Runnable {
         if (!restored || paintView.docW == 0) return@Runnable
@@ -289,6 +300,7 @@ class MainActivity : Activity() {
         }
         paintView.onChange = { refresh() }
         paintView.onEdit = {
+            changedSinceVersion = true
             paintView.removeCallbacks(autosaveSoon)
             paintView.postDelayed(autosaveSoon, AUTOSAVE_DELAY_MS)
             paintView.removeCallbacks(captureFrame)
@@ -352,7 +364,12 @@ class MainActivity : Activity() {
 
         fun button(label: String, action: (Button) -> Unit) =
             bar.addView(Button(this).apply { text = label; setOnClickListener { action(this); refresh() } })
-        button("Undo") { paintView.undo() }
+        // Long press: slider through all undo steps.
+        bar.addView(Button(this).apply {
+            text = "Undo"
+            setOnClickListener { paintView.undo(); refresh() }
+            setOnLongClickListener { historySlider(); true }
+        })
         button("Redo") { paintView.redo() }
         button("Bild") { anchor -> imageMenu(anchor) }
         button("Einpassen") { paintView.fit() }
@@ -362,6 +379,7 @@ class MainActivity : Activity() {
             menu(anchor, listOf(
                 "Neues Bild…" to { newPictureDialog() },
                 "Öffnen (.yfpaint, .psd)…" to { openDocument() },
+                "Versionen…" to { versionsDialog(currentId) },
                 "Papierfarbe…" to { pickColor(paintView.paper) { paintView.paper = it; paintView.onEdit() } },
                 "Bild importieren (neue Ebene)…" to {
                     startActivityForResult(
@@ -618,10 +636,11 @@ class MainActivity : Activity() {
                     return@setPositiveButton
                 }
                 try {
-                    saveAutosave()
+                    saveAutosave(leaving = true)
                     paintView.newPicture(w, h, paper)
                     setCurrent(newId())
                     paintView.onEdit()
+                    changedSinceVersion = false // no version of the empty canvas
                 } catch (e: OutOfMemoryError) {
                     Toast.makeText(this, "Nicht genug Speicher für $w × $h", Toast.LENGTH_LONG).show()
                 }
@@ -1299,16 +1318,24 @@ class MainActivity : Activity() {
             .putBoolean("snap", paintView.snap)
             .apply()
         paintView.removeCallbacks(autosaveSoon)
-        saveAutosave()
+        saveAutosave(leaving = true)
     }
 
     // Saves the current picture and its gallery thumbnail. The id is taken now, so a picture switch right after
     // cannot send this snapshot to the wrong file.
-    private fun saveAutosave() {
+    // leaving: the picture is left (another one opens, the app goes to the background), so a change since the
+    // last version becomes a version. versionName: a save point the user asked for; it is always made and kept.
+    private fun saveAutosave(leaving: Boolean = false, versionName: String? = null) {
         if (!restored || paintView.layers.isEmpty()) return
         val project = paintView.snapshot()
         val thumb = paintView.preview(THUMB_SIDE)
         val id = currentId
+        val now = System.currentTimeMillis()
+        val version = versionName != null || changedSinceVersion && (leaving || now - lastVersionTime >= VERSION_EVERY_MS)
+        if (version) {
+            changedSinceVersion = false
+            lastVersionTime = now
+        }
         autosaveQueue.execute {
             try {
                 // Temp file + rename: a kill mid-write never destroys the last good save.
@@ -1316,10 +1343,225 @@ class MainActivity : Activity() {
                 tmp.outputStream().use { writeProject(it, project) }
                 tmp.renameTo(pictureFile(id))
                 thumbFile(id).outputStream().use { thumb.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                if (version) addVersion(id, now, versionName)
             } catch (e: Throwable) {
                 Log.w("YFPaint", "autosave failed", e)
             }
             thumb.recycle()
+        }
+    }
+
+    // Save queue: copies the saved picture into its versions, then drops the oldest automatic ones.
+    private fun addVersion(id: String, time: Long, name: String?) {
+        val dir = versionsDir(id).apply { mkdirs() }
+        val tmp = File(dir, "$time.tmp")
+        pictureFile(id).copyTo(tmp, overwrite = true)
+        thumbFile(id).takeIf { it.exists() }?.copyTo(File(dir, "$time.png"), overwrite = true)
+        if (name != null) File(dir, "$time.name").writeText(name.take(100))
+        tmp.renameTo(File(dir, "$time.yfpaint"))
+        versionList(id).filter { !File(dir, "${it.nameWithoutExtension}.name").exists() }.drop(MAX_AUTO_VERSIONS).forEach { deleteVersion(it) }
+    }
+
+    // A picture's versions, newest first.
+    private fun versionList(id: String) = versionsDir(id).listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
+        .sortedByDescending { it.nameWithoutExtension.toLongOrNull() ?: 0L }
+
+    private fun deleteVersion(v: File) {
+        for (ext in listOf("yfpaint", "png", "name")) File(v.parentFile, "${v.nameWithoutExtension}.$ext").delete()
+    }
+
+    // Save queue: keeps the picture's saved state as a version unless the newest version was made after the
+    // last save (so it is that state), so restoring an older version never loses the current one.
+    // (Comparing bytes doesn't work: every save writes new zip timestamps.)
+    private fun keepCurrentAsVersion(id: String) {
+        val file = pictureFile(id)
+        if (!file.exists()) return
+        val newest = versionList(id).firstOrNull()
+        if (newest != null && newest.lastModified() >= file.lastModified()) return
+        addVersion(id, System.currentTimeMillis(), null)
+    }
+
+    // Versions of a gallery picture: tap one to restore it (the current state becomes a version first, so this
+    // can be undone) or to open it as a new picture.
+    private fun versionsDialog(id: String) {
+        val versions = versionList(id)
+        val format = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.GERMANY)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        lateinit var dialog: AlertDialog
+        fun reopen() = autosaveQueue.execute { runOnUiThread { versionsDialog(id) } }
+        for (v in versions) {
+            val time = v.nameWithoutExtension.toLongOrNull() ?: 0L
+            val nameFile = File(v.parentFile, "${v.nameWithoutExtension}.name")
+            val name = runCatching { nameFile.readText().trim() }.getOrNull()?.ifEmpty { null }
+            list.addView(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (6 * dp).toInt(), 0, (6 * dp).toInt())
+                addView(ImageView(this@MainActivity).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setImageBitmap(BitmapFactory.decodeFile(File(v.parentFile, "${v.nameWithoutExtension}.png").path))
+                }, LinearLayout.LayoutParams((120 * dp).toInt(), (90 * dp).toInt()))
+                addView(TextView(this@MainActivity).apply {
+                    text = format.format(java.util.Date(time)) + "\n" +
+                        (name ?: "Automatisch") + " · " + "%.1f MB".format(java.util.Locale.GERMANY, v.length() / 1e6)
+                    setPadding((16 * dp).toInt(), 0, 0, 0)
+                })
+                setOnClickListener { row ->
+                    menu(row, listOf(
+                        "Wiederherstellen" to {
+                            dialog.dismiss()
+                            restoreVersion(id, v)
+                        },
+                        "Als neues Bild öffnen" to {
+                            dialog.dismiss()
+                            val copy = newId()
+                            val title = (nameOf(id) ?: "Ohne Namen") + " (" + format.format(java.util.Date(time)) + ")"
+                            autosaveQueue.execute {
+                                val ok = runCatching {
+                                    v.copyTo(pictureFile(copy))
+                                    File(v.parentFile, "${v.nameWithoutExtension}.png").takeIf { it.exists() }?.copyTo(thumbFile(copy))
+                                    setName(copy, title)
+                                }.isSuccess
+                                runOnUiThread { if (ok) openPicture(copy) }
+                            }
+                        },
+                        (if (name == null) "Behalten und benennen…" else "Umbenennen…") to {
+                            val input = EditText(this@MainActivity).apply {
+                                setText(name.orEmpty())
+                                hint = "Name"
+                                setSingleLine()
+                                selectAll()
+                            }
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle("Version benennen")
+                                .setView(padded(input))
+                                .setPositiveButton("OK") { _, _ ->
+                                    dialog.dismiss()
+                                    val text = input.text.toString().trim().ifEmpty { "Sicherungspunkt" }
+                                    autosaveQueue.execute { runCatching { nameFile.writeText(text.take(100)) } }
+                                    reopen()
+                                }
+                                .setNegativeButton("Abbrechen", null)
+                                .show()
+                        },
+                        "Löschen" to {
+                            AlertDialog.Builder(this@MainActivity)
+                                .setMessage("Diese Version endgültig löschen?")
+                                .setPositiveButton("Löschen") { _, _ ->
+                                    dialog.dismiss()
+                                    autosaveQueue.execute { deleteVersion(v) }
+                                    reopen()
+                                }
+                                .setNegativeButton("Abbrechen", null)
+                                .show()
+                        },
+                    ))
+                }
+            })
+        }
+        if (versions.isEmpty()) list.addView(TextView(this).apply {
+            text = "Noch keine Versionen. Sie entstehen, wenn du das Bild verlässt, und alle 10 Minuten beim Malen."
+        })
+        list.addView(TextView(this).apply {
+            text = "Automatische Versionen: die letzten $MAX_AUTO_VERSIONS. Benannte bleiben, bis du sie löschst."
+            alpha = 0.6f
+            setPadding(0, (12 * dp).toInt(), 0, 0)
+        })
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Versionen: " + (nameOf(id) ?: "Ohne Namen"))
+            .setView(ScrollView(this).apply { addView(padded(list)) })
+            .setNegativeButton("Schließen", null)
+        // A save point can only be made of the picture that is open.
+        if (id == currentId) builder.setPositiveButton("Sicherungspunkt…") { _, _ ->
+            val input = EditText(this).apply {
+                hint = "Name (optional)"
+                setSingleLine()
+            }
+            AlertDialog.Builder(this)
+                .setTitle("Sicherungspunkt")
+                .setView(padded(input))
+                .setPositiveButton("Sichern") { _, _ ->
+                    saveAutosave(versionName = input.text.toString().trim().ifEmpty { "Sicherungspunkt" })
+                    reopen()
+                }
+                .setNegativeButton("Abbrechen", null)
+                .show()
+        }
+        dialog = builder.show()
+    }
+
+    // Slider through the undo history; the canvas follows live. Abbrechen goes back to where it started.
+    // The panel sits at the bottom without dimming, so the picture stays visible.
+    private fun historySlider() {
+        val start = paintView.historyPos
+        val total = paintView.historySize
+        if (total == 0) {
+            Toast.makeText(this, "Noch keine Schritte", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val label = TextView(this)
+        fun show(n: Int) {
+            label.text = if (n == 0) "Anfang (0 von $total)" else "Schritt $n von $total: ${paintView.stepLabel(n - 1)}"
+        }
+        show(start)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label)
+            addView(SeekBar(this@MainActivity).apply {
+                max = total
+                progress = start
+                onChange { paintView.goTo(it); show(it) }
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Verlauf")
+            .setView(padded(box))
+            .setPositiveButton("Fertig", null)
+            .setNegativeButton("Abbrechen") { _, _ -> paintView.goTo(start) }
+            .setOnCancelListener { paintView.goTo(start) }
+            .create().apply {
+                window?.setGravity(Gravity.BOTTOM)
+                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                show()
+            }
+    }
+
+    // Puts a version back. The current state is kept as a version first. An open picture is loaded again and
+    // saved; another one just gets the version's files.
+    private fun restoreVersion(id: String, v: File) {
+        val format = java.text.SimpleDateFormat("dd.MM. HH:mm", java.util.Locale.GERMANY)
+        val label = format.format(java.util.Date(v.nameWithoutExtension.toLongOrNull() ?: 0L))
+        val open = id == currentId
+        // Unchanged since the last save: the file already is the current state, and saving again would
+        // make it look newer than its version.
+        if (open && changedSinceVersion) {
+            paintView.removeCallbacks(autosaveSoon)
+            saveAutosave()
+        }
+        autosaveQueue.execute {
+            val result = runCatching {
+                keepCurrentAsVersion(id)
+                if (open) {
+                    v.inputStream().use { readProject(it) }
+                } else {
+                    val tmp = File(picturesDir, "$id.tmp")
+                    v.copyTo(tmp, overwrite = true)
+                    tmp.renameTo(pictureFile(id))
+                    File(v.parentFile, "${v.nameWithoutExtension}.png").takeIf { it.exists() }?.copyTo(thumbFile(id), overwrite = true)
+                    null
+                }
+            }
+            runOnUiThread {
+                result.onSuccess { p ->
+                    if (p != null && id == currentId) {
+                        paintView.load(p)
+                        saveAutosave()
+                        changedSinceVersion = false
+                    }
+                    Toast.makeText(this, "Version vom $label wiederhergestellt", Toast.LENGTH_LONG).show()
+                }.onFailure {
+                    Toast.makeText(this, "Wiederherstellen fehlgeschlagen: ${it.message ?: it.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
@@ -1377,6 +1619,10 @@ class MainActivity : Activity() {
                                 .setNegativeButton("Abbrechen", null)
                                 .show()
                         },
+                        "Versionen…" to {
+                            dialog.dismiss()
+                            versionsDialog(id)
+                        },
                         "Duplizieren" to {
                             dialog.dismiss()
                             if (id == currentId) saveAutosave()
@@ -1403,6 +1649,7 @@ class MainActivity : Activity() {
                                             thumbFile(id).delete()
                                             nameFile(id).delete()
                                             framesDir(id).deleteRecursively()
+                                            versionsDir(id).deleteRecursively()
                                             runOnUiThread { gallery() }
                                         }
                                     }
@@ -1432,7 +1679,7 @@ class MainActivity : Activity() {
             val result = runCatching { pictureFile(id).inputStream().use { readProject(it) } }
             runOnUiThread {
                 result.onSuccess { p ->
-                    saveAutosave()
+                    saveAutosave(leaving = true)
                     setCurrent(id)
                     paintView.load(p)
                 }.onFailure {
@@ -1607,7 +1854,7 @@ class MainActivity : Activity() {
                     }
                 }.getOrNull()
                 runOnUiThread {
-                    saveAutosave()
+                    saveAutosave(leaving = true)
                     val id = newId()
                     setCurrent(id)
                     paintView.load(project)
