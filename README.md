@@ -74,8 +74,13 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 Voraussetzungen: Android SDK mit Plattform 36, JDK 17. Das Gerät braucht Android 11 oder neuer.
 
 ```powershell
-.\gradlew.bat installDebug
+.\gradlew.bat installDebug       # Entwicklungs-Build
+.\gradlew.bat installRelease     # Release-Build (kleiner, schneller, nicht debugbar)
 ```
+
+Die APKs landen in `build/outputs/apk/debug/` und `build/outputs/apk/release/`.
+
+**Signatur:** Debug- und Release-Build werden mit demselben Schlüssel signiert, damit sich jeder Build über jeden anderen installieren lässt, ohne die App (und damit die Galerie) zu löschen. Der Schlüssel liegt unter `%USERPROFILE%\.android\yfpaint-release.jks`, das Passwort in `keystore.properties` im Projektordner (nicht in Git). **Beide Dateien sichern:** Ohne sie lässt sich kein Update mehr über die installierte App spielen. Fehlt `keystore.properties` (anderer Rechner), signiert Gradle Debug-Builds mit dem Standard-Debug-Schlüssel, und der Release-Build bleibt unsigniert.
 
 Gradle braucht den SDK-Pfad, entweder über die Umgebungsvariable `ANDROID_HOME` oder in `local.properties` (die legt Android Studio beim Öffnen des Projekts selbst an):
 

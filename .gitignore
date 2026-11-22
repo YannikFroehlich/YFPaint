@@ -10,3 +10,6 @@ local.properties
 .idea/
 *.iml
 captures/
+
+# Release signing (password); the key itself lives in ~/.android
+keystore.properties
