@@ -25,11 +25,14 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
 private const val REQ_SAVE = 1
 private const val REQ_OPEN = 2
+// Autosave runs this long after the last edit, so a crash loses at most a few seconds of work.
+private const val AUTOSAVE_DELAY_MS = 2000L
 
 private val COLORS = intArrayOf(
     Color.BLACK, 0xFFE53935.toInt(), 0xFF1E88E5.toInt(),
@@ -54,13 +57,29 @@ class MainActivity : Activity() {
     private lateinit var paintView: PaintView
     private var dp = 1f
     private val autosave by lazy { File(filesDir, "autosave.yfpaint") }
-    private val autosaveLock = Any()
+    // One thread, saves run in order: an older snapshot can never overwrite a newer one.
+    private val autosaveQueue = Executors.newSingleThreadExecutor()
     private var restored = false
+    private val prefs by lazy { getSharedPreferences("tools", MODE_PRIVATE) }
+    // snapshot() commits a floating selection, so while one floats the save waits instead of interrupting it.
+    private val autosaveSoon = object : Runnable {
+        override fun run() {
+            if (paintView.mode == PaintView.Mode.DRAW) saveAutosave() else paintView.postDelayed(this, AUTOSAVE_DELAY_MS)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         paintView = PaintView(this)
         dp = resources.displayMetrics.density
+        // Last used tools; the eraser always starts off.
+        paintView.color = prefs.getInt("color", paintView.color)
+        paintView.size = prefs.getFloat("size", paintView.size).coerceIn(1f, 100f)
+        paintView.brush = Brush.entries.find { it.name == prefs.getString("brush", null) } ?: paintView.brush
+        paintView.onEdit = {
+            paintView.removeCallbacks(autosaveSoon)
+            paintView.postDelayed(autosaveSoon, AUTOSAVE_DELAY_MS)
+        }
         val bar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
@@ -138,14 +157,14 @@ class MainActivity : Activity() {
                     setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
                     max = 100
                     progress = (l.opacity * 100).roundToInt()
-                    onChange { l.opacity = it / 100f; paintView.invalidate() }
+                    onChange { l.opacity = it / 100f; paintView.invalidate(); paintView.onEdit() }
                 }
                 AlertDialog.Builder(this).setTitle("Deckkraft ${l.name}").setView(slider).setPositiveButton("OK", null).show()
             }
             actions += "Modus: ${BLENDS.first { it.second == l.blend }.first}" to {
                 AlertDialog.Builder(this)
                     .setTitle("Modus ${l.name}")
-                    .setItems(BLENDS.map { it.first }.toTypedArray()) { _, which -> l.blend = BLENDS[which].second; paintView.invalidate() }
+                    .setItems(BLENDS.map { it.first }.toTypedArray()) { _, which -> l.blend = BLENDS[which].second; paintView.invalidate(); paintView.onEdit() }
                     .show()
             }
             actions += "Ein-/Ausblenden" to { paintView.toggleVisible() }
@@ -232,21 +251,29 @@ class MainActivity : Activity() {
         }
     }
 
-    // Autosave whenever the app leaves the screen; Android may kill it any time after onStop.
+    // Also save when the app leaves the screen; Android may kill it any time after onStop.
     override fun onStop() {
         super.onStop()
+        prefs.edit()
+            .putInt("color", paintView.color)
+            .putFloat("size", paintView.size)
+            .putString("brush", paintView.brush.name)
+            .apply()
+        paintView.removeCallbacks(autosaveSoon)
+        saveAutosave()
+    }
+
+    private fun saveAutosave() {
         if (!restored || paintView.layers.isEmpty()) return
         val project = paintView.snapshot()
-        thread {
-            synchronized(autosaveLock) {
-                try {
-                    // Temp file + rename: a kill mid-write never destroys the last good autosave.
-                    val tmp = File(filesDir, "autosave.tmp")
-                    tmp.outputStream().use { writeProject(it, project) }
-                    tmp.renameTo(autosave)
-                } catch (e: Throwable) {
-                    Log.w("YFPaint", "autosave failed", e)
-                }
+        autosaveQueue.execute {
+            try {
+                // Temp file + rename: a kill mid-write never destroys the last good autosave.
+                val tmp = File(filesDir, "autosave.tmp")
+                tmp.outputStream().use { writeProject(it, project) }
+                tmp.renameTo(autosave)
+            } catch (e: Throwable) {
+                Log.w("YFPaint", "autosave failed", e)
             }
         }
     }

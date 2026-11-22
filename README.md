@@ -13,7 +13,8 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Farbwähler** (Farbton, Sättigung, Helligkeit) plus sechs Schnellfarben
 - **Undo/Redo** für Striche, Verschieben und „Ebene leeren“. Ebenen-Einstellungen und das Löschen einer Ebene lassen sich nicht rückgängig machen. Löschen fragt deshalb nach.
 - **Projekte** als `.yfpaint`-Datei speichern und öffnen, Export als PNG
-- **Autosave:** das Bild wird beim Verlassen der App gesichert und beim Start wiederhergestellt
+- **Autosave:** das Bild wird zwei Sekunden nach jeder Änderung und beim Verlassen der App gesichert und beim Start wiederhergestellt
+- **Werkzeug merken:** Pinsel, Farbe und Größe bleiben nach einem Neustart erhalten
 - **Niedrige Latenz:** der laufende Strich wird in einen Front-Buffer gezeichnet, dazu eine Bewegungsvorhersage
 
 ## Bedienung
@@ -77,6 +78,5 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Das Bild hat die Bildschirmgröße beim ersten Start (2800 × 1752 auf dem Tab S7+). Größere Leinwände bräuchten Kacheln (Tiling).
 - Jede Ebene belegt etwa 18 MB, eine Obergrenze gibt es nicht.
 - Undo spielt alle Operationen einer Ebene neu ab. Bei sehr vielen Strichen wird es langsamer.
-- Autosave sichert nur beim Verlassen der App. Ein Absturz während des Malens verliert die Änderungen seit dem letzten Verlassen.
-- Pinsel, Farbe und Größe werden nicht gespeichert.
+- Ein Absturz verliert die Änderungen der letzten zwei Sekunden.
 - Die Ränder der Lasso-Auswahl sind beim Übernehmen hart.

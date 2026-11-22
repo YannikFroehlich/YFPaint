@@ -68,6 +68,8 @@ class PaintView(context: Context) : View(context) {
     var brush = Brush.PEN
     // Called when the view changes state on its own (lasso closed, selection committed, project loaded).
     var onChange: () -> Unit = {}
+    // Called after every change to the picture, so it can be autosaved.
+    var onEdit: () -> Unit = {}
     var mode = Mode.DRAW
         private set(v) {
             field = v
@@ -328,12 +330,14 @@ class PaintView(context: Context) : View(context) {
         redoStack.removeAll { it.layer === l }
         active = minOf(active, layers.lastIndex)
         invalidate()
+        onEdit()
     }
 
     fun toggleVisible() {
         commitSelection()
         layers[active].visible = !layers[active].visible
         invalidate()
+        onEdit()
     }
 
     // Undo while a selection floats puts it back where it was.
@@ -350,6 +354,7 @@ class PaintView(context: Context) : View(context) {
         val op = history.removeAt(history.lastIndex)
         redoStack.add(op)
         rebuild(op.layer)
+        onEdit()
     }
 
     fun redo() {
@@ -359,6 +364,7 @@ class PaintView(context: Context) : View(context) {
         history.add(op)
         render(op.layer.canvas, op)
         invalidate()
+        onEdit()
     }
 
     // Clearing is a history entry, so undo brings the layer back.
@@ -515,6 +521,7 @@ class PaintView(context: Context) : View(context) {
         redoStack.clear()
         render(op.layer.canvas, op)
         invalidate()
+        onEdit()
     }
 
     private fun matrixChanged() {
