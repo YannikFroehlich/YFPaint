@@ -520,7 +520,7 @@ class MainActivity : Activity() {
                 menuIcon(R.drawable.ic_upload),
                 menuIcon(R.drawable.ic_archive),
                 menuIcon(R.drawable.ic_archive_restore),
-            ))
+            ), groupStarts = setOf(5, 8)) // picture | import and export | gallery backup
         }
         refresh()
 
@@ -2383,9 +2383,19 @@ class MainActivity : Activity() {
     }
 
     // icons: one per action, in the same order; then they show left of the labels.
-    private fun menu(anchor: View, actions: List<Pair<CharSequence, () -> Unit>>, icons: List<Drawable> = emptyList()) =
+    // groupStarts: indices of the actions that start a new group; a divider line goes above each.
+    private fun menu(
+        anchor: View,
+        actions: List<Pair<CharSequence, () -> Unit>>,
+        icons: List<Drawable> = emptyList(),
+        groupStarts: Set<Int> = emptySet(),
+    ) =
         PopupMenu(this, anchor).apply {
-            actions.forEachIndexed { id, (title, _) -> menu.add(0, id, id, title).icon = icons.getOrNull(id) }
+            actions.forEachIndexed { id, (title, _) ->
+                val group = groupStarts.count { it <= id }
+                menu.add(group, id, id, title).icon = icons.getOrNull(id)
+            }
+            menu.setGroupDividerEnabled(groupStarts.isNotEmpty())
             setForceShowIcon(icons.isNotEmpty())
             setOnMenuItemClickListener { actions[it.itemId].second(); paintView.onChange(); true }
             show()
