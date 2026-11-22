@@ -44,10 +44,12 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.GridLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.PopupWindow
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
@@ -429,14 +431,14 @@ class MainActivity : Activity() {
         }
 
         colorChip.setOnClickListener {
-            pickColor(paintView.color) { paintView.color = it; paintView.eraser = false; refresh() }
+            pickColor(colorChip, paintView.color, beside = true) { paintView.color = it; paintView.eraser = false; refresh() }
         }
         refreshSwatches()
         // First tap goes back to the brush; while it is the tool, a tap picks another brush. Long press always picks
         // (also for shapes, which draw with the brush).
         brushChip.setOnClickListener {
             val pv = paintView
-            if (pv.tool == Tool.BRUSH && !pv.eraser && !pv.picking) brushPicker()
+            if (pv.tool == Tool.BRUSH && !pv.eraser && !pv.picking) brushPicker(brushChip)
             else {
                 pv.tool = Tool.BRUSH
                 pv.eraser = false
@@ -444,7 +446,7 @@ class MainActivity : Activity() {
                 refresh()
             }
         }
-        brushChip.setOnLongClickListener { brushPicker(); true }
+        brushChip.setOnLongClickListener { brushPicker(brushChip); true }
         eraserButton.setOnClickListener { paintView.eraser = !paintView.eraser; refresh() }
         // Pipette: the next touch takes the color from the picture. A long finger press does the same anytime.
         pipetteButton.setOnClickListener { paintView.picking = !paintView.picking; refresh() }
@@ -495,7 +497,7 @@ class MainActivity : Activity() {
                 "Neues Bild…" to { newPictureDialog() },
                 "Öffnen (.yfpaint, .psd)…" to { openDocument() },
                 "Versionen…" to { versionsDialog(currentId) },
-                "Papierfarbe…" to { pickColor(paintView.paper) { paintView.paper = it; paintView.onEdit() } },
+                "Papierfarbe…" to { pickColor(anchor, paintView.paper) { paintView.paper = it; paintView.onEdit() } },
                 "Bild importieren (neue Ebene)…" to {
                     startActivityForResult(
                         Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
@@ -924,7 +926,7 @@ class MainActivity : Activity() {
             paperButton.setTextColor(if (Color.luminance(paper) > 0.5f) Color.BLACK else Color.WHITE)
         }
         showPaper()
-        paperButton.setOnClickListener { pickColor(paper) { paper = it; showPaper() } }
+        paperButton.setOnClickListener { pickColor(paperButton, paper) { paper = it; showPaper() } }
         box.addView(paperButton)
 
         AlertDialog.Builder(this)
@@ -966,39 +968,96 @@ class MainActivity : Activity() {
     private fun storeCustomBrushes() =
         prefs.edit().putString("brushes", JSONArray(customBrushes.map { it.toJson() }).toString()).apply()
 
-    // Brush list with a sample stroke each. Tap = use it.
-    private fun brushPicker() {
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val pw = (220 * dp).toInt()
-        val ph = (44 * dp).toInt()
-        lateinit var dialog: AlertDialog
+    // Brushes as a grid of sample strokes, in a popover below the brush button. Tap = use it.
+    private fun brushPicker(anchor: View) {
+        lateinit var pop: PopupWindow
+        val cardW = (184 * dp).toInt()
+        val pw = cardW - (24 * dp).toInt()
+        val ph = (28 * dp).toInt()
+        val grid = GridLayout(this).apply { columnCount = 2 }
         for (b in Brushes.presets + customBrushes) {
-            list.addView(LinearLayout(this).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding((16 * dp).toInt(), (2 * dp).toInt(), (16 * dp).toInt(), (2 * dp).toInt())
-                if (b == paintView.brush) background = rounded(RAISED, 10f)
+            val selected = b == paintView.brush
+            grid.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+                background = if (selected) rounded(RAISED, 10f).apply { setStroke((2 * dp).toInt(), ACCENT) }
+                else rounded(Color.TRANSPARENT, 10f, BORDER)
+                foreground = ripple(10f)
+                contentDescription = "Pinsel ${b.name}"
                 addView(ImageView(this@MainActivity).apply {
                     setImageBitmap(brushPreview(b, paintView.curves, pw, ph, TEXT))
                 }, LinearLayout.LayoutParams(pw, ph))
-                addView(TextView(this@MainActivity).apply {
-                    text = if (b.custom) "${b.name} (eigen)" else b.name
-                    setPadding((12 * dp).toInt(), 0, 0, 0)
+                addView(uiText(if (b.custom) "${b.name} (eigen)" else b.name, 12f, if (selected) TEXT else MUTED, medium = true).apply {
+                    setSingleLine()
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, (6 * dp).toInt(), 0, 0)
                 })
                 setOnClickListener {
                     paintView.brush = b
                     paintView.eraser = false
                     paintView.onChange()
-                    dialog.dismiss()
+                    pop.dismiss()
                 }
+            }, GridLayout.LayoutParams().apply {
+                width = cardW
+                val m = (3 * dp).toInt()
+                setMargins(m, m, m, m)
             })
         }
-        dialog = AlertDialog.Builder(this)
-            .setTitle("Pinsel")
-            .setView(ScrollView(this).apply { addView(list) })
-            .setPositiveButton("Bearbeiten…") { _, _ -> brushEditor(paintView.brush) }
-            .setNeutralButton("Stift-Kalibrierung…") { _, _ -> calibration() }
-            .setNegativeButton("Schließen", null)
-            .show()
+        val own = customBrushes.size
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = (12 * dp).toInt()
+            setPadding(p, p, p, p)
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((4 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt())
+                addView(uiText("Pinsel", 15f, TEXT, medium = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(uiText("${Brushes.presets.size} Vorlagen" + if (own > 0) " · $own eigene" else "", 12f, MUTED))
+            })
+            // The grid scrolls; header and buttons stay.
+            addView(ScrollView(this@MainActivity).apply {
+                isVerticalScrollBarEnabled = false
+                addView(grid)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (10 * dp).toInt(), 0, 0)
+                addView(uiText("Stift kalibrieren", 13f, MUTED, medium = true).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
+                    foreground = ripple(10f)
+                    setOnClickListener { pop.dismiss(); calibration() }
+                }, LinearLayout.LayoutParams(WRAP_CONTENT, (40 * dp).toInt()))
+                addView(Space(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f))
+                addView(pill("Bearbeiten", R.drawable.ic_pencil, primary = true) { pop.dismiss(); brushEditor(paintView.brush) })
+            })
+        }
+        pop = popover(anchor, content, 404)
+    }
+
+    // A card that opens at its button: below it, or beside it (beside = true, for the color rail). Tap outside or
+    // Back closes it. Taller than the window allows, it is moved up (beside) or cut to fit, so long content scrolls
+    // inside itself.
+    private fun popover(anchor: View, content: View, widthDp: Int, beside: Boolean = false): PopupWindow {
+        val w = (widthDp * dp).toInt()
+        content.measure(
+            View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val at = IntArray(2).also { anchor.getLocationInWindow(it) }
+        val gap = (8 * dp).toInt()
+        val margin = (16 * dp).toInt()
+        val windowH = anchor.rootView.height
+        val x = if (beside) at[0] + anchor.width + gap else at[0]
+        val y = if (beside) at[1].coerceAtMost(windowH - content.measuredHeight - margin).coerceAtLeast(margin)
+        else at[1] + anchor.height + gap
+        val h = minOf(content.measuredHeight, windowH - y - margin)
+        return PopupWindow(content, w, h, true).apply {
+            setBackgroundDrawable(rounded(SURFACE, 16f, BORDER))
+            elevation = 12 * dp
+            showAtLocation(anchor, Gravity.TOP or Gravity.START, x, y)
+        }
     }
 
     // Editing a built-in brush saves a new own brush; editing an own brush overwrites it.
@@ -2338,31 +2397,56 @@ class MainActivity : Activity() {
     // Red label for menu entries that delete something.
     private fun danger(label: String) = SpannableString(label).apply { setSpan(ForegroundColorSpan(DANGER), 0, length, 0) }
 
-    // Color wheel (hue, saturation) with brightness slider, hex field and the palette.
+    // Color wheel (hue, saturation), brightness, old and new color, hex field and the palette, in a popover at its
+    // button. Every change applies at once (onPick); "Alt" goes back to the color it started with.
     // Palette: tap = take the color, long press = remove it, + = add the current color.
-    private fun pickColor(start: Int, onPick: (Int) -> Unit) {
+    private fun pickColor(anchor: View, start: Int, beside: Boolean = false, onPick: (Int) -> Unit) {
         val wheel = ColorWheel(this)
         Color.colorToHSV(start, wheel.hsv)
-        val old = View(this).apply { setBackgroundColor(start) }
-        val new = View(this).apply { setBackgroundColor(start) }
+        fun onColor(c: Int) = if (Color.luminance(c) > 0.5f) Color.BLACK else Color.WHITE
+        fun colorLabel(label: String, c: Int) = uiText(label, 11f, onColor(c), medium = true).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((10 * dp).toInt(), 0, 0, 0)
+            setBackgroundColor(c)
+        }
+        val old = colorLabel("Alt", start)
+        val new = colorLabel("Neu", start)
         val hex = EditText(this).apply {
             setSingleLine()
             hint = "#RRGGBB"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            textSize = 13f
+            setTextColor(TEXT)
+            background = rounded(RAISED, 8f, BORDER)
+            setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
         }
-        val value = SeekBar(this).apply { max = 100 }
-        val paletteRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val valueLabel = uiText("", 12f, MUTED)
+        val value = SeekBar(this).apply {
+            max = 100
+            progressTintList = ColorStateList.valueOf(ACCENT)
+            thumbTintList = ColorStateList.valueOf(ACCENT)
+            progressBackgroundTintList = ColorStateList.valueOf(BORDER)
+            contentDescription = "Helligkeit"
+        }
+        val paletteGrid = GridLayout(this).apply { columnCount = 8 }
         var syncing = false
+        var applied = start
         fun color() = Color.HSVToColor(wheel.hsv)
-        // Shows the color everywhere except in the view it came from.
+        // Shows the color everywhere except in the view it came from, and applies it.
         fun show(fromHex: Boolean = false) {
             val c = color()
             new.setBackgroundColor(c)
+            new.setTextColor(onColor(c))
             wheel.invalidate()
             syncing = true
             value.progress = (wheel.hsv[2] * 100).roundToInt()
+            valueLabel.text = "Helligkeit · ${value.progress} %"
             if (!fromHex) hex.setText("#%06X".format(c and 0xFFFFFF))
             syncing = false
+            if (c != applied) {
+                applied = c
+                onPick(c)
+            }
         }
         fun set(c: Int) {
             Color.colorToHSV(c, wheel.hsv)
@@ -2386,10 +2470,18 @@ class MainActivity : Activity() {
                 show(fromHex = true)
             }
         })
+        old.setOnClickListener { set(start) }
+        fun cell() = GridLayout.LayoutParams().apply {
+            width = (26 * dp).toInt()
+            height = (26 * dp).toInt()
+            val m = (3 * dp).toInt()
+            setMargins(m, m, m, m)
+        }
         fun fillPalette() {
-            paletteRow.removeAllViews()
-            for (c in palette) paletteRow.addView(View(this).apply {
+            paletteGrid.removeAllViews()
+            for (c in palette) paletteGrid.addView(View(this).apply {
                 background = swatch(c, false)
+                contentDescription = "Farbe #%06X".format(c and 0xFFFFFF)
                 setOnClickListener { set(c) }
                 setOnLongClickListener {
                     palette.remove(c)
@@ -2397,10 +2489,18 @@ class MainActivity : Activity() {
                     fillPalette()
                     true
                 }
-            }, LinearLayout.LayoutParams((36 * dp).toInt(), (36 * dp).toInt()).apply { marginEnd = (6 * dp).toInt() })
-            paletteRow.addView(Button(this).apply {
-                text = "+"
-                minWidth = 0
+            }, cell())
+            paletteGrid.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_plus)
+                imageTintList = ColorStateList.valueOf(MUTED)
+                scaleType = ImageView.ScaleType.CENTER
+                scaleX = 0.7f
+                scaleY = 0.7f
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setStroke(dp.toInt().coerceAtLeast(1), MUTED, 3 * dp, 3 * dp)
+                }
+                contentDescription = "Aktuelle Farbe zur Palette hinzufügen"
                 setOnClickListener {
                     val c = color()
                     if (c !in palette) {
@@ -2409,35 +2509,41 @@ class MainActivity : Activity() {
                         fillPalette()
                     }
                 }
-            })
+            }, cell())
         }
         fillPalette()
         show()
+        fun gapAbove(px: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = px }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(wheel)
-            addView(TextView(this@MainActivity).apply { text = "Helligkeit" }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            addView(value, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            // Old color left, new right, hex field next to them.
+            val p = (14 * dp).toInt()
+            setPadding(p, p, p, p)
             addView(LinearLayout(this@MainActivity).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                addView(old, LinearLayout.LayoutParams((48 * dp).toInt(), (36 * dp).toInt()))
-                addView(new, LinearLayout.LayoutParams((48 * dp).toInt(), (36 * dp).toInt()))
-                addView(hex, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = (12 * dp).toInt() })
-            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            addView(TextView(this@MainActivity).apply {
-                text = "Palette (lange drücken entfernt)"
-                setPadding(0, (12 * dp).toInt(), 0, 0)
-            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            addView(HorizontalScrollView(this@MainActivity).apply { addView(paletteRow) }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                addView(uiText("Farbe", 15f, TEXT, medium = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(uiText("Hex", 12f, MUTED).apply { setPadding(0, 0, (8 * dp).toInt(), 0) })
+                addView(hex, LinearLayout.LayoutParams((96 * dp).toInt(), (32 * dp).toInt()))
+            })
+            addView(wheel, LinearLayout.LayoutParams((232 * dp).toInt(), (232 * dp).toInt()).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = (14 * dp).toInt()
+            })
+            addView(valueLabel, gapAbove((14 * dp).toInt()))
+            addView(value, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            // Old color left, new right; tap the old one to go back to it.
+            addView(LinearLayout(this@MainActivity).apply {
+                background = rounded(Color.TRANSPARENT, 8f)
+                clipToOutline = true
+                addView(old, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                addView(new, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, (32 * dp).toInt()).apply { topMargin = (12 * dp).toInt() })
+            addView(uiText("Palette (lange drücken entfernt)", 12f, MUTED), gapAbove((14 * dp).toInt()))
+            addView(paletteGrid, gapAbove((6 * dp).toInt()))
         }
-        AlertDialog.Builder(this)
-            .setTitle("Farbe")
-            .setView(ScrollView(this).apply { addView(padded(box)) })
-            .setPositiveButton("OK") { _, _ -> onPick(color()) }
-            .setNegativeButton("Abbrechen", null)
-            .show()
+        popover(anchor, ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(box)
+        }, 296, beside)
     }
 
     // Slow file work runs off the UI thread; the result shows as a toast.
