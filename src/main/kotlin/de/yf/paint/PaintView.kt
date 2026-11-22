@@ -1155,6 +1155,56 @@ class PaintView(context: Context) : View(context) {
         onEdit()
     }
 
+    // Undo steps for the history slider: position = number of done steps, size = done + undone.
+    val historyPos get() = history.size
+    val historySize get() = history.size + redoStack.size
+
+    // Name of step i (0 = oldest), done or undone.
+    fun stepLabel(i: Int): String {
+        val op = if (i < history.size) history[i] else redoStack[redoStack.size - 1 - (i - history.size)]
+        val what = when (op) {
+            is Stroke -> when {
+                op.erase -> "Radieren"
+                op.brush.smudge > 0f -> "Wischen"
+                op.fill -> "Gefüllte Form"
+                else -> op.brush.name
+            }
+            is Clear -> "Leeren"
+            is Transform -> "Transformieren"
+            is Fill -> "Füllen"
+            is Gradient -> "Verlauf"
+            is Filter -> op.kind.label
+            is Liquify -> "Verflüssigen"
+            is Structure -> return "Ebenen geändert"
+        }
+        return "$what · ${op.layer.name}"
+    }
+
+    // Jumps to history position n: undoes or redoes as many steps as needed. Each touched layer is rebuilt
+    // once at the end instead of once per step.
+    fun goTo(n: Int) {
+        commitSelection()
+        val touched = LinkedHashSet<Layer>()
+        while (history.size > n) {
+            val op = history.removeAt(history.lastIndex)
+            redoStack.add(op)
+            if (op is Structure) setLayers(op.before, op.activeBefore) else touched += op.layer
+        }
+        touched.forEach { rebuild(it) }
+        while (history.size < n && redoStack.isNotEmpty()) {
+            val op = redoStack.removeAt(redoStack.lastIndex)
+            history.add(op)
+            if (op is Structure) {
+                setLayers(op.after, op.activeAfter)
+            } else {
+                render(op.layer.canvas, op)
+                checkpoint(op.layer)
+            }
+        }
+        invalidate()
+        onEdit()
+    }
+
     // Clears the selection of the active layer, or all of it. A history entry, so undo brings it back.
     fun clear() {
         commitSelection()
