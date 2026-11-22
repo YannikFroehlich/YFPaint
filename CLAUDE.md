@@ -1,0 +1,50 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+YF Paint is a drawing app for Android tablets with a stylus. It is built and tested on a Samsung Galaxy Tab S7+ (SM-T970, Android 13) with S Pen. Kotlin, no UI framework: one `Activity`, one custom `View`, and only two AndroidX libraries (`graphics-core` for front-buffered rendering, `input-motionprediction`).
+
+## Build and run
+
+Requirements: JDK 17, Android SDK platform 36. `local.properties` (gitignored) holds `sdk.dir`, or set `ANDROID_HOME`.
+
+```powershell
+.\gradlew.bat assembleDebug      # APK in build/outputs/apk/debug/
+.\gradlew.bat installDebug       # build + install on the connected device
+```
+
+There are no tests and no lint setup. To verify a change, install it on the tablet. adb is at `$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe` (not on PATH).
+
+- Before reinstalling, leave the app once (Home) so autosave runs. `adb install` kills the app without saving.
+- `INSTALL_FAILED_UPDATE_INCOMPATIBLE` means the installed build was signed with a different debug key. Uninstalling deletes `files/autosave.yfpaint`. The app is debuggable, so back it up first: `adb exec-out run-as de.yf.paint cat files/autosave.yfpaint > backup.yfpaint`.
+
+## Project layout
+
+Single-module project: the root `build.gradle.kts` is the app module (no `app/` folder), sources are in `src/main/kotlin/de/yf/paint/`. AGP 9 compiles Kotlin itself, so there is no `kotlin-android` plugin. The UI is built in code in `MainActivity`; there are no XML layouts or resources. It uses the plain `Activity` API (`startActivityForResult`), not AppCompat or Jetpack.
+
+UI strings and the README are German; code comments are English.
+
+## Architecture
+
+**Coordinates.** The document has a fixed size, set at first layout (screen size). `PaintView.docToScreen` / `screenToDoc` map between document and screen. Zoom, pan, rotation and DeX resizing only change this matrix. All stroke points are stored in document coordinates.
+
+**Layers and history.** Each `Layer` is a full-size bitmap. Finished operations are drawn into it once; `onDraw` only composites the bitmaps (`composite()`), plus the live stroke or floating selection in an offscreen layer. History holds operations (`Stroke`, `Clear`, `Transform`), not images. Undo clears the layer, draws its `base` bitmap (pixels loaded from a project file), then replays all remaining ops of that layer (`rebuild()`).
+
+**Determinism is the core invariant.** Replay and the wet layer both require that an op renders to identical pixels every time:
+- Each `Stroke` has a `seed` for stamp rotation. `StrokeRenderer.Cursor` owns the `Random` and always consumes it, even for culled stamps.
+- Drawing a stroke in pieces through `StrokeRenderer.drawMore` with a `Cursor` must give the same pixels as `draw` at once. Keep this when changing brushes.
+- Marker opacity (`Brush.opacity`) is applied once per stroke via `saveLayerAlpha`, so overlaps inside one stroke do not darken.
+
+**Low-latency path (`WetLayer`).** The stroke in progress is drawn into a front-buffered `LowLatencyCanvasView` that lies over `PaintView`. Its state lives only on the render thread; the UI thread hands data over with `view.execute { }`. Each frame it wipes the last predicted tail (pixel-aligned rect) and redraws the real ink inside it, using the same renderer with `limit` and `cull`. On stroke end, `PaintView.push` draws the stroke into the layer and `release()` clears the wet layer in the same frame. This path is only used when `wetExact()` is true (no eraser, no stroke or layer transparency, no blend mode, no visible layer above). Everything else falls back to `invalidate()` and normal drawing.
+
+**Input.** After a stylus has been seen, fingers only navigate (palm rejection). Two fingers pan/zoom the view, or scale/rotate a floating selection. `FLAG_CANCELED` on up discards a stroke the system decided was a palm. Historical (batched) points are used for every move. Pressure is smoothed with `PRESSURE_SMOOTHING`.
+
+**Selection.** Modes `DRAW -> LASSO -> TRANSFORM -> commit`. The lassoed area is lifted into its own bitmap and floats with a matrix. Commit pushes a `Transform` op; undo while floating cancels it. Most actions (`active =`, `undo`, `export`, `snapshot`, ...) commit a floating selection first.
+
+**Files.** `.yfpaint` is a zip with `project.json` and `layer<i>.png` (bottom first); only pixels are saved, no undo history. `readProject` treats the file as untrusted and checks sizes (max 8192 px per side, every layer equal to the image size) before allocating bitmaps. File work runs on background threads; errors are caught as `Throwable` (out of memory included) so the current picture stays unchanged. Autosave writes `filesDir/autosave.yfpaint` in `onStop` via temp file and rename. Autosave is blocked until the restore at startup has finished, and an unreadable autosave is moved to `autosave-defekt.yfpaint`.
+
+## Conventions
+
+- `ponytail:` comments mark deliberate simplifications with a known limit and upgrade path (no tiling, O(n) undo replay, O(n) wet-layer redraw). Read them before changing those areas.
+- Calibration knobs are constants tuned by feel on the device: `MIN_WIDTH` and `PRESSURE_GAMMA` in `Brush.kt`, `PRESSURE_SMOOTHING` in `PaintView.kt`.
+- The README lists features, controls and known limits (`Bekannte Grenzen`). Update it when behavior changes.
