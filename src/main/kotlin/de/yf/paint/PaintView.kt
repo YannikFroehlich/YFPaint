@@ -232,6 +232,8 @@ class PaintView(context: Context) : View(context) {
     // Three fingers dragged: axis 1 = vertical (dy), 2 = horizontal (dx), screen px from where they started;
     // axis 0 = the gesture ended.
     var onAdjust: (axis: Int, delta: Float) -> Unit = { _, _ -> }
+    // Undo or redo (button or finger tap) took back or brought back a step; the text names it.
+    var onStep: (String) -> Unit = {}
     var mode = Mode.DRAW
         private set(v) {
             field = v
@@ -1346,6 +1348,7 @@ class PaintView(context: Context) : View(context) {
         redoStack.add(op)
         if (op is Structure) setLayers(op.before, op.activeBefore) else rebuild(op.layer)
         onEdit()
+        onStep("Rückgängig: " + stepLabel(history.size))
     }
 
     fun redo() {
@@ -1361,6 +1364,7 @@ class PaintView(context: Context) : View(context) {
             invalidate()
         }
         onEdit()
+        onStep("Wiederholen: " + stepLabel(history.size - 1))
     }
 
     // Undo steps for the history slider: position = number of done steps, size = done + undone.
