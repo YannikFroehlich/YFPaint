@@ -551,7 +551,7 @@ class MainActivity : Activity() {
             guideButton.contentDescription = if (pv.mode == PaintView.Mode.GUIDE) "Hilfslinien: Fertig" else pv.guide?.type?.label ?: "Hilfslinien und Referenzbild"
             val guideState = when {
                 pv.mode == PaintView.Mode.GUIDE -> 2
-                pv.guide != null || refBitmap != null -> 1
+                pv.guide != null || pv.ruler != null || refBitmap != null -> 1
                 else -> 0
             }
             // One accent slides between the drawing tools (toolPill); a second one at the same time (a fill tool while
@@ -2035,6 +2035,7 @@ class MainActivity : Activity() {
         val pv = paintView
         val g = pv.guide
         val items = ArrayList<Pair<String, () -> Unit>>()
+        items += (if (pv.ruler != null) "✓ " else "") + "Lineal" to { pv.toggleRuler(); pv.onChange() }
         for (t in GuideType.entries) items += (if (g?.type == t) "✓ " else "") + t.label to {
             if (g?.type != t) pv.guide = Guide.default(t, pv.docW, pv.docH)
             pv.onEdit()

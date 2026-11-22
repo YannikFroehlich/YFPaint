@@ -32,6 +32,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Zuletzt benutzte Farben:** die letzten vier Farben, mit denen gemalt, gefüllt oder ein Verlauf gezogen wurde, stehen kleiner über der Palette in der Farbleiste (ohne die, die schon Schnellfarben sind)
 - **Größe und Deckkraft pro Pinsel:** jeder Pinsel und der Radierer merken sich Größe und Deckkraft; beim Wechseln kommen die zuletzt benutzten zurück. Die Deckkraft wirkt auf Striche und Formen (zusätzlich zur Deckkraft des Pinsels), nicht auf Füllen und Verläufe.
 - **Hilfslinien:** 1-, 2- und 3-Punkt-Perspektive und isometrisches Raster. Fluchtpunkte lassen sich verschieben, auch außerhalb der Leinwand. Pinselstriche rasten an den Linien ein (abschaltbar). Die Hilfslinien werden mit dem Bild gespeichert.
+- **Lineal:** ein durchscheinendes Lineal über der Leinwand, mit zwei Fingern verschieben und drehen (rastet in 15°-Schritten ein, zeigt dabei den Winkel). Pinselstriche, die auf oder nahe am Lineal beginnen, laufen genau an seiner Kante entlang.
 - **Text:** mehrzeilig, Größe, fünf Schriften, fett; landet als neue Ebene und lässt sich gleich verschieben, drehen und skalieren
 - **Bilder importieren** aus der Galerie oder direkt von der Kamera, als neue Ebene
 - **Referenzbild:** ein Bild schwebt über der Leinwand, lässt sich verschieben und mit zwei Fingern skalieren; antippen nimmt die Farbe daraus
@@ -60,6 +61,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Hilfslinien | Hilfslinien-Button (Fluchtpunkt-Symbol): Perspektive oder isometrisch wählen, „Punkte verschieben“ (dann die orangen Punkte mit dem Stift ziehen, zum Beenden den nun bernsteinfarbenen Button antippen), „Pinsel rastet an Linien ein“ an/aus, „Hilfslinien aus“. Ein Strich nimmt die Linie, deren Richtung am besten zur ersten Bewegung passt. |
 | Text | Werkzeug „Text“, an die gewünschte Stelle tippen, Text eingeben. Danach verschieben, drehen, skalieren wie beim Transformieren, „Auswahl“ → „Fertig“. Farbe = aktuelle Farbe. |
 | Bild importieren | Bildname oben links → „Bild importieren…“ oder „Foto aufnehmen…“. Das Bild wird auf die Leinwand verkleinert, mittig als neue Ebene eingefügt und kann gleich transformiert werden. Fotos landen auch in `Bilder/YFPaint`. |
+| Lineal | Hilfslinien-Button → „Lineal“ (an/aus). Zwei Finger auf dem Lineal verschieben und drehen es statt der Ansicht. Mit dem Stift auf oder bis kurz neben dem Lineal ansetzen: der Strich folgt der näheren Kante. |
 | Referenzbild | Hilfslinien-Button → „Referenzbild öffnen…“. Ziehen = verschieben, zwei Finger = Größe, antippen = Farbe übernehmen. „Referenzbild schließen“ im selben Menü. |
 | Werkzeug | Werkzeug-Button (zeigt das Symbol des gewählten Werkzeugs): Pinsel, Füllen, Verläufe, Linie, Rechteck, Ellipse, Verflüssigen, Text, „Optionen…“ (Toleranz, Bild als Ganzes füllen, Formen gefüllt, Glättung). Verlauf und Formen: mit dem Stift ziehen. Füllen: antippen. |
 | Anpassungen, Filter, Leinwand | Bild-Button (Regler-Symbol): Anpassung oder Filter wählen (wirkt auf die aktive Ebene oder ihre Maske), „Einstellungsebene…“, „Auf Auswahl zuschneiden“, „Größe ändern…“ |
@@ -154,7 +156,8 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Symmetrie, gefüllte Formen, Verläufe und Füllen laufen ohne den Front-Buffer.
 - Füllen und Zauberstab rechnen im Hintergrund, auf großen Leinwänden dauert das spürbar (Hinweis „Wird berechnet…“, bei 3840 × 2160 etwa eine halbe Sekunde). Bis das Ergebnis da ist, nehmen sie keinen weiteren Tipp an.
 - Jede Füllung behält ihre Maske für Undo im Speicher (ein Byte pro Pixel der gefüllten Fläche).
-- Kein Lineal und kein Polygon-Werkzeug. Gerade Linien gehen mit dem Werkzeug „Linie“, über die Form-Erkennung oder mit Hilfslinien.
+- Kein Polygon-Werkzeug. Gerade Linien gehen mit dem Lineal, dem Werkzeug „Linie“, über die Form-Erkennung oder mit Hilfslinien.
+- Das Lineal wird nicht gespeichert und verschwindet beim Wechsel des Bildes. Ein Finger allein bewegt es nicht. Es wirkt nur auf Pinsel und Radierer, nicht auf Formen und Verläufe.
 - Einrasten wirkt nur auf Pinselstriche, nicht auf Linie, Rechteck und Ellipse. Mit Einrasten gibt es keine Form-Erkennung.
 - Text wird beim Einfügen zu Pixeln und lässt sich danach nicht mehr als Text bearbeiten.
 - Es gibt ein Referenzbild, nicht mehrere. Seine Position wird nicht gespeichert, nur das Bild.

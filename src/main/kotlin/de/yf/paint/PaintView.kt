@@ -61,6 +61,12 @@ private const val FILL_NOTE_MS = 300L
 private const val GRAB_PX = 48f
 // Screen distance the pen moves before a snapping stroke picks the guide line it follows.
 private const val SNAP_DECIDE_PX = 12f
+// Ruler: width of its band on screen, and how far beyond its edge a stroke may start and still run along it.
+private const val RULER_WIDTH_PX = 150f
+private const val RULER_REACH_PX = 50f
+// While turned, the ruler sticks to multiples of RULER_STEP_DEG (in the picture) within RULER_SNAP_DEG.
+private const val RULER_STEP_DEG = 15f
+private const val RULER_SNAP_DEG = 2f
 
 // What dragging one finger does. AUTO: draws until a pen was used, then nothing (palm rejection).
 enum class FingerDrag(val label: String) { AUTO("Automatisch"), DRAW("Zeichnen"), PAN("Verschieben"), NONE("Nichts") }
@@ -201,6 +207,20 @@ class PaintView(context: Context) : View(context) {
             invalidate()
         }
     var snap = true
+    // Straight edge over the picture (not part of it, not saved): an endless band through (x, y) in document
+    // coordinates at angle deg. Two fingers on it move and turn it; brush strokes that start on or near it run
+    // along its nearer edge. null = off.
+    class Ruler(var x: Float, var y: Float, var deg: Float)
+    var ruler: Ruler? = null
+        set(v) {
+            field = v
+            invalidate()
+        }
+    // Ruler edge the stroke in progress runs along: a point and unit direction in document coordinates.
+    private var rulerLine: FloatArray? = null
+    // Two fingers hold the ruler (this gesture moves it, not the view); its unsnapped angle meanwhile.
+    private var rulerGrab = false
+    private var rulerRaw = 0f
     // Guide of the stroke in progress (null = not snapping) and the line it follows, once its direction is clear.
     private var snapGuide: Guide? = null
     private var snapDir: PointF? = null
@@ -276,7 +296,7 @@ class PaintView(context: Context) : View(context) {
     private var shaped = false
     private val holdToShape = Runnable {
         val s = current ?: return@Runnable
-        if (direct != null || shaped || snapGuide != null) return@Runnable
+        if (direct != null || shaped || snapGuide != null || rulerLine != null) return@Runnable
         val pts = recognizeShape(s.points) ?: return@Runnable
         s.points.clear()
         s.points.addAll(pts)
@@ -363,6 +383,17 @@ class PaintView(context: Context) : View(context) {
     private val opPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val atopPaint = Paint().apply { blendMode = BlendMode.SRC_ATOP }
     private val selTint = Paint().apply { color = 0x4D2060FF }
+    private val rulerFill = Paint().apply { color = 0x73303036 }
+    private val rulerLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xD0FFFFFF.toInt()
+        strokeWidth = 2f
+    }
+    private val rulerText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 30f
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
     private val guidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = 0x9000A0FF.toInt()
@@ -466,6 +497,11 @@ class PaintView(context: Context) : View(context) {
     private fun endNav(fling: Boolean) {
         if (navIds == null) return
         navIds = null
+        if (rulerGrab) {
+            rulerGrab = false
+            invalidate()
+            return
+        }
         if (!navMoved) return
         val target = Matrix(docToScreen)
         val zoom = target.mapRadius(1f)
@@ -541,6 +577,85 @@ class PaintView(context: Context) : View(context) {
             canvas.drawCircle(hoverX, hoverY, size / 2, linePaint)
         }
         canvas.restore()
+        ruler?.let { drawRuler(canvas, it) }
+    }
+
+    // Ruler on (across the middle of the screen, level on screen) or off.
+    fun toggleRuler() {
+        ruler = if (ruler != null) null else {
+            val p = floatArrayOf(width / 2f, height / 2f, width / 2f + 1f, height / 2f).also { screenToDoc.mapPoints(it) }
+            Ruler(p[0], p[1], Math.toDegrees(atan2(p[3] - p[1], p[2] - p[0]).toDouble()).toFloat())
+        }
+    }
+
+    // The ruler on screen: its point and the unit direction of its line.
+    private fun rulerOnScreen(r: Ruler): FloatArray {
+        val a = Math.toRadians(r.deg.toDouble())
+        val p = floatArrayOf(r.x, r.y, r.x + cos(a).toFloat(), r.y + sin(a).toFloat())
+        docToScreen.mapPoints(p)
+        val len = hypot(p[2] - p[0], p[3] - p[1])
+        return floatArrayOf(p[0], p[1], (p[2] - p[0]) / len, (p[3] - p[1]) / len)
+    }
+
+    // Signed screen distance of (sx, sy) from the ruler's middle line.
+    private fun rulerDist(r: Ruler, sx: Float, sy: Float): Float {
+        val (cx, cy, ux, uy) = rulerOnScreen(r)
+        return (sx - cx) * -uy + (sy - cy) * ux
+    }
+
+    // A translucent band across the screen with ticks along both edges; while held, its angle in the picture.
+    private fun drawRuler(canvas: Canvas, r: Ruler) {
+        val (cx, cy, ux, uy) = rulerOnScreen(r)
+        val half = RULER_WIDTH_PX / 2
+        // Drawn around the point of the line nearest the screen center, long enough to cross the whole screen.
+        val mid = (width / 2f - cx) * ux + (height / 2f - cy) * uy
+        val reach = hypot(width.toFloat(), height.toFloat())
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.rotate(Math.toDegrees(atan2(uy, ux).toDouble()).toFloat())
+        canvas.drawRect(mid - reach, -half, mid + reach, half, rulerFill)
+        canvas.drawLine(mid - reach, -half, mid + reach, -half, rulerLinePaint)
+        canvas.drawLine(mid - reach, half, mid + reach, half, rulerLinePaint)
+        val step = 24f
+        for (k in ((mid - reach) / step).toInt()..((mid + reach) / step).toInt()) {
+            val x = k * step
+            val l = if (k % 5 == 0) 22f else 11f
+            canvas.drawLine(x, -half, x, -half + l, rulerLinePaint)
+            canvas.drawLine(x, half, x, half - l, rulerLinePaint)
+        }
+        if (rulerGrab) {
+            // Counterclockwise from the picture's horizontal, 0..179.
+            val deg = ((-r.deg).roundToInt() % 180 + 180) % 180
+            canvas.drawText("$deg°", 0f, rulerText.textSize / 3, rulerText)
+        }
+        canvas.restore()
+    }
+
+    // Moves the ruler by a screen-space matrix (the fingers' move and turn).
+    private fun moveRuler(r: Ruler, t: Matrix) {
+        val a = Math.toRadians(r.deg.toDouble())
+        val p = floatArrayOf(r.x, r.y, r.x + cos(a).toFloat(), r.y + sin(a).toFloat())
+        docToScreen.mapPoints(p)
+        t.mapPoints(p)
+        screenToDoc.mapPoints(p)
+        r.x = p[0]
+        r.y = p[1]
+        r.deg = Math.toDegrees(atan2(p[3] - p[1], p[2] - p[0]).toDouble()).toFloat()
+    }
+
+    // The ruler edge a stroke starting at screen point (sx, sy) runs along (the nearer one), or null if too far.
+    // The stroke's middle runs on the edge.
+    private fun rulerEdge(sx: Float, sy: Float): FloatArray? {
+        val r = ruler ?: return null
+        val (cx, cy, ux, uy) = rulerOnScreen(r)
+        val d = (sx - cx) * -uy + (sy - cy) * ux
+        val half = RULER_WIDTH_PX / 2
+        if (abs(d) > half + RULER_REACH_PX) return null
+        val side = if (d < 0) -half else half
+        val p = floatArrayOf(cx - uy * side, cy + ux * side, cx - uy * side + ux, cy + ux * side + uy)
+        screenToDoc.mapPoints(p)
+        val len = hypot(p[2] - p[0], p[3] - p[1])
+        return floatArrayOf(p[0], p[1], (p[2] - p[0]) / len, (p[3] - p[1]) / len)
     }
 
     // The selection shape being drawn right now, if any.
@@ -852,6 +967,20 @@ class PaintView(context: Context) : View(context) {
         val angle = Math.toDegrees(atan2(dy, dx).toDouble()).toFloat()
         if (ids != navIds) {
             viewAnim?.cancel()
+            val r = ruler
+            rulerGrab = r != null && floating == null &&
+                abs(rulerDist(r, e.getX(a), e.getY(a))) < RULER_WIDTH_PX / 2 + RULER_REACH_PX &&
+                abs(rulerDist(r, e.getX(b), e.getY(b))) < RULER_WIDTH_PX / 2 + RULER_REACH_PX
+            if (r != null && rulerGrab) {
+                // Its point moves under the fingers (same line), so the angle shows there and it turns about them.
+                val (cx, cy, ux, uy) = rulerOnScreen(r)
+                val k = (fx - cx) * ux + (fy - cy) * uy
+                val p = floatArrayOf(cx + ux * k, cy + uy * k).also { screenToDoc.mapPoints(it) }
+                r.x = p[0]
+                r.y = p[1]
+                rulerRaw = r.deg
+                tapMoved = true // letting go is no undo tap
+            }
             navMoved = false
             navVx = 0f
             navVy = 0f
@@ -863,7 +992,18 @@ class PaintView(context: Context) : View(context) {
             var rot = angle - lastAngle
             if (rot > 180) rot -= 360 else if (rot < -180) rot += 360
             val place = floating?.place?.takeIf { it.kind == TransformKind.FREE }
-            if (place != null) {
+            val held = ruler?.takeIf { rulerGrab }
+            if (held != null) {
+                // Moved and turned, not scaled. Turned from the unsnapped angle, then stuck to a step if close.
+                t.postRotate(rot, fx, fy)
+                held.deg = rulerRaw
+                moveRuler(held, t)
+                rulerRaw = held.deg
+                val near = RULER_STEP_DEG * (held.deg / RULER_STEP_DEG).roundToInt()
+                if (abs(held.deg - near) < RULER_SNAP_DEG) held.deg = near
+                // onTouchEvent returns before its own invalidate() when no pen action runs.
+                invalidate()
+            } else if (place != null) {
                 t.postScale(span / lastSpan, span / lastSpan, fx, fy)
                 t.postRotate(rot, fx, fy)
                 // The gesture is in screen space, the placement matrix in document space.
@@ -1499,6 +1639,7 @@ class PaintView(context: Context) : View(context) {
         guide = p.guide
         active = p.active
         editMask = false
+        ruler = null // its place belongs to the old picture
         selMask = null
         mode = Mode.DRAW // also notifies onChange
         fit()
@@ -1588,6 +1729,7 @@ class PaintView(context: Context) : View(context) {
         current = null
         preview = null
         snapGuide = null
+        rulerLine = null
         shaped = false
         selDragging = false
         if (selTool == SelTool.LASSO) selPts = null // a polygon keeps its corners between touches
@@ -1671,6 +1813,11 @@ class PaintView(context: Context) : View(context) {
         }
         lastTilt = tilt
         toDoc(x, y)
+        rulerLine?.let { l ->
+            val k = (pt[0] - l[0]) * l[2] + (pt[1] - l[1]) * l[3]
+            pt[0] = l[0] + l[2] * k
+            pt[1] = l[1] + l[3] * k
+        }
         val g = snapGuide
         if (g != null && current?.points?.isNotEmpty() == true) {
             val dx = pt[0] - startX
@@ -1720,7 +1867,9 @@ class PaintView(context: Context) : View(context) {
             sym = if (smudge) null else currentSym(), mask = if (smudge) null else selMask,
         )
         current = s
-        snapGuide = guide?.takeIf { snap }
+        // On or near the ruler the stroke runs along its edge; guides don't apply then.
+        rulerLine = rulerEdge(e.getX(i), e.getY(i))
+        snapGuide = guide?.takeIf { snap && rulerLine == null }
         snapDir = null
         smoothP = e.getPressure(i)
         smoothV = 0f
