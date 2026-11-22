@@ -274,9 +274,13 @@ class MainActivity : Activity() {
     private val recentColors = ArrayList<Int>()
     private lateinit var recentBar: LinearLayout
     private var recentShown = emptyList<Int>()
-    // Size last used per brush name and for the eraser (prefs "brushSizes"). sizeKey: what the current size belongs to.
+    // Size and opacity last used per brush name and for the eraser (prefs "brushSizes", "brushOpacities").
+    // sizeKey: what the current values belong to.
     private val brushSizes = HashMap<String, Float>()
+    private val brushOpacities = HashMap<String, Float>()
     private var sizeKey = ""
+    // Size or opacity while three fingers change it (PaintView.onAdjust).
+    private lateinit var hud: TextView
     private lateinit var titleView: TextView
     // Reference picture over the canvas: drag to move, pinch to resize, tap to pick a color from it.
     private lateinit var refView: ImageView
@@ -320,7 +324,10 @@ class MainActivity : Activity() {
             for (i in 0 until arr.length()) recentColors += arr.getInt(i) or 0xFF000000.toInt()
             val sizes = JSONObject(prefs.getString("brushSizes", "{}")!!)
             for (k in sizes.keys()) brushSizes[k] = sizes.getDouble(k).toFloat().coerceIn(1f, MAX_SIZE.toFloat())
+            val opacities = JSONObject(prefs.getString("brushOpacities", "{}")!!)
+            for (k in opacities.keys()) brushOpacities[k] = opacities.getDouble(k).toFloat().coerceIn(0.05f, 1f)
         }
+        paintView.opacity = prefs.getFloat("opacity", 1f).coerceIn(0.05f, 1f)
         sizeKey = paintView.brush.name
         paintView.onColorUsed = { c ->
             if (recentColors.firstOrNull() != c) {
@@ -446,11 +453,29 @@ class MainActivity : Activity() {
             contentDescription = "Pinselgröße"
             onChange { paintView.size = it.toFloat(); sizeLabel.text = "$it" }
         }
+        // Opacity below the size, only while it is under 100 %. Tap = back to 100 %.
+        val opacityLabel = uiText("", 11f, MUTED, medium = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, (6 * dp).toInt(), 0, (2 * dp).toInt())
+            tooltipText = "Deckkraft (antippen = 100 %)"
+            setOnClickListener { paintView.opacity = 1f; paintView.onChange() }
+        }
+        // Shows size or opacity while three fingers change it.
+        hud = uiText("", 15f, TEXT, medium = true).apply {
+            background = rounded(SURFACE, 12f, BORDER)
+            elevation = 8 * dp
+            setPadding((16 * dp).toInt(), (10 * dp).toInt(), (16 * dp).toInt(), (10 * dp).toInt())
+            visibility = View.GONE
+        }
         // Accent = the current tool or mode, raised = switched on (symmetry, selection, guides, layer panel).
         fun refresh() {
             val pv = paintView
-            followBrushSize()
+            followBrush()
             pv.size.roundToInt().let { if (sizeBar.progress != it) sizeBar.progress = it }
+            val pct = (pv.opacity * 100).roundToInt()
+            opacityLabel.text = "$pct %"
+            opacityLabel.contentDescription = "Deckkraft $pct %, antippen für 100 %"
+            opacityLabel.visibility = if (pct < 100) View.VISIBLE else View.GONE
             refreshRecent()
             (colorChip.background as GradientDrawable).setColor(pv.color)
             for (k in 0 until swatchBar.childCount) {
@@ -491,6 +516,21 @@ class MainActivity : Activity() {
             refreshLayers()
         }
         paintView.onChange = { refresh() }
+        // Three-finger drag: up = bigger, down = smaller (double or half every 150 dp); right = more opaque, left = less
+        // (100 % over 400 dp). Measured from the values when the gesture started.
+        var adjustFrom: Pair<Float, Float>? = null
+        paintView.onAdjust = { axis, delta ->
+            val pv = paintView
+            val (size0, opacity0) = adjustFrom ?: (pv.size to pv.opacity).also { adjustFrom = it }
+            when (axis) {
+                1 -> pv.size = (size0 * 2f.pow(-delta / (150 * dp))).coerceIn(1f, MAX_SIZE.toFloat())
+                2 -> pv.opacity = (opacity0 + delta / (400 * dp)).coerceIn(0.05f, 1f)
+                else -> adjustFrom = null
+            }
+            hud.text = if (axis == 1) "Größe ${pv.size.roundToInt()} px" else "Deckkraft ${(pv.opacity * 100).roundToInt()} %"
+            hud.visibility = if (axis == 0) View.GONE else View.VISIBLE
+            refresh()
+        }
         paintView.onEdit = {
             changedSinceVersion = true
             paintView.removeCallbacks(autosaveSoon)
@@ -661,6 +701,7 @@ class MainActivity : Activity() {
                 addView(divider(vertical = true))
                 addView(sizeLabel)
                 addView(uiText("px", 11f, MUTED))
+                addView(opacityLabel)
                 // A SeekBar stood upright: laid out 160 × 40 dp, centered in a 40 × 160 dp box, rotated about its center.
                 addView(FrameLayout(this@MainActivity).apply {
                     addView(sizeBar, FrameLayout.LayoutParams((160 * dp).toInt(), (40 * dp).toInt(), Gravity.CENTER))
@@ -690,6 +731,9 @@ class MainActivity : Activity() {
                 bottomMargin = margin
             })
             addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+            addView(hud, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                topMargin = belowTop
+            })
         })
     }
 
@@ -1777,14 +1821,20 @@ class MainActivity : Activity() {
         shown.forEachIndexed { i, c -> recentBar.getChildAt(i).background = swatch(c, !paintView.eraser && c == paintView.color) }
     }
 
-    // Every brush, and the eraser, keeps its own size: when the current one changes, the size it had last comes back.
-    private fun followBrushSize() {
+    // Every brush, and the eraser, keeps its own size and opacity: when the current one changes, the values it had
+    // last come back (a brush without any keeps the current ones).
+    private fun followBrush() {
         val key = if (paintView.eraser) ERASER_SIZE_KEY else paintView.brush.name
         if (key == sizeKey) return
         brushSizes[sizeKey] = paintView.size
+        brushOpacities[sizeKey] = paintView.opacity
         sizeKey = key
         brushSizes[key]?.let { paintView.size = it }
-        prefs.edit().putString("brushSizes", JSONObject(brushSizes as Map<*, *>).toString()).apply()
+        brushOpacities[key]?.let { paintView.opacity = it }
+        prefs.edit()
+            .putString("brushSizes", JSONObject(brushSizes as Map<*, *>).toString())
+            .putString("brushOpacities", JSONObject(brushOpacities as Map<*, *>).toString())
+            .apply()
     }
 
     // Perspective/isometric guides, snapping, reference picture.
@@ -1998,6 +2048,7 @@ class MainActivity : Activity() {
         prefs.edit()
             .putInt("color", paintView.color)
             .putFloat("size", paintView.size)
+            .putFloat("opacity", paintView.opacity)
             .putString("brush", paintView.brush.name)
             .putFloat("curvePressure", paintView.curves.pressure)
             .putFloat("curveTilt", paintView.curves.tilt)
