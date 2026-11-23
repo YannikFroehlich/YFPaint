@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
+import android.animation.TimeInterpolator
 import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.content.res.ColorStateList
@@ -59,6 +60,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.Window
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -363,45 +365,201 @@ private class BrushPreview(context: Context) : View(context) {
     }
 }
 
+private fun Animator.then(f: () -> Unit) = apply {
+    addListener(object : AnimatorListenerAdapter() {
+        override fun onAnimationEnd(a: Animator) = f()
+    })
+}
+
 // The ring that follows the pen while a color is dragged from the color chip onto the picture: top half the color
-// under the pen (picked; null off the picture or back on the rail, then it shows the current one), bottom half the
-// current color, a small ring marks the point it reads. Lies over everything and takes no touches.
+// under the pen (null off the picture or back on the rail, then the current one), bottom half the current color, a
+// small ring marks the point it reads. It springs open from the pen (start), the top half fades between colors
+// (move), and it shrinks away (cancel) or turns into a drop that flies in an arc to the chip and splashes there
+// (land). Lies over everything and takes no touches. Platform animators only, so "remove animations" skips it all.
 private class ColorLoupe(context: Context) : View(context) {
+    private val d = resources.displayMetrics.density
     private var px = 0f
     private var py = 0f
-    private var picked: Int? = null
     private var current = 0
+    // Color in the top half, fading towards target.
+    private var top = 0
+    private var target = 0
+    // Ring size: 0 = gone, 1 = full; the opening spring overshoots a little.
+    private var k = 0f
+    private var dropX = 0f
+    private var dropY = 0f
+    private var dropR = 0f
+    private var dropColor = 0
+    private var splashX = 0f
+    private var splashY = 0f
+    private var splashR = 0f
+    private var splashA = 0f
+    private var anim: Animator? = null
+    private var fade: ValueAnimator? = null
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val oval = RectF()
 
-    fun show(x: Float, y: Float, picked: Int?, current: Int) {
+    private fun animator(ms: Long, interpolator: TimeInterpolator, step: (Float) -> Unit) =
+        ValueAnimator.ofFloat(0f, 1f).also {
+            it.duration = ms
+            it.interpolator = interpolator
+            it.addUpdateListener { a ->
+                step(a.animatedValue as Float)
+                invalidate()
+            }
+        }
+
+    // Ends the running animation at once, so a landing drop still arrives (onLanded runs). A finished one is left
+    // alone: end() on a finished ValueAnimator plays it to its end again, listeners and all, which hid the loupe.
+    private fun finish() {
+        anim?.takeIf { it.isStarted }?.end()
+        anim = null
+    }
+
+    private fun run(a: Animator) {
+        finish()
+        anim = a
+        a.start()
+    }
+
+    fun start(x: Float, y: Float, current: Int) {
+        finish()
         px = x
         py = y
-        this.picked = picked
         this.current = current
+        top = current
+        target = current
+        dropR = 0f
+        splashA = 0f
+        alpha = 1f
+        visibility = VISIBLE
+        run(animator(Motion.ENTER_MS, Spring(0.55f)) { k = it })
+    }
+
+    fun move(x: Float, y: Float, picked: Int?) {
+        px = x
+        py = y
+        val t = picked ?: current
+        if (t != target) {
+            target = t
+            fade?.cancel()
+            fade = ValueAnimator.ofArgb(top, t).apply {
+                duration = 120
+                interpolator = Motion.EASE
+                addUpdateListener {
+                    top = it.animatedValue as Int
+                    invalidate()
+                }
+                start()
+            }
+        }
         invalidate()
+    }
+
+    fun cancel() {
+        val k0 = k
+        run(animator(Motion.EXIT_MS + 60, Motion.EXIT) {
+            k = k0 * (1 - it)
+            alpha = 1 - it
+        }.then { visibility = GONE })
+    }
+
+    // The ring closes into a drop of the picked color, which flies in an arc to the chip (center cx, cy, radius
+    // chipR), growing to its size; onLanded runs when it gets there, then a ring of the color spreads from the chip.
+    fun land(picked: Int, cx: Float, cy: Float, chipR: Float, onLanded: () -> Unit) {
+        fade?.takeIf { it.isStarted }?.end()
+        val x0 = px
+        val y0 = py
+        val k0 = k
+        val r0 = 10 * d
+        // Control point above the middle: the drop rises a little and falls onto the chip.
+        val ctrlX = (x0 + cx) / 2
+        val ctrlY = minOf(y0, cy) - 0.3f * hypot(cx - x0, cy - y0)
+        dropColor = picked
+        dropX = x0
+        dropY = y0
+        splashX = cx
+        splashY = cy
+        // One animator in three parts (close 160 ms, fly 420 ms, splash 380 ms), so ending it early (a new drag,
+        // animations off) still lands the drop: onLanded runs exactly once.
+        val closeEnd = 160f / 960
+        val flyEnd = 580f / 960
+        var landed = false
+        fun landNow() {
+            if (landed) return
+            landed = true
+            k = 0f
+            dropR = 0f
+            onLanded()
+        }
+        run(animator(960, LinearInterpolator()) { t ->
+            when {
+                t < closeEnd -> {
+                    val p = Motion.EXIT.getInterpolation(t / closeEnd)
+                    k = k0 * (1 - p)
+                    dropR = r0 * p
+                }
+                t < flyEnd -> {
+                    k = 0f
+                    val p = Motion.EASE.getInterpolation((t - closeEnd) / (flyEnd - closeEnd))
+                    val u = 1 - p
+                    dropX = u * u * x0 + 2 * u * p * ctrlX + p * p * cx
+                    dropY = u * u * y0 + 2 * u * p * ctrlY + p * p * cy
+                    dropR = r0 + (chipR - r0) * p
+                }
+                else -> {
+                    landNow()
+                    val p = Motion.EASE.getInterpolation((t - flyEnd) / (1 - flyEnd))
+                    splashR = chipR * (1 + 1.2f * p)
+                    splashA = 1 - p
+                }
+            }
+        }.then {
+            landNow()
+            splashA = 0f
+            visibility = GONE
+        })
     }
 
     override fun hasOverlappingRendering() = false
 
-    override fun onDraw(c: Canvas) {
-        val d = resources.displayMetrics.density
-        val r = 40 * d
-        val w = 14 * d
+    // A dark and a light line, so an edge shows on any color.
+    private fun outline(c: Canvas, x: Float, y: Float, r: Float) {
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = w
-        oval.set(px - r, py - r, px + r, py + r)
-        paint.color = (picked ?: current) or 0xFF000000.toInt()
-        c.drawArc(oval, 180f, 180f, false, paint)
-        paint.color = current or 0xFF000000.toInt()
-        c.drawArc(oval, 0f, 180f, false, paint)
-        // A dark and a light line along both edges and around the point, so they show on any color.
         for ((width, color) in listOf(2.5f * d to 0x66000000, d to 0xE6FFFFFF.toInt())) {
             paint.strokeWidth = width
             paint.color = color
-            c.drawCircle(px, py, r - w / 2, paint)
-            c.drawCircle(px, py, r + w / 2, paint)
-            c.drawCircle(px, py, 4 * d, paint)
+            c.drawCircle(x, y, r, paint)
+        }
+    }
+
+    override fun onDraw(c: Canvas) {
+        if (k > 0f) {
+            val r = 40 * d * k
+            val w = 14 * d * k
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = w
+            oval.set(px - r, py - r, px + r, py + r)
+            paint.color = top or 0xFF000000.toInt()
+            c.drawArc(oval, 180f, 180f, false, paint)
+            paint.color = current or 0xFF000000.toInt()
+            c.drawArc(oval, 0f, 180f, false, paint)
+            outline(c, px, py, r - w / 2)
+            outline(c, px, py, r + w / 2)
+            outline(c, px, py, 4 * d * k)
+        }
+        if (dropR > 0f) {
+            paint.style = Paint.Style.FILL
+            paint.color = dropColor or 0xFF000000.toInt()
+            c.drawCircle(dropX, dropY, dropR, paint)
+            outline(c, dropX, dropY, dropR)
+        }
+        if (splashA > 0f) {
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 6 * d * splashA
+            paint.color = dropColor or 0xFF000000.toInt()
+            paint.alpha = (255 * splashA).roundToInt()
+            c.drawCircle(splashX, splashY, splashR, paint)
         }
     }
 }
@@ -723,6 +881,8 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         val brushPreview = BrushPreview(this).apply { visibility = View.GONE }
+        // While a color picked by dragging flies back to the chip, the chip keeps showing the old one.
+        var chipHeld: Int? = null
         val toolPill = SlidingPill(ACCENT, 10 * dp)
         // Accent = the current tool or mode, raised = switched on (symmetry, selection, guides, layer panel).
         fun refresh() {
@@ -740,7 +900,7 @@ class MainActivity : Activity() {
             opacityLabel.text = "$pct %"
             opacityDial.contentDescription = "Deckkraft $pct %, nach oben oder unten ziehen, antippen für 100 %"
             refreshRecent()
-            (colorChip.background as GradientDrawable).setColor(pv.color)
+            (colorChip.background as GradientDrawable).setColor(chipHeld ?: pv.color)
             for (k in 0 until swatchBar.childCount) {
                 setSwatch(swatchBar.getChildAt(k), palette[k], !pv.eraser && palette[k] == pv.color)
             }
@@ -980,6 +1140,8 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt())
+                // The color chip pops bigger when a picked color lands (and buttons spring); the padding has room.
+                clipToPadding = false
                 layoutTransition = Motion.smoothLayout()
                 addView(colorChip, LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()))
                 addView(divider(vertical = true))
@@ -1003,6 +1165,7 @@ class MainActivity : Activity() {
         val slop = ViewConfiguration.get(this).scaledTouchSlop
         val viewAt = IntArray(2)
         val railAt = IntArray(2)
+        val chipAt = IntArray(2)
         var dragging = false
         var downX = 0f
         var downY = 0f
@@ -1026,24 +1189,34 @@ class MainActivity : Activity() {
                     if (!dragging && hypot(e.rawX - downX, e.rawY - downY) > slop) {
                         dragging = true
                         MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL }.also { v.onTouchEvent(it) }.recycle()
-                        loupe.pivotX = x
-                        loupe.pivotY = y
-                        loupe.reveal(true)
+                        loupe.start(x, y, paintView.color)
                     }
-                    if (dragging) loupe.show(x, y, if (onRail) null else paintView.colorAt(x, y), paintView.color)
+                    if (dragging) loupe.move(x, y, if (onRail) null else paintView.colorAt(x, y))
                     dragging
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     val was = dragging
                     if (dragging) {
                         dragging = false
-                        loupe.reveal(false)
                         val picked = if (e.actionMasked == MotionEvent.ACTION_UP && !onRail) paintView.colorAt(x, y) else null
-                        if (picked != null) {
+                        if (picked == null) loupe.cancel()
+                        else {
+                            // The color counts at once; only the chip waits for the drop to land, then pops.
+                            val old = paintView.color
                             paintView.color = picked
                             paintView.eraser = false
                             paintView.picking = false
+                            chipHeld = old
                             refresh()
+                            colorChip.getLocationOnScreen(chipAt)
+                            val r = colorChip.width / 2f
+                            loupe.land(picked, chipAt[0] - viewAt[0] + r, chipAt[1] - viewAt[1] + r, r) {
+                                chipHeld = null
+                                refresh()
+                                colorChip.scaleX = 1.2f
+                                colorChip.scaleY = 1.2f
+                                colorChip.animate().scaleX(1f).scaleY(1f).setDuration(Motion.ENTER_MS).setInterpolator(Spring(0.45f))
+                            }
                         }
                     }
                     was
