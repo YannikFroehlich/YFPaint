@@ -52,6 +52,9 @@ data class Brush(
     val velocitySize: Float = 0f,   // -1..1: fast strokes thinner (<0) or wider (>0)
     val grain: Float = 0f,          // paper texture cut out of the finished stroke
     val smudge: Float = 0f,         // > 0: smudge brush, drags the layer's paint instead of painting
+    // 0 = the line follows the pen exactly, 1 = strongest smoothing (it trails behind). Applied while recording the
+    // points (PaintView.add), so strokes keep their smoothed points and replay as drawn.
+    val smoothing: Float = 0f,
     // Pen input the brush reacts to. Off = as if constant: full pressure, an upright pen, no speed; the amounts
     // above (pressureSize, tiltSize, …) are kept for when it's switched on again.
     val usePressure: Boolean = true,
@@ -80,7 +83,7 @@ data class Brush(
         .put("sizeJitter", sizeJitter.toDouble()).put("flowJitter", flowJitter.toDouble()).put("scatter", scatter.toDouble())
         .put("pressureSize", pressureSize.toDouble()).put("minSize", minSize.toDouble()).put("pressureFlow", pressureFlow.toDouble())
         .put("tiltSize", tiltSize.toDouble()).put("velocitySize", velocitySize.toDouble()).put("grain", grain.toDouble())
-        .put("smudge", smudge.toDouble())
+        .put("smudge", smudge.toDouble()).put("smoothing", smoothing.toDouble())
         .put("usePressure", usePressure).put("useTilt", useTilt).put("useSpeed", useSpeed)
 
     companion object {
@@ -98,7 +101,7 @@ data class Brush(
                 scatter = f("scatter", d.scatter), pressureSize = f("pressureSize", d.pressureSize),
                 minSize = f("minSize", d.minSize), pressureFlow = f("pressureFlow", d.pressureFlow),
                 tiltSize = f("tiltSize", d.tiltSize), velocitySize = f("velocitySize", d.velocitySize),
-                grain = f("grain", d.grain), smudge = f("smudge", d.smudge),
+                grain = f("grain", d.grain), smudge = f("smudge", d.smudge), smoothing = f("smoothing", d.smoothing),
                 usePressure = o.optBoolean("usePressure", true), useTilt = o.optBoolean("useTilt", true),
                 useSpeed = o.optBoolean("useSpeed", true), custom = true,
             )
@@ -110,6 +113,8 @@ object Brushes {
     val presets = listOf(
         Brush("Stift"),
         Brush("Fineliner", pressureSize = 0f),
+        // Even width, smoothed: clean line art.
+        Brush("Monoline", pressureSize = 0f, smoothing = 0.5f),
         Brush("Tempo-Stift", pressureSize = 0.5f, velocitySize = -0.7f),
         Brush("Marker", opacity = 0.5f, pressureSize = 0.3f),
         Brush("Filzstift", hardness = 0.8f, spacing = 0.08f, flow = 0.7f, opacity = 0.9f, pressureSize = 0.4f),
