@@ -3541,7 +3541,7 @@ class MainActivity : Activity() {
                         for (e in generateSequence { zip.nextEntry }) {
                             val name = e.name
                             if (e.isDirectory || !BACKUP_NAME.matches(name)) continue
-                            val isPicture = name.endsWith(".yfpaint")
+                            val isPicture = name.endsWith(".yfpaint") && '/' !in name // not its versions
                             if (name.takeWhile { it.isDigit() } in existing) {
                                 if (isPicture) skipped++
                                 continue
