@@ -363,6 +363,49 @@ private class BrushPreview(context: Context) : View(context) {
     }
 }
 
+// The ring that follows the pen while a color is dragged from the color chip onto the picture: top half the color
+// under the pen (picked; null off the picture or back on the rail, then it shows the current one), bottom half the
+// current color, a small ring marks the point it reads. Lies over everything and takes no touches.
+private class ColorLoupe(context: Context) : View(context) {
+    private var px = 0f
+    private var py = 0f
+    private var picked: Int? = null
+    private var current = 0
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val oval = RectF()
+
+    fun show(x: Float, y: Float, picked: Int?, current: Int) {
+        px = x
+        py = y
+        this.picked = picked
+        this.current = current
+        invalidate()
+    }
+
+    override fun hasOverlappingRendering() = false
+
+    override fun onDraw(c: Canvas) {
+        val d = resources.displayMetrics.density
+        val r = 40 * d
+        val w = 14 * d
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = w
+        oval.set(px - r, py - r, px + r, py + r)
+        paint.color = (picked ?: current) or 0xFF000000.toInt()
+        c.drawArc(oval, 180f, 180f, false, paint)
+        paint.color = current or 0xFF000000.toInt()
+        c.drawArc(oval, 0f, 180f, false, paint)
+        // A dark and a light line along both edges and around the point, so they show on any color.
+        for ((width, color) in listOf(2.5f * d to 0x66000000, d to 0xE6FFFFFF.toInt())) {
+            paint.strokeWidth = width
+            paint.color = color
+            c.drawCircle(px, py, r - w / 2, paint)
+            c.drawCircle(px, py, r + w / 2, paint)
+            c.drawCircle(px, py, 4 * d, paint)
+        }
+    }
+}
+
 class MainActivity : Activity() {
     private lateinit var paintView: PaintView
     private lateinit var layerPanel: ScrollView
@@ -596,7 +639,7 @@ class MainActivity : Activity() {
             foreground = highlight(20f)
             springy()
             contentDescription = "Farbe wählen"
-            tooltipText = "Farbe"
+            tooltipText = "Farbe (auf das Bild ziehen: Farbe aufnehmen)"
         }
         val brushChip = chip(R.drawable.ic_brush, paintView.brush.name)
         val eraserButton = iconButton(R.drawable.ic_eraser, "Radierer")
@@ -952,6 +995,63 @@ class MainActivity : Activity() {
             })
         }
 
+        // Drag from the color chip onto the picture (pen or finger): the loupe follows, letting go takes the color
+        // under it, like the pipette. Letting go back on the rail or off the picture changes nothing. A tap still
+        // opens the color picker: the touch only becomes a drag once it leaves the slop, then the chip's own press
+        // is cancelled so no click follows.
+        val loupe = ColorLoupe(this).apply { visibility = View.GONE }
+        val slop = ViewConfiguration.get(this).scaledTouchSlop
+        val viewAt = IntArray(2)
+        val railAt = IntArray(2)
+        var dragging = false
+        var downX = 0f
+        var downY = 0f
+        colorChip.setOnTouchListener { v, e ->
+            // Loupe and picture share the window's content frame, so view coordinates are the same for both.
+            paintView.getLocationOnScreen(viewAt)
+            val x = e.rawX - viewAt[0]
+            val y = e.rawY - viewAt[1]
+            rail.getLocationOnScreen(railAt)
+            val onRail = e.rawX < railAt[0] + rail.width && e.rawY >= railAt[1] && e.rawY < railAt[1] + rail.height
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragging = false
+                    downX = e.rawX
+                    downY = e.rawY
+                    // The rail scrolls when the window is short; a drag from the chip is the loupe's.
+                    v.parent.requestDisallowInterceptTouchEvent(true)
+                    false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragging && hypot(e.rawX - downX, e.rawY - downY) > slop) {
+                        dragging = true
+                        MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL }.also { v.onTouchEvent(it) }.recycle()
+                        loupe.pivotX = x
+                        loupe.pivotY = y
+                        loupe.reveal(true)
+                    }
+                    if (dragging) loupe.show(x, y, if (onRail) null else paintView.colorAt(x, y), paintView.color)
+                    dragging
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val was = dragging
+                    if (dragging) {
+                        dragging = false
+                        loupe.reveal(false)
+                        val picked = if (e.actionMasked == MotionEvent.ACTION_UP && !onRail) paintView.colorAt(x, y) else null
+                        if (picked != null) {
+                            paintView.color = picked
+                            paintView.eraser = false
+                            paintView.picking = false
+                            refresh()
+                        }
+                    }
+                    was
+                }
+                else -> dragging
+            }
+        }
+
         // The picture fits between the toolbars: rail on the left, toolbar row on top.
         val belowTop = (76 * dp).toInt()
         paintView.fitInsets.set((88 * dp).toInt(), belowTop, margin, margin)
@@ -979,6 +1079,8 @@ class MainActivity : Activity() {
             addView(hud, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
                 topMargin = belowTop
             })
+            // Over everything, so it stays visible over toolbars and panel.
+            addView(loupe, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         })
     }
 

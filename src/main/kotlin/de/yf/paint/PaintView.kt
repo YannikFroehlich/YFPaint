@@ -1427,16 +1427,27 @@ class PaintView(context: Context) : View(context) {
 
     // The picture's color at a document point, as seen (all visible layers on the paper).
     private fun pickAt(x: Float, y: Float) {
+        color = docColor(x, y)
+        eraser = false
+        picking = false
+        onChange()
+    }
+
+    // The picture's color (paper and all visible layers, opaque) at a document point, clamped to the picture.
+    private fun docColor(x: Float, y: Float): Int {
         val b = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
         Canvas(b).apply {
             translate(-x.coerceIn(0f, docW - 1f), -y.coerceIn(0f, docH - 1f))
             composite(this, live = false)
         }
-        color = b.getPixel(0, 0) or 0xFF000000.toInt()
-        b.recycle()
-        eraser = false
-        picking = false
-        onChange()
+        return (b.getPixel(0, 0) or 0xFF000000.toInt()).also { b.recycle() }
+    }
+
+    // The picture's color at a point in view coordinates, or null off the picture.
+    fun colorAt(x: Float, y: Float): Int? {
+        toDoc(x, y)
+        if (pt[0] < 0 || pt[1] < 0 || pt[0] >= docW || pt[1] >= docH) return null
+        return docColor(pt[0], pt[1])
     }
 
     // --- Layers ---
