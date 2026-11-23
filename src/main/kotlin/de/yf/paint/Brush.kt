@@ -16,10 +16,12 @@ import org.json.JSONObject
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 enum class Tip(val label: String) { ROUND("Rund"), GRAIN("Körnig"), CHALK("Kreide"), SPLATTER("Spritzer") }
@@ -195,6 +197,9 @@ object Tips {
     }
 }
 
+// Smudge carry where the brush holds no paint. getPixels reads a transparent pixel as 0, so the bitmap never has it.
+private const val NO_PAINT = 0x00FFFFFF
+
 // Draws strokes. One instance per thread: it owns its scratch Paint/Path/Matrix.
 // Drawing a stroke in pieces through a Cursor gives exactly the same pixels as drawing it at once,
 // which lets the wet layer and the smudge brush draw only what is new while undo draws finished strokes whole.
@@ -203,7 +208,7 @@ class StrokeRenderer {
         var next = 0      // next point index to draw
         var walked = 0f   // stamp brushes: distance since the last stamp
         val rnd = Random(stroke.seed)
-        // Smudge: the paint picked up at the last stamp, n×n not premultiplied ARGB.
+        // Smudge: the paint the brush carries, n×n not premultiplied ARGB; NO_PAINT where it picked up nothing yet.
         var carry: IntArray? = null
     }
 
@@ -223,6 +228,7 @@ class StrokeRenderer {
         blendMode = BlendMode.DST_OUT
     }
     private val bounds = RectF()
+    private var smudgePx = IntArray(0) // the layer pixels under one smudge stamp
 
     fun draw(canvas: Canvas, s: PaintView.Stroke) = drawMore(canvas, Cursor(s), complete = true)
 
@@ -403,40 +409,53 @@ class StrokeRenderer {
     // Smudge: blend the paint picked up at the last stamp into the layer through a soft round mask, then pick up
     // what is under the brush now. Works on the stroke's own layer bitmap directly, with float math and proper
     // rounding: blending with the canvas in 8 bit drifts towards black over hundreds of overlapping stamps.
+    // Only the stamp's circle inside the bitmap is read and written: past the canvas edge the brush keeps the paint
+    // it carries there and puts none down, so dragging in from outside brings in nothing (not transparency, which
+    // showed as paper).
     private fun smudge(c: Cursor, x: Float, y: Float, w: Float) {
         val s = c.stroke
         val bmp = s.layer.bitmap
         val n = ceil(s.size * (1 + s.brush.tiltSize)).toInt().coerceIn(2, 512) // fixed per stroke
         val left = (x - n / 2f).roundToInt()
         val top = (y - n / 2f).roundToInt()
-        // Part of the n×n square inside the bitmap.
-        val x0 = maxOf(left, 0)
-        val y0 = maxOf(top, 0)
-        val x1 = minOf(left + n, bmp.width)
-        val y1 = minOf(top + n, bmp.height)
+        val r = w.coerceAtMost(n.toFloat()) / 2
+        // The circle's bounds, inside the n×n square and the bitmap.
+        val x0 = maxOf(left, floor(x - r).toInt(), 0)
+        val y0 = maxOf(top, floor(y - r).toInt(), 0)
+        val x1 = minOf(left + n, ceil(x + r).toInt(), bmp.width)
+        val y1 = minOf(top + n, ceil(y + r).toInt(), bmp.height)
         if (x1 <= x0 || y1 <= y0) return
         val rw = x1 - x0
         val rh = y1 - y0
-        val px = IntArray(rw * rh)
+        if (smudgePx.size < rw * rh) smudgePx = IntArray(n * n)
+        val px = smudgePx
         bmp.getPixels(px, 0, rw, x0, y0, rw, rh) // not premultiplied
-        val carry = c.carry
-        if (carry != null) {
-            val r = w.coerceAtMost(n.toFloat()) / 2
-            val strength = s.brush.smudge
-            val h = s.brush.hardness
-            for (j in 0 until rh) for (i in 0 until rw) {
-                val d = hypot(x0 + i + 0.5f - x, y0 + j + 0.5f - y) / r
-                val k = strength * Tips.roundAlpha(d, h)
-                if (k <= 0f) continue
-                val idx = j * rw + i
-                px[idx] = mix(px[idx], carry[(y0 + j - top) * n + (x0 + i - left)], k)
-            }
-            bmp.setPixels(px, 0, rw, x0, y0, rw, rh)
+        val carry = c.carry ?: IntArray(n * n).also {
+            it.fill(NO_PAINT)
+            c.carry = it
         }
-        // Pick up; outside the bitmap stays transparent.
-        val next = carry ?: IntArray(n * n).also { c.carry = it }
-        next.fill(0)
-        for (j in 0 until rh) System.arraycopy(px, j * rw, next, (y0 + j - top) * n + (x0 - left), rw)
+        val r2 = r * r
+        val strength = s.brush.smudge
+        val h = s.brush.hardness
+        var changed = false
+        for (j in 0 until rh) {
+            val dy = y0 + j + 0.5f - y
+            for (i in 0 until rw) {
+                val dx = x0 + i + 0.5f - x
+                val d2 = dx * dx + dy * dy
+                if (d2 >= r2) continue
+                val src = carry[(y0 + j - top) * n + (x0 + i - left)]
+                val idx = j * rw + i
+                if (src == NO_PAINT || src == px[idx]) continue
+                val k = strength * Tips.roundAlpha(sqrt(d2) / r, h)
+                if (k <= 0f) continue
+                px[idx] = mix(px[idx], src, k)
+                changed = true
+            }
+        }
+        if (changed) bmp.setPixels(px, 0, rw, x0, y0, rw, rh)
+        // Pick up what is under the brush now.
+        for (j in 0 until rh) System.arraycopy(px, j * rw, carry, (y0 + j - top) * n + (x0 - left), rw)
     }
 
     // dst moved towards src by k, in premultiplied terms, rounded to nearest. Colors are not premultiplied ARGB.
