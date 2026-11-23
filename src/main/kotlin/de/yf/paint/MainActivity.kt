@@ -1031,7 +1031,7 @@ class MainActivity : Activity() {
             gridMenu(toolButton, listOf(
                 "Malen" to listOf(Tool.BRUSH, Tool.FILL, Tool.LIQUIFY, Tool.TEXT).map(::tile),
                 "Verläufe" to listOf(Tool.LINEAR, Tool.RADIAL, Tool.SWEEP).map(::tile),
-                "Formen" to listOf(Tool.LINE, Tool.RECT, Tool.ELLIPSE).map(::tile),
+                "Formen" to listOf(Tool.LINE, Tool.RECT, Tool.ELLIPSE, Tool.LASSO).map(::tile),
             ), footer = listOf(Tile("Optionen…", R.drawable.ic_settings) { toolOptions() }))
         }
         symButton.setOnClickListener {
@@ -1423,6 +1423,7 @@ class MainActivity : Activity() {
         Tool.LINE -> R.drawable.ic_line
         Tool.RECT -> R.drawable.ic_rect
         Tool.ELLIPSE -> R.drawable.ic_ellipse
+        Tool.LASSO -> R.drawable.ic_lasso_fill
         Tool.LIQUIFY -> R.drawable.ic_liquify
         Tool.TEXT -> R.drawable.ic_text
     }

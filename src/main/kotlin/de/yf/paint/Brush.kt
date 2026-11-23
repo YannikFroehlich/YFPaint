@@ -252,7 +252,7 @@ class StrokeRenderer {
                 canvas.concat(m)
             }
             if (s.fill) fillShape(canvas, s)
-            draw(canvas, s)
+            if (s.outline) draw(canvas, s)
             if (m != null) canvas.restore()
         }
         if (wrap) {
