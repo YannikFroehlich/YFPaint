@@ -1054,8 +1054,6 @@ class PaintView(context: Context) : View(context) {
                 rulerRaw = held.deg
                 val near = RULER_STEP_DEG * (held.deg / RULER_STEP_DEG).roundToInt()
                 if (abs(held.deg - near) < RULER_SNAP_DEG) held.deg = near
-                // onTouchEvent returns before its own invalidate() when no pen action runs.
-                invalidate()
             } else if (place != null) {
                 t.postScale(span / lastSpan, span / lastSpan, fx, fy)
                 t.postRotate(rot, fx, fy)
@@ -1080,6 +1078,8 @@ class PaintView(context: Context) : View(context) {
                 navVy = 0.5f * navVy + 0.5f * (fy - lastFy) / dt
                 lastNavT = e.eventTime
             }
+            // onTouchEvent returns before its own invalidate() when no pen action runs.
+            invalidate()
         }
         navIds = ids
         lastFx = fx
