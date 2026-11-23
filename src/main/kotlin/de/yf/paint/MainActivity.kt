@@ -172,6 +172,9 @@ private class Param(
 // A smooth line (spacing 0) has no stamps; smudge stamps carry paint instead of the tip (StrokeRenderer.stamps).
 private val STAMPED: (Brush) -> Boolean = { !it.smooth }
 private val TIPPED: (Brush) -> Boolean = { !it.smooth && it.smudge == 0f }
+// Spacing a smooth line gets in the brush editor when a stamp setting changes, so the change shows at once.
+private const val STAMP_SPACING = 0.05f
+private fun withStamps(b: Brush) = if (b.smooth) b.copy(spacing = STAMP_SPACING) else b
 
 private val BRUSH_PARAMS = listOf(
     "Kopf" to listOf(
@@ -1574,7 +1577,9 @@ class MainActivity : Activity() {
     // Editing a built-in brush saves a new own brush; editing an own brush overwrites it.
     // A card: name and live preview on top, the settings in tabs below, buttons at the bottom. All tab pages are
     // built at once and the hidden ones are only INVISIBLE, so the card keeps the height of the tallest page.
-    // Rows that do nothing for the brush as it is now set (Param.applies) are dimmed, not disabled.
+    // Stamp settings (head, flow, scatter) do nothing on a smooth line, so changing one there switches it to stamps
+    // (withStamps) and the change shows at once; those rows look normal. Only rows that do nothing either way
+    // (Param.applies false even with stamps) are dimmed, not disabled.
     private fun brushEditor(original: Brush) {
         var edited = original
         val dialog = Dialog(this, R.style.YF_Dialog)
@@ -1582,11 +1587,28 @@ class MainActivity : Activity() {
         val ph = (80 * dp).toInt()
         val preview = ImageView(this)
         val rows = ArrayList<Pair<View, (Brush) -> Boolean>>()
-        val smoothNote = uiText("Glatte Linie (Abstand 0): Form und Kopf wirken erst mit Abstand über 0.", 12f, MUTED)
+        // Bring each slider to the brush, after a change elsewhere (the spacing after withStamps).
+        val refreshers = ArrayList<() -> Unit>()
+        var syncing = false
+        // Once shown it stays and only changes its text, so the card doesn't jump while a slider is being dragged.
+        val smoothNote = uiText("", 12f, MUTED).apply { visibility = View.GONE }
         fun update() {
             preview.setImageBitmap(brushPreview(edited, paintView.curves, pw, ph, TEXT))
-            for ((v, applies) in rows) v.alpha = if (applies(edited)) 1f else 0.4f
-            smoothNote.visibility = if (edited.smooth) View.VISIBLE else View.GONE
+            syncing = true
+            for (r in refreshers) r()
+            syncing = false
+            for ((v, applies) in rows) v.alpha = if (applies(edited) || applies(withStamps(edited))) 1f else 0.45f
+            if (edited.smooth) {
+                smoothNote.text = "Glatte Linie (Abstand 0). Änderst du Form, Kopf, Fluss oder Streuung, malt der " +
+                    "Pinsel mit Abdrücken (Abstand ${(STAMP_SPACING * 100).roundToInt()} %)."
+                smoothNote.visibility = View.VISIBLE
+            } else smoothNote.text = "Malt jetzt mit Abdrücken (Abstand ${(edited.spacing * 100).roundToInt()} %). " +
+                "Abstand 0 unter „Strich“ macht wieder eine glatte Linie."
+        }
+        // A changed setting that only works with stamps switches a smooth line to them.
+        fun change(b: Brush, applies: (Brush) -> Boolean) {
+            edited = if (!applies(b) && applies(withStamps(b))) withStamps(b) else b
+            update()
         }
         fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fun gap(top: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (top * dp).toInt() }
@@ -1605,14 +1627,12 @@ class MainActivity : Activity() {
         val tipRow = column().apply {
             addView(uiText("Form", 14f, TEXT))
             addView(segmented(Tip.entries.map { it.label }, edited.tip.ordinal) {
-                edited = edited.copy(tip = Tip.entries[it])
-                update()
+                change(edited.copy(tip = Tip.entries[it]), TIPPED)
             }, gap(8))
         }
         rows += tipRow to TIPPED
         val followRow = switchRow("Winkel folgt der Strichrichtung", edited.followStroke) {
-            edited = edited.copy(followStroke = it)
-            update()
+            change(edited.copy(followStroke = it), TIPPED)
         }
         rows += followRow to TIPPED
 
@@ -1630,19 +1650,20 @@ class MainActivity : Activity() {
                 addView(value)
             })
             if (p.hint.isNotEmpty()) addView(uiText(p.hint, 12f, MUTED))
-            addView(SeekBar(this@MainActivity).apply {
+            val bar = SeekBar(this@MainActivity).apply {
                 max = ((p.max - p.min) * scale).roundToInt()
                 progress = ((p.get(edited) - p.min) * scale).roundToInt()
                 progressTintList = ColorStateList.valueOf(ACCENT)
                 thumbTintList = ColorStateList.valueOf(ACCENT)
                 progressBackgroundTintList = ColorStateList.valueOf(BORDER)
                 contentDescription = p.label
-                onChange {
-                    edited = p.set(edited, p.min + it / scale)
-                    show()
-                    update()
-                }
-            }, gap(4))
+                onChange { if (!syncing) change(p.set(edited, p.min + it / scale), p.applies) }
+            }
+            addView(bar, gap(4))
+            refreshers += {
+                show()
+                bar.progress = ((p.get(edited) - p.min) * scale).roundToInt()
+            }
             rows += this to p.applies
         }
 
