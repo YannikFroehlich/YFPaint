@@ -32,9 +32,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
-import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
@@ -49,7 +47,6 @@ import android.text.InputType
 import android.text.SpannableString
 import android.text.TextUtils
 import android.text.TextWatcher
-import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.view.MotionEvent
 import android.util.Log
@@ -190,6 +187,7 @@ private val BRUSH_PARAMS = listOf(
         Param("Winkel-Zufall", 0f, 1f, { it.angleJitter }, applies = TIPPED) { b, v -> b.copy(angleJitter = v) },
     ),
     "Strich" to listOf(
+        Param("Glättung", 0f, 1f, { it.smoothing }, "Die Linie folgt dem Stift ruhiger und zieht etwas nach") { b, v -> b.copy(smoothing = v) },
         Param("Abstand", 0f, 1f, { it.spacing }, "0 = glatte Linie ohne Kopf, am schnellsten") { b, v -> b.copy(spacing = v) },
         Param("Streuung", 0f, 2f, { it.scatter }, applies = STAMPED) { b, v -> b.copy(scatter = v) },
         Param("Größe-Zufall", 0f, 1f, { it.sizeJitter }, applies = STAMPED) { b, v -> b.copy(sizeJitter = v) },
@@ -211,12 +209,14 @@ private val BRUSH_PARAMS = listOf(
     ),
 )
 
-// One choice in a grid menu (gridMenu): an icon, or a small picture, above its name. selected = the current one.
+// One choice in a grid menu (gridMenu): an icon, or a small picture, above its name. selected = the current one
+// (or switched on); danger = deletes something, in red.
 private class Tile(
     val label: String,
     val icon: Int = 0,
     val picture: Bitmap? = null,
     val selected: Boolean = false,
+    val danger: Boolean = false,
     val action: () -> Unit,
 )
 
@@ -708,7 +708,6 @@ class MainActivity : Activity() {
         paintView.fillTolerance = prefs.getFloat("fillTolerance", paintView.fillTolerance)
         paintView.fillAll = prefs.getBoolean("fillAll", paintView.fillAll)
         paintView.shapeFill = prefs.getBoolean("shapeFill", paintView.shapeFill)
-        paintView.smoothing = prefs.getFloat("smoothing", paintView.smoothing)
         paintView.snap = prefs.getBoolean("snap", true)
         paintView.fingerDrag = FingerDrag.entries.find { it.name == prefs.getString("fingerDrag", null) } ?: paintView.fingerDrag
         paintView.fingerPick = prefs.getBoolean("fingerPick", paintView.fingerPick)
@@ -1088,15 +1087,24 @@ class MainActivity : Activity() {
             gridMenu(toolButton, listOf(
                 "Malen" to listOf(Tool.BRUSH, Tool.FILL, Tool.LIQUIFY, Tool.TEXT).map(::tile),
                 "Verläufe" to listOf(Tool.LINEAR, Tool.RADIAL, Tool.SWEEP).map(::tile),
-                "Formen" to listOf(Tool.LINE, Tool.RECT, Tool.ELLIPSE).map(::tile),
+                "Formen" to listOf(Tool.LINE, Tool.RECT, Tool.ELLIPSE, Tool.LASSO).map(::tile),
             ), footer = listOf(Tile("Optionen…", R.drawable.ic_settings) { toolOptions() }))
         }
         symButton.setOnClickListener {
-            menu(symButton, listOf<Pair<String, () -> Unit>>("Aus" to { paintView.symType = null }) + SymType.entries.map { s ->
-                s.label to {
-                    if (s == SymType.RADIAL || s == SymType.KALEIDO) askSegments(s) else paintView.symType = s
-                }
-            })
+            val pv = paintView
+            val icons = mapOf(
+                SymType.MIRROR_V to R.drawable.ic_sym_v, SymType.MIRROR_H to R.drawable.ic_sym_h,
+                SymType.MIRROR_VH to R.drawable.ic_sym_vh, SymType.RADIAL to R.drawable.ic_sym_radial,
+                SymType.KALEIDO to R.drawable.ic_sym_kaleido,
+            )
+            gridMenu(symButton, listOf("Symmetrie" to listOf(Tile("Aus", R.drawable.ic_x, selected = pv.symType == null) { pv.symType = null }) +
+                SymType.entries.map { s ->
+                    // Radial and kaleidoscope ask for the number of segments.
+                    val n = if (pv.symType == s && (s == SymType.RADIAL || s == SymType.KALEIDO)) " (${pv.symN})" else ""
+                    Tile(s.label + n, icons.getValue(s), selected = pv.symType == s) {
+                        if (s == SymType.RADIAL || s == SymType.KALEIDO) askSegments(s) else pv.symType = s
+                    }
+                }), columns = 3)
         }
         selectButton.setOnClickListener { selectionMenu(selectButton) }
         guideButton.setOnClickListener {
@@ -1131,39 +1139,33 @@ class MainActivity : Activity() {
         }
         // Picture name = file menu.
         titleView.setOnClickListener { anchor ->
-            menu(anchor, listOf(
-                "Umbenennen…" to { renamePicture(currentId) {} },
-                "Neues Bild…" to { newPictureDialog() },
-                "Öffnen (.yfpaint, .psd)…" to { openDocument() },
-                "Versionen…" to { versionsDialog(currentId) },
-                "Papierfarbe…" to { pickColor(anchor, paintView.paper) { paintView.paper = it; paintView.onEdit() } },
-                "Bild importieren (neue Ebene)…" to {
-                    startActivityForResult(
-                        Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
-                        REQ_IMPORT,
-                    )
-                },
-                "Foto aufnehmen (neue Ebene)…" to { takePhoto() },
-                "Exportieren…" to { exportMenu(anchor) },
-                "Teilen…" to { sharePicture() },
-                "Galerie sichern (ZIP)…" to { requestBackup() },
-                "Galerie wiederherstellen…" to { requestRestore() },
-                "Einstellungen…" to { settings() },
-            ), icons = listOf(
-                menuIcon(R.drawable.ic_pencil),
-                menuIcon(R.drawable.ic_file_plus),
-                menuIcon(R.drawable.ic_folder),
-                menuIcon(R.drawable.ic_history),
-                // The paper color itself, as a small square the size of the line icons.
-                InsetDrawable(rounded(paintView.paper, 4f, MUTED).apply { setSize((16 * dp).toInt(), (16 * dp).toInt()) }, (2 * dp).toInt()),
-                menuIcon(R.drawable.ic_image_plus),
-                menuIcon(R.drawable.ic_camera),
-                menuIcon(R.drawable.ic_upload),
-                menuIcon(R.drawable.ic_share),
-                menuIcon(R.drawable.ic_archive),
-                menuIcon(R.drawable.ic_archive_restore),
-                menuIcon(R.drawable.ic_settings),
-            ), groupStarts = setOf(5, 9, 11)) // picture | import, export and share | gallery backup | settings
+            gridMenu(anchor, listOf(
+                "Bild" to listOf(
+                    Tile("Umbenennen", R.drawable.ic_pencil) { renamePicture(currentId) {} },
+                    Tile("Neues Bild", R.drawable.ic_file_plus) { newPictureDialog() },
+                    Tile("Öffnen (.yfpaint, .psd)", R.drawable.ic_folder) { openDocument() },
+                    Tile("Versionen", R.drawable.ic_history) { versionsDialog(currentId) },
+                    // The paper color itself as the picture.
+                    Tile("Papierfarbe", picture = swatch(paintView.paper)) {
+                        pickColor(anchor, paintView.paper) { paintView.paper = it; paintView.onEdit() }
+                    },
+                ),
+                "Importieren und exportieren" to listOf(
+                    Tile("Bild importieren", R.drawable.ic_image_plus) {
+                        startActivityForResult(
+                            Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
+                            REQ_IMPORT,
+                        )
+                    },
+                    Tile("Foto aufnehmen", R.drawable.ic_camera) { takePhoto() },
+                    Tile("Exportieren", R.drawable.ic_upload) { exportMenu(anchor) },
+                    Tile("Teilen", R.drawable.ic_share) { sharePicture() },
+                ),
+                "Galerie" to listOf(
+                    Tile("Sichern (ZIP)", R.drawable.ic_archive) { requestBackup() },
+                    Tile("Wieder\u00ADherstellen", R.drawable.ic_archive_restore) { requestRestore() },
+                ),
+            ), footer = listOf(Tile("Einstellungen…", R.drawable.ic_settings) { settings() }))
         }
         refresh()
 
@@ -1482,6 +1484,7 @@ class MainActivity : Activity() {
         Tool.LINE -> R.drawable.ic_line
         Tool.RECT -> R.drawable.ic_rect
         Tool.ELLIPSE -> R.drawable.ic_ellipse
+        Tool.LASSO -> R.drawable.ic_lasso_fill
         Tool.LIQUIFY -> R.drawable.ic_liquify
         Tool.TEXT -> R.drawable.ic_text
     }
@@ -1696,59 +1699,71 @@ class MainActivity : Activity() {
         })
     }
 
-    // Options for layer i; it becomes the active layer first, since the PaintView actions work on the active one.
+    // Options for layer i as a grid (gridMenu); it becomes the active layer first, since the PaintView actions work
+    // on the active one. Switches (lock, clipping, editing the mask) show as selected tiles while on.
     private fun layerMenu(anchor: View, i: Int) {
-        paintView.active = i
-        val l = paintView.layers[i]
-        val last = paintView.layers.lastIndex
-        menu(anchor, listOfNotNull<Pair<String, () -> Unit>>(
-            "Umbenennen…" to { rename(l) },
-            "Duplizieren" to { paintView.duplicateLayer() },
-            ("Nach oben" to { paintView.moveLayer(1) }).takeIf { i < last },
-            ("Nach unten" to { paintView.moveLayer(-1) }).takeIf { i > 0 },
-            ("Mit unterer zusammenführen" to { paintView.mergeDown() }).takeIf { i > 0 },
-            "Deckkraft: ${(l.opacity * 100).roundToInt()} %" to {
-                val slider = SeekBar(this).apply {
-                    setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
-                    max = 100
-                    progress = (l.opacity * 100).roundToInt()
-                    onChange { l.opacity = it / 100f; paintView.invalidate(); paintView.onEdit() }
-                }
-                AlertDialog.Builder(this).setTitle("Deckkraft ${l.name}").setView(slider).setPositiveButton("OK", null).show()
-            },
-            "Modus: ${blendName(l.blend)}" to {
-                AlertDialog.Builder(this)
-                    .setTitle("Modus ${l.name}")
-                    .setItems(BLENDS.map { it.first }.toTypedArray()) { _, which ->
-                        l.blend = BLENDS[which].second
-                        paintView.invalidate()
-                        paintView.onEdit()
+        val pv = paintView
+        pv.active = i
+        val l = pv.layers[i]
+        val last = pv.layers.lastIndex
+        gridMenu(anchor, listOfNotNull(
+            "Ebene" to listOfNotNull(
+                Tile("Umbenennen", R.drawable.ic_pencil) { rename(l) },
+                Tile("Duplizieren", R.drawable.ic_copy) { pv.duplicateLayer() },
+                Tile("Nach oben", R.drawable.ic_arrow_up) { pv.moveLayer(1) }.takeIf { i < last },
+                Tile("Nach unten", R.drawable.ic_arrow_down) { pv.moveLayer(-1) }.takeIf { i > 0 },
+                Tile("Mit unterer vereinen", R.drawable.ic_merge) { pv.mergeDown() }.takeIf { i > 0 },
+                Tile("Leeren", R.drawable.ic_eraser) { pv.clear() },
+                Tile("Löschen", R.drawable.ic_trash, danger = true) { pv.deleteLayer() }.takeIf { last > 0 },
+            ),
+            "Darstellung" to listOf(
+                // No-break space: the "%" stays with its number when the label wraps.
+                Tile("Deckkraft ${(l.opacity * 100).roundToInt()}${Typography.nbsp}%", R.drawable.ic_opacity) {
+                    val slider = SeekBar(this).apply {
+                        setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
+                        max = 100
+                        progress = (l.opacity * 100).roundToInt()
+                        onChange { l.opacity = it / 100f; pv.invalidate(); pv.onEdit() }
                     }
-                    .show()
-            },
-            (if (l.lockAlpha) "✓ " else "") + "Transparenz sperren" to { l.lockAlpha = !l.lockAlpha; paintView.onEdit() },
-            (if (l.clip) "✓ " else "") + "Schnittmaske (an Ebene darunter)" to { l.clip = !l.clip; paintView.invalidate(); paintView.onEdit() },
-            "Ebene leeren" to { paintView.clear() },
-            ("Ebene löschen" to { paintView.deleteLayer() }).takeIf { last > 0 },
-        ) + maskItems(l))
+                    AlertDialog.Builder(this).setTitle("Deckkraft ${l.name}").setView(slider).setPositiveButton("OK", null).show()
+                },
+                Tile("Modus: ${blendName(l.blend)}", R.drawable.ic_blend) {
+                    gridMenu(anchor, listOf("Modus" to BLENDS.map { (name, mode) ->
+                        // Soft hyphen: the automatic one splits "Ineinanderko-pieren".
+                        val label = name.replace("Ineinanderkopieren", "Ineinander${Char(0xAD)}kopieren")
+                        Tile(label, picture = blendSample(mode), selected = l.blend == mode) {
+                            l.blend = mode
+                            pv.invalidate()
+                            pv.onEdit()
+                        }
+                    }))
+                },
+                Tile("Transparenz sperren", R.drawable.ic_lock, selected = l.lockAlpha) { l.lockAlpha = !l.lockAlpha; pv.onEdit() },
+                Tile("Schnittmaske", R.drawable.ic_clip, selected = l.clip) { l.clip = !l.clip; pv.invalidate(); pv.onEdit() },
+            ),
+            maskTiles(l).takeIf { it.isNotEmpty() }?.let { (if (l.adjust != null) "Einstellung" else "Maske") to it },
+        ))
     }
 
-    // Mask entries for a normal layer, "edit settings" for an adjustment layer.
-    private fun maskItems(l: PaintView.Layer): List<Pair<String, () -> Unit>> {
+    // Mask tiles for a normal layer, "edit settings" for an adjustment layer.
+    private fun maskTiles(l: PaintView.Layer): List<Tile> {
         val pv = paintView
         val a = l.adjust
         if (a != null) {
             return if (a.kind.params.isEmpty()) emptyList()
-            else listOf("Einstellung bearbeiten…" to { filterDialog(a.kind, whole = true, start = a.params) { pv.setAdjust(l, it) } })
+            else listOf(Tile("Einstellung bearbeiten", R.drawable.ic_sliders) {
+                filterDialog(a.kind, whole = true, start = a.params) { pv.setAdjust(l, it) }
+            })
         }
         if (l.mask == null) return listOfNotNull(
-            "Maske hinzufügen" to { pv.addMask(fromSelection = false) },
-            ("Maske aus Auswahl" to { pv.addMask(fromSelection = true) }).takeIf { pv.selMask != null },
+            Tile("Maske hinzufügen", R.drawable.ic_mask) { pv.addMask(fromSelection = false) },
+            Tile("Maske aus Auswahl", R.drawable.ic_lasso) { pv.addMask(fromSelection = true) }.takeIf { pv.selMask != null },
         )
+        // Editing the mask: painting shows the layer there, the eraser hides it.
         return listOf(
-            (if (pv.editMask) "✓ " else "") + "Maske bearbeiten (Malen zeigt, Radierer verbirgt)" to { pv.editMask = !pv.editMask },
-            "Maske anwenden" to { pv.applyMask() },
-            "Maske löschen" to { pv.deleteMask() },
+            Tile("Maske bearbeiten", R.drawable.ic_brush, selected = pv.editMask) { pv.editMask = !pv.editMask },
+            Tile("Maske anwenden", R.drawable.ic_check) { pv.applyMask() },
+            Tile("Maske löschen", R.drawable.ic_trash, danger = true) { pv.deleteMask() },
         )
     }
 
@@ -2292,40 +2307,47 @@ class MainActivity : Activity() {
     private fun selectionMenu(anchor: View) {
         val pv = paintView
         if (pv.mode == PaintView.Mode.TRANSFORM) {
-            menu(anchor, listOf(
-                "Fertig" to { pv.commitSelection() },
-                "Horizontal spiegeln" to { pv.flipFloating(true) },
-                "Vertikal spiegeln" to { pv.flipFloating(false) },
-                "Abbrechen" to { pv.undo() },
-            ))
+            gridMenu(anchor, listOf("Transformieren" to listOf(
+                Tile("Fertig", R.drawable.ic_check) { pv.commitSelection() },
+                Tile("Horizontal spiegeln", R.drawable.ic_flip) { pv.flipFloating(true) },
+                Tile("Vertikal spiegeln", R.drawable.ic_flip_v) { pv.flipFloating(false) },
+                Tile("Abbrechen", R.drawable.ic_x) { pv.undo() },
+            )))
             return
         }
-        val items = ArrayList<Pair<String, () -> Unit>>()
-        if (pv.mode == PaintView.Mode.SELECT) items += "Auswählen beenden" to { pv.cancelSelect() }
-        // Tools in their own menu, so the list fits on screen in landscape too.
-        items += "Auswählen…" to {
-            val tools = ArrayList<Pair<String, () -> Unit>>()
-            SelTool.entries.forEach { t -> tools += t.label to { pv.startSelect(t) } }
-            tools += "Verknüpfung: ${pv.selCombine.label}" to {
-                pv.selCombine = SelCombine.entries[(pv.selCombine.ordinal + 1) % SelCombine.entries.size]
-            }
-            tools += "Alles auswählen" to { pv.selectAll() }
-            menu(anchor, tools)
-        }
+        val selIcons = mapOf(
+            SelTool.LASSO to R.drawable.ic_lasso, SelTool.RECT to R.drawable.ic_rect, SelTool.ELLIPSE to R.drawable.ic_ellipse,
+            SelTool.POLY to R.drawable.ic_polygon, SelTool.WAND to R.drawable.ic_wand, SelTool.RANGE to R.drawable.ic_pipette,
+        )
+        val combineIcons = mapOf(SelCombine.NEW to R.drawable.ic_select_all, SelCombine.ADD to R.drawable.ic_plus, SelCombine.SUBTRACT to R.drawable.ic_minus)
+        val selecting = pv.mode == PaintView.Mode.SELECT
         val sel = pv.selMask != null
-        if (sel) {
-            items += "Auswahl umkehren" to { pv.invertSelection() }
-            items += "Weiche Kante…" to { featherDialog() }
-            items += "Auswahl aufheben" to { pv.deselect() }
-            items += "Auswahl füllen" to { pv.fillSelection() }
-            items += "Auswahl leeren" to { pv.clear() }
-        }
         val what = if (sel) "" else " (ganze Ebene)"
-        TransformKind.entries.forEach { k -> items += k.label + what to { pv.startTransform(k) } }
-        items += "Kopieren$what" to { pv.copySelection() }
-        items += "Ausschneiden$what" to { pv.cutSelection() }
-        if (pv.hasClipboard) items += "Einfügen (neue Ebene)" to { pv.paste() }
-        menu(anchor, items)
+        gridMenu(anchor, listOfNotNull(
+            // The tool being drawn with is selected; tapping it again ends selecting.
+            "Auswählen" to SelTool.entries.map { t ->
+                val on = selecting && pv.selTool == t
+                Tile(t.label, selIcons.getValue(t), selected = on) { if (on) pv.cancelSelect() else pv.startSelect(t) }
+            } + Tile("Alles", R.drawable.ic_select_all) { pv.selectAll() },
+            "Neue Auswahl" to SelCombine.entries.map { c ->
+                Tile(c.label, combineIcons.getValue(c), selected = pv.selCombine == c) { pv.selCombine = c }
+            },
+            ("Auswahl" to listOf(
+                Tile("Umkehren", R.drawable.ic_swap) { pv.invertSelection() },
+                Tile("Weiche Kante", R.drawable.ic_feather) { featherDialog() },
+                Tile("Aufheben", R.drawable.ic_x) { pv.deselect() },
+                Tile("Füllen", R.drawable.ic_fill) { pv.fillSelection() },
+                Tile("Leeren", R.drawable.ic_eraser) { pv.clear() },
+            )).takeIf { sel },
+            ("Bearbeiten" + what) to listOfNotNull(
+                Tile(TransformKind.FREE.label, R.drawable.ic_move) { pv.startTransform(TransformKind.FREE) },
+                Tile(TransformKind.DISTORT.label, R.drawable.ic_distort) { pv.startTransform(TransformKind.DISTORT) },
+                Tile(TransformKind.WARP.label, R.drawable.ic_warp) { pv.startTransform(TransformKind.WARP) },
+                Tile("Kopieren", R.drawable.ic_copy) { pv.copySelection() },
+                Tile("Ausschneiden", R.drawable.ic_scissors) { pv.cutSelection() },
+                Tile("Einfügen (neue Ebene)", R.drawable.ic_clipboard) { pv.paste() }.takeIf { pv.hasClipboard },
+            ),
+        ))
     }
 
     private fun featherDialog() {
@@ -2399,6 +2421,22 @@ class MainActivity : Activity() {
         }
     }
     private val filterSamples = HashMap<FilterKind, Bitmap>()
+    private val blendSamples = HashMap<BlendMode, Bitmap>()
+
+    // A blend mode tile: a magenta-to-cyan disc drawn in that mode over the sample landscape.
+    private fun blendSample(mode: BlendMode) = blendSamples.getOrPut(mode) {
+        sampleScene.copy(Bitmap.Config.ARGB_8888, true).also { b ->
+            val w = b.width.toFloat()
+            val h = b.height.toFloat()
+            Canvas(b).drawCircle(w * 0.42f, h * 0.55f, h * 0.42f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = LinearGradient(w * 0.15f, 0f, w * 0.7f, 0f, 0xFFE040FB.toInt(), 0xFF00BCD4.toInt(), Shader.TileMode.CLAMP)
+                blendMode = mode
+            })
+        }
+    }
+
+    // A plain color as a tile picture (the paper color in the file menu).
+    private fun swatch(color: Int) = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply { eraseColor(color or 0xFF000000.toInt()) }
 
     private fun filterSample(k: FilterKind) = filterSamples.getOrPut(k) {
         Filters.apply(sampleScene, k, FILTER_DEMO[k] ?: k.defaults())
@@ -2509,7 +2547,7 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // Settings for fill, shapes and stroke smoothing.
+    // Settings for fill, shapes and liquify (smoothing is per brush, in the brush editor).
     private fun toolOptions() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fun slider(label: String, value: Float, set: (Float) -> Unit) {
@@ -2534,7 +2572,6 @@ class MainActivity : Activity() {
             isChecked = paintView.shapeFill
             setOnCheckedChangeListener { _, on -> paintView.shapeFill = on }
         })
-        slider("Strich-Glättung", paintView.smoothing) { paintView.smoothing = it }
         box.addView(TextView(this).apply {
             text = "Verflüssigen (Größe = Pinselgröße):"
             setPadding(0, (12 * dp).toInt(), 0, 0)
@@ -2649,28 +2686,40 @@ class MainActivity : Activity() {
     private fun guideMenu(anchor: View) {
         val pv = paintView
         val g = pv.guide
-        val items = ArrayList<Pair<String, () -> Unit>>()
-        items += (if (pv.ruler != null) "✓ " else "") + "Lineal" to { pv.toggleRuler(); pv.onChange() }
-        for (t in GuideType.entries) items += (if (g?.type == t) "✓ " else "") + t.label to {
-            if (g?.type != t) pv.guide = Guide.default(t, pv.docW, pv.docH)
-            pv.onEdit()
-        }
-        if (g != null) {
-            items += "Hilfslinien aus" to { pv.guide = null; pv.onEdit() }
-            items += "Punkte verschieben" to { pv.startGuideEdit() }
-            items += (if (pv.snap) "✓ " else "") + "Pinsel rastet an Linien ein" to { pv.snap = !pv.snap }
-        }
-        items += "Referenzbild öffnen…" to {
-            startActivityForResult(
-                Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
-                REQ_REFERENCE,
-            )
-        }
-        if (refBitmap != null) items += "Referenzbild schließen" to {
-            showReference(null)
-            refFile.delete()
-        }
-        menu(anchor, items)
+        val guideIcons = mapOf(
+            GuideType.ONE to R.drawable.ic_persp1, GuideType.TWO to R.drawable.ic_persp2,
+            GuideType.THREE to R.drawable.ic_persp3, GuideType.ISO to R.drawable.ic_iso,
+        )
+        gridMenu(anchor, listOfNotNull(
+            // The guide shown is selected; tapping it again switches guides off.
+            "Hilfslinien" to listOf(Tile("Lineal", R.drawable.ic_ruler, selected = pv.ruler != null) { pv.toggleRuler(); pv.onChange() }) +
+                GuideType.entries.map { t ->
+                    Tile(t.label, guideIcons.getValue(t), selected = g?.type == t) {
+                        pv.guide = if (g?.type == t) null else Guide.default(t, pv.docW, pv.docH)
+                        pv.onEdit()
+                    }
+                },
+            ("Perspektive" to listOf(
+                Tile("Punkte verschieben", R.drawable.ic_move) { pv.startGuideEdit() },
+                Tile("Pinsel rastet ein", R.drawable.ic_magnet, selected = pv.snap) { pv.snap = !pv.snap },
+                Tile("Aus", R.drawable.ic_x) { pv.guide = null; pv.onEdit() },
+            )).takeIf { g != null },
+            "Referenzbild" to listOfNotNull(
+                Tile("Öffnen", R.drawable.ic_image) {
+                    startActivityForResult(
+                        Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
+                        REQ_REFERENCE,
+                    )
+                },
+                // The reference picture itself, as the picture of the tile that closes it.
+                refBitmap?.let { b ->
+                    Tile("Schließen", picture = b) {
+                        showReference(null)
+                        refFile.delete()
+                    }
+                },
+            ),
+        ))
     }
 
     private fun referenceView() = ImageView(this).apply {
@@ -2865,7 +2914,6 @@ class MainActivity : Activity() {
             .putFloat("fillTolerance", paintView.fillTolerance)
             .putBoolean("fillAll", paintView.fillAll)
             .putBoolean("shapeFill", paintView.shapeFill)
-            .putFloat("smoothing", paintView.smoothing)
             .putBoolean("snap", paintView.snap)
             .apply()
         paintView.removeCallbacks(autosaveSoon)
@@ -2957,12 +3005,12 @@ class MainActivity : Activity() {
                     setPadding((16 * dp).toInt(), 0, 0, 0)
                 })
                 setOnClickListener { row ->
-                    menu(row, listOf(
-                        "Wiederherstellen" to {
+                    gridMenu(row, listOf("Version" to listOf(
+                        Tile("Wieder\u00ADherstellen", R.drawable.ic_history) {
                             dialog.dismiss()
                             restoreVersion(id, v)
                         },
-                        "Als neues Bild öffnen" to {
+                        Tile("Als neues Bild öffnen", R.drawable.ic_file_plus) {
                             dialog.dismiss()
                             val copy = newId()
                             val title = (nameOf(id) ?: "Ohne Namen") + " (" + format.format(java.util.Date(time)) + ")"
@@ -2975,7 +3023,7 @@ class MainActivity : Activity() {
                                 runOnUiThread { if (ok) openPicture(copy) }
                             }
                         },
-                        (if (name == null) "Behalten und benennen…" else "Umbenennen…") to {
+                        Tile(if (name == null) "Behalten und benennen" else "Umbenennen", R.drawable.ic_pencil) {
                             val input = EditText(this@MainActivity).apply {
                                 setText(name.orEmpty())
                                 hint = "Name"
@@ -2994,7 +3042,7 @@ class MainActivity : Activity() {
                                 .setNegativeButton("Abbrechen", null)
                                 .show()
                         },
-                        "Löschen" to {
+                        Tile("Löschen", R.drawable.ic_trash, danger = true) {
                             AlertDialog.Builder(this@MainActivity)
                                 .setMessage("Diese Version endgültig löschen?")
                                 .setPositiveButton("Löschen") { _, _ ->
@@ -3005,7 +3053,7 @@ class MainActivity : Activity() {
                                 .setNegativeButton("Abbrechen", null)
                                 .show()
                         },
-                    ))
+                    )))
                 }
             })
         }
@@ -3180,10 +3228,10 @@ class MainActivity : Activity() {
                     layoutParams = (layoutParams as LinearLayout.LayoutParams).apply { marginStart = (8 * dp).toInt(); marginEnd = 0 }
                 })
                 addView(iconButton(R.drawable.ic_archive, "Galerie sichern oder wiederherstellen") { anchor ->
-                    menu(anchor, listOf(
-                        "Galerie sichern (ZIP)…" to { dialog.dismiss(); requestBackup() },
-                        "Galerie wiederherstellen…" to { dialog.dismiss(); requestRestore() },
-                    ), icons = listOf(menuIcon(R.drawable.ic_archive), menuIcon(R.drawable.ic_archive_restore)))
+                    gridMenu(anchor, listOf("Galerie" to listOf(
+                        Tile("Sichern (ZIP)", R.drawable.ic_archive) { dialog.dismiss(); requestBackup() },
+                        Tile("Wieder\u00ADherstellen", R.drawable.ic_archive_restore) { dialog.dismiss(); requestRestore() },
+                    )), columns = 2)
                 }.apply {
                     background = rounded(Color.TRANSPARENT, 10f, BORDER)
                     layoutParams = (layoutParams as LinearLayout.LayoutParams).apply { marginStart = (8 * dp).toInt(); marginEnd = 0 }
@@ -3335,13 +3383,13 @@ class MainActivity : Activity() {
     }
 
     // Rename, duplicate and delete change the open gallery in place (refill), so the cards animate.
-    private fun pictureMenu(anchor: View, id: String, dialog: Dialog, refill: (String?) -> Unit) = menu(anchor, listOf(
-        "Umbenennen…" to { renamePicture(id) { refill(id) } },
-        "Versionen…" to {
+    private fun pictureMenu(anchor: View, id: String, dialog: Dialog, refill: (String?) -> Unit) = gridMenu(anchor, listOf("Bild" to listOf(
+        Tile("Umbenennen", R.drawable.ic_pencil) { renamePicture(id) { refill(id) } },
+        Tile("Versionen", R.drawable.ic_history) {
             dialog.dismiss()
             versionsDialog(id)
         },
-        "Duplizieren" to {
+        Tile("Duplizieren", R.drawable.ic_copy) {
             if (id == currentId) saveAutosave()
             val copy = newId()
             autosaveQueue.execute {
@@ -3353,7 +3401,7 @@ class MainActivity : Activity() {
                 runOnUiThread { refill(null) }
             }
         },
-        danger("Löschen") to {
+        Tile("Löschen", R.drawable.ic_trash, danger = true) {
             if (id == currentId) {
                 note("Das geöffnete Bild lässt sich nicht löschen. Erst ein anderes öffnen.", long = true)
             } else {
@@ -3373,12 +3421,7 @@ class MainActivity : Activity() {
                     .show()
             }
         },
-    ), icons = listOf(
-        menuIcon(R.drawable.ic_pencil),
-        menuIcon(R.drawable.ic_history),
-        menuIcon(R.drawable.ic_copy),
-        menuIcon(R.drawable.ic_trash, DANGER),
-    ))
+    )))
 
     // The name is written on the save queue, after any pending save of that picture.
     private fun renamePicture(id: String, after: () -> Unit) {
@@ -3551,14 +3594,18 @@ class MainActivity : Activity() {
             val bitmap = paintView.export()
             background("Gespeichert in Bilder/YFPaint", "Speichern fehlgeschlagen") { saveImage(bitmap, format, ext, mime) }
         }
-        menu(anchor, listOf(
-            "PNG (in Bilder/YFPaint)" to { image(Bitmap.CompressFormat.PNG, "png", "image/png") },
-            "JPEG (in Bilder/YFPaint)" to { image(Bitmap.CompressFormat.JPEG, "jpg", "image/jpeg") },
-            "WebP (in Bilder/YFPaint)" to { image(Bitmap.CompressFormat.WEBP_LOSSLESS, "webp", "image/webp") },
-            "PSD (Photoshop, mit Ebenen)…" to { create("image/vnd.adobe.photoshop", "Zeichnung.psd", REQ_PSD) },
-            "Ebenen als PNGs (ZIP)…" to { create("application/zip", "Zeichnung-Ebenen.zip", REQ_ZIP) },
-            "Projekt (.yfpaint)…" to { create("application/octet-stream", "Zeichnung.yfpaint", REQ_SAVE) },
-            "Zeitraffer als Video (in Filme/YFPaint)" to { exportTimelapse() },
+        gridMenu(anchor, listOf(
+            "Bild (in Bilder/YFPaint)" to listOf(
+                Tile("PNG", R.drawable.ic_image) { image(Bitmap.CompressFormat.PNG, "png", "image/png") },
+                Tile("JPEG", R.drawable.ic_image) { image(Bitmap.CompressFormat.JPEG, "jpg", "image/jpeg") },
+                Tile("WebP", R.drawable.ic_image) { image(Bitmap.CompressFormat.WEBP_LOSSLESS, "webp", "image/webp") },
+            ),
+            "Mit Ebenen" to listOf(
+                Tile("PSD (Photoshop)", R.drawable.ic_layers) { create("image/vnd.adobe.photoshop", "Zeichnung.psd", REQ_PSD) },
+                Tile("Ebenen als PNGs (ZIP)", R.drawable.ic_archive) { create("application/zip", "Zeichnung-Ebenen.zip", REQ_ZIP) },
+                Tile("Projekt (.yfpaint)", R.drawable.ic_file) { create("application/octet-stream", "Zeichnung.yfpaint", REQ_SAVE) },
+            ),
+            "Video (in Filme/YFPaint)" to listOf(Tile("Zeitraffer", R.drawable.ic_video) { exportTimelapse() }),
         ))
     }
 
@@ -3648,70 +3695,15 @@ class MainActivity : Activity() {
         }
     }
 
-    // A list of actions in a card below its button, or above it when there is no room below; it scrolls when the
-    // window is too short. Like the popovers it grows out of the button (Pop). A tap runs the action while the menu
-    // closes.
-    // icons: one per action, in the same order; then they show left of the labels.
-    // groupStarts: indices of the actions that start a new group; a divider line goes above each.
-    private fun menu(
-        anchor: View,
-        actions: List<Pair<CharSequence, () -> Unit>>,
-        icons: List<Drawable> = emptyList(),
-        groupStarts: Set<Int> = emptySet(),
-    ) {
-        lateinit var pop: PopupWindow
-        val list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            val p = (6 * dp).toInt()
-            setPadding(p, p, p, p)
-        }
-        actions.forEachIndexed { i, (title, action) ->
-            if (i > 0 && i in groupStarts) {
-                list.addView(View(this).apply { setBackgroundColor(BORDER) },
-                    LinearLayout.LayoutParams(MATCH_PARENT, dp.toInt().coerceAtLeast(1)).apply {
-                        val m = (6 * dp).toInt()
-                        setMargins(m, m, m, m)
-                    })
-            }
-            list.addView(uiText("", 15f, TEXT).apply {
-                text = title // may carry a color span (danger)
-                gravity = Gravity.CENTER_VERTICAL
-                setSingleLine()
-                ellipsize = TextUtils.TruncateAt.END
-                setCompoundDrawablesRelativeWithIntrinsicBounds(icons.getOrNull(i), null, null, null)
-                compoundDrawablePadding = (12 * dp).toInt()
-                setPadding((12 * dp).toInt(), 0, (20 * dp).toInt(), 0)
-                foreground = highlight(8f)
-                setOnClickListener { pop.dismiss(); action(); paintView.onChange() }
-            }, LinearLayout.LayoutParams(MATCH_PARENT, (44 * dp).toInt()))
-        }
-        val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-        list.measure(unspecified, unspecified)
-        val w = list.measuredWidth.coerceIn((200 * dp).toInt(), minOf((360 * dp).toInt(), window.decorView.width))
-        list.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), unspecified)
-        val gap = (6 * dp).toInt()
-        pop = PopupWindow(ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(list)
-        }, w, 0, true).apply {
-            setBackgroundDrawable(rounded(SURFACE, 14f, BORDER))
-            elevation = 12 * dp
-            animationStyle = 0 // no default drop-down window animation under the transition
-            enterTransition = Pop()
-            exitTransition = Pop()
-            height = minOf(list.measuredHeight, getMaxAvailableHeight(anchor, gap))
-            // Left edges aligned; near the right edge of the window the right edges instead, so it keeps a margin.
-            val x = IntArray(2).also { anchor.getLocationInWindow(it) }[0]
-            val fits = x + w <= anchor.rootView.width - 16 * dp
-            showAsDropDown(anchor, 0, gap, if (fits) Gravity.START else Gravity.END)
-        }
-    }
-
-    // Choices as a grid of tiles in titled sections, in a popover below its button (popover: grows out of it, kept
-    // inside the window, scrolls when the window is too short), instead of a long list. footer: plain rows below
-    // the grid, for things that open a dialog. A tap runs the choice while the popover closes.
+    // Every menu: choices as a grid of tiles in titled sections, in a card below its button, or above it when there
+    // is no room below; it grows out of the button (Pop) and scrolls when the window is too short. Left edges
+    // aligned, or right edges near the window's right edge. As many columns as fit (dialogs are narrower), at most
+    // `columns`. footer: plain rows below the grid, for things that open a dialog. A tap runs the choice while the
+    // card closes.
     private fun gridMenu(anchor: View, sections: List<Pair<String, List<Tile>>>, footer: List<Tile> = emptyList(), columns: Int = 4) {
         lateinit var pop: PopupWindow
+        val rootW = anchor.rootView.width
+        val cols = columns.coerceAtMost(((rootW / dp - 24 - 32) / 92).toInt()).coerceAtLeast(2)
         val tileW = (92 * dp).toInt()
         val pad = (12 * dp).toInt()
         fun tap(t: Tile) {
@@ -3730,7 +3722,7 @@ class MainActivity : Activity() {
                 // One height per section, so tiles with one or two lines of text line up.
                 val tileH = ((if (tiles.any { it.picture != null }) 106 else 84) * dp).toInt()
                 addView(GridLayout(this@MainActivity).apply {
-                    columnCount = columns
+                    columnCount = cols
                     for (t in tiles) addView(tileView(t) { tap(t) }, GridLayout.LayoutParams().apply {
                         width = tileW
                         height = tileH
@@ -3748,10 +3740,22 @@ class MainActivity : Activity() {
                 setOnClickListener { tap(t) }
             }, LinearLayout.LayoutParams(MATCH_PARENT, (44 * dp).toInt()).apply { topMargin = (6 * dp).toInt() })
         }
-        pop = popover(anchor, ScrollView(this).apply {
+        val w = ((cols * 92 + 24) * dp).toInt()
+        box.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        val gap = (6 * dp).toInt()
+        pop = PopupWindow(ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             addView(box)
-        }, columns * 92 + 24)
+        }, w, 0, true).apply {
+            setBackgroundDrawable(rounded(SURFACE, 16f, BORDER))
+            elevation = 12 * dp
+            animationStyle = 0 // no default drop-down window animation under the transition
+            enterTransition = Pop()
+            exitTransition = Pop()
+            height = minOf(box.measuredHeight, getMaxAvailableHeight(anchor, gap))
+            val x = IntArray(2).also { anchor.getLocationInWindow(it) }[0]
+            showAsDropDown(anchor, 0, gap, if (x + w <= rootW - 16 * dp) Gravity.START else Gravity.END)
+        }
     }
 
     // One tile of a grid menu: icon or picture, the name below in up to two lines (hyphenated); the selected one in
@@ -3774,9 +3778,9 @@ class MainActivity : Activity() {
             clipToOutline = true
         }, LinearLayout.LayoutParams((76 * dp).toInt(), (48 * dp).toInt()))
         else addView(ImageView(context).apply {
-            setImageDrawable(menuIcon(t.icon, if (t.selected) ON_ACCENT else ICON))
+            setImageDrawable(menuIcon(t.icon, if (t.selected) ON_ACCENT else if (t.danger) DANGER else ICON))
         }, LinearLayout.LayoutParams((26 * dp).toInt(), (26 * dp).toInt()))
-        addView(uiText(t.label, 12f, if (t.selected) ON_ACCENT else TEXT).apply {
+        addView(uiText(t.label, 12f, if (t.selected) ON_ACCENT else if (t.danger) DANGER else TEXT).apply {
             gravity = Gravity.CENTER
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
@@ -3786,9 +3790,6 @@ class MainActivity : Activity() {
 
     // A line icon for a menu, in the muted color (or the given one).
     private fun menuIcon(res: Int, color: Int = MUTED) = getDrawable(res)!!.mutate().apply { setTint(color) }
-
-    // Red label for menu entries that delete something.
-    private fun danger(label: String) = SpannableString(label).apply { setSpan(ForegroundColorSpan(DANGER), 0, length, 0) }
 
     // Color wheel (hue, saturation), brightness, old and new color, hex field and the palette, in a popover at its
     // button. Every change applies at once (onPick); "Alt" goes back to the color it started with.

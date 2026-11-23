@@ -127,19 +127,20 @@ class PaintView(context: Context) : View(context) {
     // mask (where present): the selection when the op was made; the op only changes pixels inside it.
     sealed class Op(val layer: Layer)
     // seed: stamp randomness, identical on every replay. lockAlpha, curves, sym: as they were when the stroke was drawn.
-    // fill: also fill the area inside the points (filled shapes).
+    // fill: also fill the area inside the points (filled shapes). outline = false: only the fill (lasso fill).
     class Stroke(
         layer: Layer, val color: Int, val size: Float, val brush: Brush, val erase: Boolean,
         val seed: Int = Random.nextInt(), val lockAlpha: Boolean = false, val curves: Curves = Curves(),
-        val sym: Symmetry? = null, val fill: Boolean = false, val mask: Bitmap? = null,
+        val sym: Symmetry? = null, val fill: Boolean = false, val mask: Bitmap? = null, val outline: Boolean = true,
     ) : Op(layer) {
         val points = ArrayList<Point>()
 
-        fun emptyCopy() = Stroke(layer, color, size, brush, erase, seed, lockAlpha, curves, sym, fill, mask)
+        fun emptyCopy() = Stroke(layer, color, size, brush, erase, seed, lockAlpha, curves, sym, fill, mask, outline)
 
         // Same stroke as plain paint: no erasing, no lock, no mask. A masked stroke is drawn like this into an
         // offscreen layer that then applies erase/lock and the mask in one go.
-        fun plainCopy() = Stroke(layer, color, size, brush, false, seed, false, curves, sym, fill).also { it.points.addAll(points) }
+        fun plainCopy() = Stroke(layer, color, size, brush, false, seed, false, curves, sym, fill, outline = outline)
+            .also { it.points.addAll(points) }
     }
     class Clear(layer: Layer, val mask: Bitmap? = null) : Op(layer)
     // place: where the pixels inside mask (or the whole of place.r) went.
@@ -190,8 +191,6 @@ class PaintView(context: Context) : View(context) {
     // Fill, wand, color range: true = the picture as seen (all visible layers), false = the active layer only.
     var fillAll = false
     var shapeFill = false
-    // 0 = raw pen position, 1 = strongest smoothing (the line trails behind the pen).
-    var smoothing = 0f
     // Input settings (MainActivity.settings()).
     var fingerDrag = FingerDrag.AUTO
     var fingerPick = true   // finger long press picks a color, when the finger doesn't draw
@@ -567,6 +566,8 @@ class PaintView(context: Context) : View(context) {
             }
         }
         selectionOutline()?.let { outline(canvas, it, zoom) }
+        // Lasso fill in progress: its line, so it shows also where the fill doesn't (erasing an empty spot).
+        current?.takeIf { !it.outline }?.let { outline(canvas, polyPath(it.points), zoom) }
         floating?.let { f ->
             outline(canvas, f.place.outline(), zoom)
             val h = f.place.handles
@@ -766,6 +767,11 @@ class PaintView(context: Context) : View(context) {
                                 l, color, size, strokeBrush(), erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
                                 fill = shapeFill && t != Tool.LINE, mask = selMask,
                             ).apply { points.addAll(shapePoints(t, startX, startY, startX, startY, 1f)) }
+                            // Only brush opacity and grain matter for a lasso fill; no smudge, which would stamp.
+                            t == Tool.LASSO -> current = Stroke(
+                                l, color, size, strokeBrush().copy(smudge = 0f), erase, lockAlpha = l.lockAlpha, curves = curves,
+                                sym = currentSym(), fill = true, mask = selMask, outline = false,
+                            ).apply { points.add(Point(startX, startY, 1f)) }
                             else -> startBrush(e, i, l, erase)
                         }
                     }
@@ -803,9 +809,13 @@ class PaintView(context: Context) : View(context) {
                             toDoc(e.getX(i), e.getY(i))
                             liquifyAdd(pt[0], pt[1])
                         }
+                        tool == Tool.LASSO -> {
+                            for (h in 0 until e.historySize) lassoAdd(e.getHistoricalX(i, h), e.getHistoricalY(i, h))
+                            lassoAdd(e.getX(i), e.getY(i))
+                        }
                         tool.gradient -> {
                             toDoc(e.getX(i), e.getY(i))
-                            preview = preview?.let { Gradient(it.layer, it.type, startX, startY, pt[0], pt[1], it.color, it.erase, it.lockAlpha, it.mask) }
+                            preview =preview?.let { Gradient(it.layer, it.type, startX, startY, pt[0], pt[1], it.color, it.erase, it.lockAlpha, it.mask) }
                         }
                         tool.shape -> {
                             toDoc(e.getX(i), e.getY(i))
@@ -884,8 +894,9 @@ class PaintView(context: Context) : View(context) {
                     preview?.let { if (hypot(it.x1 - it.x0, it.y1 - it.y0) > 2) push(it) }
                     current?.let { s ->
                         // Smoothing trails behind the pen: let the stroke end where the pen lifted.
-                        if (smoothing > 0f && tool == Tool.BRUSH && !shaped) s.points.add(Point(rawX, rawY, smoothP, lastTilt, smoothV))
-                        finishStroke(s)
+                        if (s.brush.smoothing > 0f && tool == Tool.BRUSH && !shaped) s.points.add(Point(rawX, rawY, smoothP, lastTilt, smoothV))
+                        // A lasso needs an area; a tap is no step.
+                        if (s.outline || s.points.size >= 3) finishStroke(s)
                     }
                     if (mode == Mode.SELECT) selectUp()
                     if (mode == Mode.GUIDE && dragHandle >= 0) onEdit() // the guide is saved with the picture
@@ -1598,6 +1609,7 @@ class PaintView(context: Context) : View(context) {
             is Stroke -> when {
                 op.erase -> "Radieren"
                 op.brush.smudge > 0f -> "Wischen"
+                !op.outline -> "Lasso-Füllen"
                 op.fill -> "Gefüllte Form"
                 else -> op.brush.name
             }
@@ -1890,8 +1902,10 @@ class PaintView(context: Context) : View(context) {
         rawY = pt[1]
         var dx = pt[0]
         var dy = pt[1]
-        // Smoothing: the stroke follows the pen only part of the way each sample, which evens out wobbles.
+        // Smoothing (the stroke's brush): the stroke follows the pen only part of the way each sample, which evens out
+        // wobbles.
         val last = current?.points?.lastOrNull()
+        val smoothing = current?.brush?.smoothing ?: 0f
         if (last != null && smoothing > 0f) {
             val k = 1 - smoothing * 0.92f
             dx = last.x + (dx - last.x) * k
@@ -1902,6 +1916,11 @@ class PaintView(context: Context) : View(context) {
     }
 
     private fun currentSym() = symType?.let { Symmetry(it, symN, docW / 2f, docH / 2f) }
+
+    private fun lassoAdd(x: Float, y: Float) {
+        toDoc(x, y)
+        current?.points?.add(Point(pt[0], pt[1], 1f))
+    }
 
     private fun liquifyAdd(x: Float, y: Float) {
         liquify?.points?.add(PointF(x, y))
