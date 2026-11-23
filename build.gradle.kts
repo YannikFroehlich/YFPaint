@@ -40,4 +40,6 @@ dependencies {
     implementation("androidx.graphics:graphics-core:1.0.4")
     // Predicts where the pen goes next, drawn as a short temporary tail to hide the remaining latency.
     implementation("androidx.input:input-motionprediction:1.0.1")
+    // FileProvider for "Teilen". graphics-core already ships this version, declared only to compile against it.
+    implementation("androidx.core:core:1.10.1")
 }

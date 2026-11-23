@@ -1,7 +1,7 @@
 # YF Paint
 
 Mal-App für Android-Tablets mit Stift, entwickelt und getestet auf dem Samsung Galaxy Tab S7+ mit S Pen.
-Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, zwei kleine AndroidX-Bibliotheken für niedrige Latenz.
+Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, zwei kleine AndroidX-Bibliotheken für niedrige Latenz, dazu `androidx.core` fürs Teilen.
 
 ## Funktionen
 
@@ -34,7 +34,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Hilfslinien:** 1-, 2- und 3-Punkt-Perspektive und isometrisches Raster. Fluchtpunkte lassen sich verschieben, auch außerhalb der Leinwand. Pinselstriche rasten an den Linien ein (abschaltbar). Die Hilfslinien werden mit dem Bild gespeichert.
 - **Lineal:** ein durchscheinendes Lineal über der Leinwand, mit zwei Fingern verschieben und drehen (rastet in 15°-Schritten ein, zeigt dabei den Winkel). Pinselstriche, die auf oder nahe am Lineal beginnen, laufen genau an seiner Kante entlang.
 - **Text:** mehrzeilig, Größe, fünf Schriften, fett; landet als neue Ebene und lässt sich gleich verschieben, drehen und skalieren
-- **Bilder importieren** aus der Galerie oder direkt von der Kamera, als neue Ebene
+- **Bilder importieren** aus der Galerie, direkt von der Kamera oder aus einer anderen App über „Teilen“ → YF Paint, als neue Ebene im offenen Bild
 - **Referenzbild:** ein Bild schwebt über der Leinwand, lässt sich verschieben und mit zwei Fingern skalieren; antippen nimmt die Farbe daraus
 - **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen), Filter, Masken hinzufügen/löschen/anwenden, Einstellungsebenen bearbeiten und die Auswahl (neu, alles, umkehren, weiche Kante, aufheben; Undo eines Transformierens setzt auch die Auswahl zurück). Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
 - **Gesten:** mit zwei Fingern tippen = Undo, mit drei Fingern tippen = Redo; mit drei Fingern hoch/runter ziehen = Pinselgröße, seitwärts = Deckkraft (die Richtung zählt erst, wenn sie klar ist; hebt ein Finger kurz ab, geht es mit dem Wert weiter). Dabei zeigt die Bildmitte einen Abdruck des Pinsels in echter Größe beim aktuellen Zoom: mit seiner Spitze (weich, körnig, Kreide, Spritzer, schmal und schräg bei Kalligraphie), Papierkörnung, Farbe und Deckkraft
@@ -42,6 +42,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Versionen:** Jedes Bild bekommt automatisch eine Version, wenn du es verlässt (anderes Bild, App im Hintergrund), und beim Malen höchstens alle 10 Minuten, aber nur wenn sich etwas geändert hat. Dazu kommen Sicherungspunkte mit Namen. Eine Version lässt sich wiederherstellen (der aktuelle Stand wird vorher selbst zur Version, nichts geht verloren) oder als neues Bild öffnen. Die letzten 20 automatischen Versionen bleiben, benannte bis du sie löschst.
 - **Galerie (Hauptmenü):** ganzer Bildschirm, beliebig viele Bilder mit Vorschau, Namen und Datum („Heute“, „Gestern“). Beim Öffnen fliegt das Bild von seiner Karte auf die Leinwand; Karten erscheinen nacheinander, gelöschte schrumpfen weg, Kopien wachsen herein. Öffnen, neu anlegen, umbenennen, duplizieren, löschen, Galerie sichern. Geöffnete Dateien heißen wie die Datei. Jedes Bild wird automatisch gespeichert.
 - **Export:** PNG, JPEG, WebP (in `Bilder/YFPaint`), PSD mit Ebenen, alle Ebenen als PNGs in einer ZIP, Projekt als `.yfpaint`
+- **Teilen:** das Bild als PNG direkt an eine andere App schicken (Messenger, Mail, Drive), ohne es in `Bilder/YFPaint` abzulegen
 - **Öffnen:** `.yfpaint` und `.psd` (8 Bit RGB, mit Ebenen), jeweils als neues Bild in der Galerie
 - **Zeitraffer:** jedes Bild nimmt beim Malen kleine Einzelbilder auf; Export als MP4-Video (in `Filme/YFPaint`)
 - **Galerie-Backup:** alle Bilder samt Vorschau, Zeitraffer und Versionen in eine ZIP-Datei sichern (z. B. nach Downloads oder Google Drive) und wieder einlesen. Beim Wiederherstellen kommen nur fehlende Bilder dazu, nichts wird überschrieben.
@@ -60,7 +61,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Farbe wählen | Runder Farb-Knopf oben in der Farbleiste öffnet daneben Farbrad, Helligkeit, Hex-Feld und Palette. Jede Änderung gilt sofort; „Alt“ antippen nimmt die vorherige Farbe zurück, außerhalb tippen schließt. Palette: antippen = Farbe nehmen, lange drücken = entfernen, „+“ = aktuelle Farbe aufnehmen. Die Schnellfarben darunter antippen = Farbe nehmen. Den Farb-Knopf mit Stift oder Finger aufs Bild ziehen = Pipette: ein Ring folgt (oben die Farbe darunter, unten die aktuelle), loslassen übernimmt sie: der Ring wird zum Farbtropfen, der zurück in den Farb-Knopf fliegt; zurück auf der Farbleiste loslassen bricht ab. |
 | Hilfslinien | Hilfslinien-Button (Fluchtpunkt-Symbol): Perspektive oder isometrisch wählen, „Punkte verschieben“ (dann die orangen Punkte mit dem Stift ziehen, zum Beenden den nun bernsteinfarbenen Button antippen), „Pinsel rastet an Linien ein“ an/aus, „Hilfslinien aus“. Ein Strich nimmt die Linie, deren Richtung am besten zur ersten Bewegung passt. |
 | Text | Werkzeug „Text“, an die gewünschte Stelle tippen, Text eingeben. Danach verschieben, drehen, skalieren wie beim Transformieren, „Auswahl“ → „Fertig“. Farbe = aktuelle Farbe. |
-| Bild importieren | Bildname oben links → „Bild importieren…“ oder „Foto aufnehmen…“. Das Bild wird auf die Leinwand verkleinert, mittig als neue Ebene eingefügt und kann gleich transformiert werden. Fotos landen auch in `Bilder/YFPaint`. |
+| Bild importieren | Bildname oben links → „Bild importieren…“ oder „Foto aufnehmen…“, oder in einer anderen App (Galerie, Browser, Messenger) ein Bild „Teilen“ → YF Paint. Das Bild wird auf die Leinwand verkleinert, mittig als neue Ebene eingefügt und kann gleich transformiert werden. Fotos landen auch in `Bilder/YFPaint`. |
 | Lineal | Hilfslinien-Button → „Lineal“ (an/aus). Zwei Finger auf dem Lineal verschieben und drehen es statt der Ansicht. Mit dem Stift auf oder bis kurz neben dem Lineal ansetzen: der Strich folgt der näheren Kante. |
 | Referenzbild | Hilfslinien-Button → „Referenzbild öffnen…“. Ziehen = verschieben, zwei Finger = Größe, antippen = Farbe übernehmen. „Referenzbild schließen“ im selben Menü. |
 | Werkzeug | Werkzeug-Button (zeigt das Symbol des gewählten Werkzeugs) öffnet ein Raster mit Symbolen, das gewählte Werkzeug ist hervorgehoben: Malen (Pinsel, Füllen, Verflüssigen, Text), Verläufe (linear, radial, kreisförmig), Formen (Linie, Rechteck, Ellipse), darunter „Optionen…“ (Toleranz, Bild als Ganzes füllen, Formen gefüllt, Glättung). Verlauf und Formen: mit dem Stift ziehen. Füllen: antippen. |
@@ -81,7 +82,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Galerie | Logo oben links: Bild antippen = öffnen, „⋯“ oder lange drücken = umbenennen, Versionen, duplizieren oder löschen. Oben „Öffnen“, Sichern/Wiederherstellen und „Neues Bild“. Das aktuelle Bild hat einen bernsteinfarbenen Rahmen, antippen führt zurück; es lässt sich nicht löschen. Zurück-Geste schließt die Galerie. |
 | Einstellungen | Datei-Menü (Bildname) → „Einstellungen…“ oder Galerie → Zahnrad |
 | Hell oder dunkel | Einstellungen → Design: „Wie Android“, „Hell“ oder „Dunkel“ (ab Android 12). Das Bild und der Undo-Verlauf bleiben beim Umschalten erhalten. |
-| Speichern, öffnen, exportieren | Bildname oben links: Umbenennen, Neues Bild (Größe, Papierfarbe), Öffnen (`.yfpaint`, `.psd`), Versionen, Papierfarbe, Bild importieren, Foto aufnehmen, „Exportieren…“ (PNG, JPEG, WebP, PSD, Ebenen als ZIP, Projekt, Zeitraffer-Video), „Galerie sichern (ZIP)…“, „Galerie wiederherstellen…“ |
+| Speichern, öffnen, exportieren | Bildname oben links: Umbenennen, Neues Bild (Größe, Papierfarbe), Öffnen (`.yfpaint`, `.psd`), Versionen, Papierfarbe, Bild importieren, Foto aufnehmen, „Teilen…“ (PNG an eine andere App), „Exportieren…“ (PNG, JPEG, WebP, PSD, Ebenen als ZIP, Projekt, Zeitraffer-Video), „Galerie sichern (ZIP)…“, „Galerie wiederherstellen…“ |
 
 ## Bauen und installieren
 
