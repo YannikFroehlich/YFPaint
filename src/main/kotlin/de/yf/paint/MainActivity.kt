@@ -686,6 +686,9 @@ class MainActivity : Activity() {
         paintView.fingerPick = prefs.getBoolean("fingerPick", paintView.fingerPick)
         paintView.fingerRotate = prefs.getBoolean("fingerRotate", paintView.fingerRotate)
         paintView.tapGestures = prefs.getBoolean("tapGestures", paintView.tapGestures)
+        paintView.usePressure = prefs.getBoolean("usePressure", true)
+        paintView.useTilt = prefs.getBoolean("useTilt", true)
+        paintView.useSpeed = prefs.getBoolean("useSpeed", true)
         paintView.penButton = PenButton.entries.find { it.name == prefs.getString("penButton", null) } ?: paintView.penButton
         palette += runCatching {
             val arr = JSONArray(prefs.getString("palette", null) ?: error("none"))
@@ -2086,6 +2089,19 @@ class MainActivity : Activity() {
                 pv.penButton = PenButton.entries[it]
                 prefs.edit().putString("penButton", pv.penButton.name).apply()
             }, gap(8))
+            // What brushes react to, for all of them at once; a brush's own settings stay as they are.
+            addView(switchRow("Druck", pv.usePressure, "Aus: jeder Strich wie mit vollem Druck") {
+                pv.usePressure = it
+                prefs.edit().putBoolean("usePressure", it).apply()
+            }, gap(14))
+            addView(switchRow("Neigung", pv.useTilt, "Aus: wie mit aufrecht gehaltenem Stift") {
+                pv.useTilt = it
+                prefs.edit().putBoolean("useTilt", it).apply()
+            }, gap(12))
+            addView(switchRow("Tempo", pv.useSpeed, "Aus: schnelle und langsame Striche gleich") {
+                pv.useSpeed = it
+                prefs.edit().putBoolean("useSpeed", it).apply()
+            }, gap(12))
             addView(LinearLayout(this@MainActivity).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(LinearLayout(this@MainActivity).apply {
