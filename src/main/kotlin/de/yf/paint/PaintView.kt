@@ -190,8 +190,6 @@ class PaintView(context: Context) : View(context) {
     // Fill, wand, color range: true = the picture as seen (all visible layers), false = the active layer only.
     var fillAll = false
     var shapeFill = false
-    // 0 = raw pen position, 1 = strongest smoothing (the line trails behind the pen).
-    var smoothing = 0f
     // Input settings (MainActivity.settings()).
     var fingerDrag = FingerDrag.AUTO
     var fingerPick = true   // finger long press picks a color, when the finger doesn't draw
@@ -884,7 +882,7 @@ class PaintView(context: Context) : View(context) {
                     preview?.let { if (hypot(it.x1 - it.x0, it.y1 - it.y0) > 2) push(it) }
                     current?.let { s ->
                         // Smoothing trails behind the pen: let the stroke end where the pen lifted.
-                        if (smoothing > 0f && tool == Tool.BRUSH && !shaped) s.points.add(Point(rawX, rawY, smoothP, lastTilt, smoothV))
+                        if (s.brush.smoothing > 0f && tool == Tool.BRUSH && !shaped) s.points.add(Point(rawX, rawY, smoothP, lastTilt, smoothV))
                         finishStroke(s)
                     }
                     if (mode == Mode.SELECT) selectUp()
@@ -1890,8 +1888,10 @@ class PaintView(context: Context) : View(context) {
         rawY = pt[1]
         var dx = pt[0]
         var dy = pt[1]
-        // Smoothing: the stroke follows the pen only part of the way each sample, which evens out wobbles.
+        // Smoothing (the stroke's brush): the stroke follows the pen only part of the way each sample, which evens out
+        // wobbles.
         val last = current?.points?.lastOrNull()
+        val smoothing = current?.brush?.smoothing ?: 0f
         if (last != null && smoothing > 0f) {
             val k = 1 - smoothing * 0.92f
             dx = last.x + (dx - last.x) * k

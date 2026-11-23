@@ -13,7 +13,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Stift-Kalibrierung:** Kurven für Druck, Neigung und Tempo, gelten für alle Pinsel
 - **Werkzeuge:** Füllen (mit Toleranz, nur aktive Ebene oder Bild als Ganzes), Verläufe (linear, radial, kreisförmig, von der Farbe nach transparent), Linie, Rechteck, Ellipse (wahlweise gefüllt). Füllen und Verläufe radieren, wenn der Radierer aktiv ist.
 - **Form-Erkennung:** Stift am Ende eines Strichs kurz ruhig halten macht eine gerade Linie, Ellipse oder ein Rechteck daraus
-- **Strich-Glättung** gegen zittrige Linien, einstellbar
+- **Strich-Glättung** gegen zittrige Linien, pro Pinsel einstellbar (Pinsel-Editor → Strich → Glättung); die Vorlage „Monoline“ malt gleichmäßig breit und geglättet, für saubere Linien
 - **Symmetrie:** vertikal, horizontal, beides, radial und Kaleidoskop (2 bis 16 Segmente), um die Leinwandmitte, mit Hilfslinien
 - **Ebenen:** beliebig viele, im Ebenen-Panel mit Vorschaubild. Deckkraft, 17 Mischmodi, Sichtbarkeit, Umbenennen, Duplizieren, Nach oben/unten, Mit unterer zusammenführen, Transparenz sperren, Schnittmaske
 - **Leinwand:** Größe beim neuen Bild wählbar (Bildschirm, Vorlagen bis 4K oder eigene Größe bis 16,7 Megapixel), Papierfarbe frei wählbar
@@ -63,7 +63,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Bild importieren | Bildname oben links → „Bild importieren…“ oder „Foto aufnehmen…“. Das Bild wird auf die Leinwand verkleinert, mittig als neue Ebene eingefügt und kann gleich transformiert werden. Fotos landen auch in `Bilder/YFPaint`. |
 | Lineal | Hilfslinien-Button → „Lineal“ (an/aus). Zwei Finger auf dem Lineal verschieben und drehen es statt der Ansicht. Mit dem Stift auf oder bis kurz neben dem Lineal ansetzen: der Strich folgt der näheren Kante. |
 | Referenzbild | Hilfslinien-Button → „Referenzbild öffnen…“. Ziehen = verschieben, zwei Finger = Größe, antippen = Farbe übernehmen. „Referenzbild schließen“ im selben Menü. |
-| Werkzeug | Werkzeug-Button (zeigt das Symbol des gewählten Werkzeugs) öffnet ein Raster mit Symbolen, das gewählte Werkzeug ist hervorgehoben: Malen (Pinsel, Füllen, Verflüssigen, Text), Verläufe (linear, radial, kreisförmig), Formen (Linie, Rechteck, Ellipse), darunter „Optionen…“ (Toleranz, Bild als Ganzes füllen, Formen gefüllt, Glättung). Verlauf und Formen: mit dem Stift ziehen. Füllen: antippen. |
+| Werkzeug | Werkzeug-Button (zeigt das Symbol des gewählten Werkzeugs) öffnet ein Raster mit Symbolen, das gewählte Werkzeug ist hervorgehoben: Malen (Pinsel, Füllen, Verflüssigen, Text), Verläufe (linear, radial, kreisförmig), Formen (Linie, Rechteck, Ellipse), darunter „Optionen…“ (Toleranz, Bild als Ganzes füllen, Formen gefüllt, Verflüssigen). Verlauf und Formen: mit dem Stift ziehen. Füllen: antippen. |
 | Anpassungen, Filter, Leinwand | Bild-Button (Regler-Symbol) öffnet ein Raster: jede Anpassung und jeder Filter als Kachel mit einem kleinen Beispielbild, das zeigt, was sie tut (wirkt auf die aktive Ebene oder ihre Maske); darunter Einstellungsebene (gleiches Raster), „Auf Auswahl zuschneiden“, „Größe ändern“ |
 | Ebenenmaske | Ebenen-Panel → „⋯“ → „Maske hinzufügen“ oder „Maske aus Auswahl“. Danach wird die Maske bearbeitet (das Panel zeigt „Maske (wird bearbeitet)“): Malen zeigt, Radierer verbirgt. Umschalten mit „Maske bearbeiten“. |
 | Verflüssigen | Werkzeug „Verflüssigen“, Art und Stärke unter „Optionen…“, Größe über den Größen-Knopf |
@@ -124,7 +124,7 @@ Wie es funktioniert:
 - **Der laufende Strich** wird von `WetLayer` über `LowLatencyCanvasView` (androidx.graphics) direkt in den Front-Buffer gezeichnet und ist damit beim nächsten Display-Refresh sichtbar. Am Strich-Ende landet er in der Ebene, und der Front-Buffer wird im selben Frame geleert.
 - **Die Vorhersage** (androidx.input.motionprediction) zeichnet ein kurzes Stück voraus. Im nächsten Frame wird dieses Stück weggewischt und die echte Tinte darunter pixelgenau neu gezeichnet.
 - **Der schnelle Weg** wird nur genommen, wenn er exakt aussieht. Radierer, Marker, Ebenen mit Deckkraft oder Mischmodus und Ebenen unter einer sichtbaren Ebene laufen über die normale Darstellung.
-- **Pinselgefühl einstellen:** pro Pinsel im Pinsel-Editor, für alle Pinsel in der Stift-Kalibrierung. Im Code: `PRESSURE_SMOOTHING`, `VELOCITY_SMOOTHING` und `VELOCITY_FULL` in `PaintView.kt`.
+- **Pinselgefühl einstellen:** pro Pinsel im Pinsel-Editor (auch die Glättung), für alle Pinsel in der Stift-Kalibrierung. Im Code: `PRESSURE_SMOOTHING`, `VELOCITY_SMOOTHING` und `VELOCITY_FULL` in `PaintView.kt`.
 
 ## Dateiformat `.yfpaint`
 

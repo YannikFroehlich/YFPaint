@@ -188,6 +188,7 @@ private val BRUSH_PARAMS = listOf(
         Param("Winkel-Zufall", 0f, 1f, { it.angleJitter }, applies = TIPPED) { b, v -> b.copy(angleJitter = v) },
     ),
     "Strich" to listOf(
+        Param("Glättung", 0f, 1f, { it.smoothing }, "Die Linie folgt dem Stift ruhiger und zieht etwas nach") { b, v -> b.copy(smoothing = v) },
         Param("Abstand", 0f, 1f, { it.spacing }, "0 = glatte Linie ohne Kopf, am schnellsten") { b, v -> b.copy(spacing = v) },
         Param("Streuung", 0f, 2f, { it.scatter }, applies = STAMPED) { b, v -> b.copy(scatter = v) },
         Param("Größe-Zufall", 0f, 1f, { it.sizeJitter }, applies = STAMPED) { b, v -> b.copy(sizeJitter = v) },
@@ -705,7 +706,6 @@ class MainActivity : Activity() {
         paintView.fillTolerance = prefs.getFloat("fillTolerance", paintView.fillTolerance)
         paintView.fillAll = prefs.getBoolean("fillAll", paintView.fillAll)
         paintView.shapeFill = prefs.getBoolean("shapeFill", paintView.shapeFill)
-        paintView.smoothing = prefs.getFloat("smoothing", paintView.smoothing)
         paintView.snap = prefs.getBoolean("snap", true)
         paintView.fingerDrag = FingerDrag.entries.find { it.name == prefs.getString("fingerDrag", null) } ?: paintView.fingerDrag
         paintView.fingerPick = prefs.getBoolean("fingerPick", paintView.fingerPick)
@@ -2450,7 +2450,7 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // Settings for fill, shapes and stroke smoothing.
+    // Settings for fill, shapes and liquify (smoothing is per brush, in the brush editor).
     private fun toolOptions() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fun slider(label: String, value: Float, set: (Float) -> Unit) {
@@ -2475,7 +2475,6 @@ class MainActivity : Activity() {
             isChecked = paintView.shapeFill
             setOnCheckedChangeListener { _, on -> paintView.shapeFill = on }
         })
-        slider("Strich-Glättung", paintView.smoothing) { paintView.smoothing = it }
         box.addView(TextView(this).apply {
             text = "Verflüssigen (Größe = Pinselgröße):"
             setPadding(0, (12 * dp).toInt(), 0, 0)
@@ -2806,7 +2805,6 @@ class MainActivity : Activity() {
             .putFloat("fillTolerance", paintView.fillTolerance)
             .putBoolean("fillAll", paintView.fillAll)
             .putBoolean("shapeFill", paintView.shapeFill)
-            .putFloat("smoothing", paintView.smoothing)
             .putBoolean("snap", paintView.snap)
             .apply()
         paintView.removeCallbacks(autosaveSoon)
