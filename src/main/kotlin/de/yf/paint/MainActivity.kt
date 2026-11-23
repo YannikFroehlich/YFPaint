@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.app.Dialog
 import android.app.UiModeManager
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -76,6 +77,7 @@ import android.widget.SeekBar
 import android.widget.Space
 import android.widget.Switch
 import android.widget.TextView
+import androidx.core.content.FileProvider
 import java.io.File
 import java.util.WeakHashMap
 import java.util.concurrent.Executors
@@ -656,6 +658,7 @@ class MainActivity : Activity() {
     // One thread, saves run in order: an older snapshot can never overwrite a newer one.
     private val autosaveQueue = Executors.newSingleThreadExecutor()
     private var restored = false
+    private var sharedUri: Uri? = null // shared to YF Paint, waiting for importShared()
     private val prefs by lazy { getSharedPreferences("tools", MODE_PRIVATE) }
     // snapshot() commits a floating selection, so while one floats the save waits instead of interrupting it.
     private val autosaveSoon = object : Runnable {
@@ -760,6 +763,60 @@ class MainActivity : Activity() {
                     note("Letztes Bild konnte nicht geladen werden", long = true)
                 }
                 restored = true
+                importShared()
+            }
+        }
+        // Recreated, or reopened from recents with the share that started it: that picture came in already.
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) sharedUri = sharedImage(intent)
+    }
+
+    // singleTask: a picture shared from another app comes here, to the running instance, not to a second one.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        sharedImage(intent)?.let {
+            sharedUri = it
+            importShared()
+        }
+    }
+
+    @Suppress("DEPRECATION") // getParcelableExtra(String, Class) needs API 33
+    private fun sharedImage(i: Intent?): Uri? =
+        if (i?.action == Intent.ACTION_SEND) i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) else null
+
+    // A picture another app shared to YF Paint ("Teilen"): a new layer in the open picture, like "Bild importieren",
+    // once the picture is restored (which calls this again) and laid out.
+    private fun importShared() {
+        val uri = sharedUri ?: return
+        if (!restored) return
+        if (paintView.docW == 0) {
+            paintView.post { importShared() }
+            return
+        }
+        sharedUri = null
+        importImage(uri, "Geteilt")
+    }
+
+    // The picture as PNG to another app (chat, mail, Drive) through the share sheet. The file lies in the cache and is
+    // handed out by FileProvider (androidx.core, which graphics-core brings along); sharing the same name again
+    // replaces it.
+    private fun sharePicture() {
+        val bitmap = paintView.export()
+        val name = (nameOf(currentId) ?: "Zeichnung").replace(Regex("[^\\p{L}\\p{N} _-]"), "_").take(60)
+        thread {
+            val result = runCatching {
+                val file = File(File(cacheDir, "share").apply { mkdirs() }, "$name.png")
+                file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                FileProvider.getUriForFile(this, "$packageName.share", file)
+            }
+            bitmap.recycle()
+            runOnUiThread {
+                result.onSuccess { uri ->
+                    // ClipData carries the read grant through the chooser and gives the share sheet its preview.
+                    val send = Intent(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, uri)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    send.clipData = ClipData.newRawUri(name, uri)
+                    startActivity(Intent.createChooser(send, null))
+                }.onFailure { note("Teilen fehlgeschlagen: ${it.message ?: it.javaClass.simpleName}", long = true) }
             }
         }
     }
@@ -1102,6 +1159,7 @@ class MainActivity : Activity() {
                     },
                     Tile("Foto aufnehmen", R.drawable.ic_camera) { takePhoto() },
                     Tile("Exportieren", R.drawable.ic_upload) { exportMenu(anchor) },
+                    Tile("Teilen", R.drawable.ic_share) { sharePicture() },
                 ),
                 "Galerie" to listOf(
                     Tile("Sichern (ZIP)", R.drawable.ic_archive) { requestBackup() },

@@ -6,14 +6,32 @@
         android:theme="@style/YF">
         <!-- configChanges: rotation/DeX resize keeps the activity, PaintView replays strokes at new size; dark mode
              (uiMode) only rebuilds the toolbars, so the undo history survives -->
+        <!-- singleTask: a picture shared from another app goes to the running instance (onNewIntent), never to a
+             second one that would autosave over the same file -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
         </activity>
+        <!-- "Teilen": the PNG in cache/share/, readable only by the app the user shares it with -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.share"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/share_paths" />
+        </provider>
     </application>
 </manifest>
