@@ -52,20 +52,26 @@ data class Brush(
     val velocitySize: Float = 0f,   // -1..1: fast strokes thinner (<0) or wider (>0)
     val grain: Float = 0f,          // paper texture cut out of the finished stroke
     val smudge: Float = 0f,         // > 0: smudge brush, drags the layer's paint instead of painting
+    // Pen input the brush reacts to. Off = as if constant: full pressure, an upright pen, no speed; the amounts
+    // above (pressureSize, tiltSize, …) are kept for when it's switched on again.
+    val usePressure: Boolean = true,
+    val useTilt: Boolean = true,
+    val useSpeed: Boolean = true,
     val custom: Boolean = false,
 ) {
     val smooth get() = spacing == 0f && smudge == 0f
 
+    private fun pressure(pt: PaintView.Point, cv: Curves) = if (usePressure) pt.p.coerceIn(0f, 1f).pow(cv.pressure) else 1f
+
     fun width(size: Float, pt: PaintView.Point, cv: Curves): Float {
-        val p = pt.p.coerceIn(0f, 1f).pow(cv.pressure)
+        val p = pressure(pt, cv)
         var w = size * (1 - pressureSize * (1 - (minSize + (1 - minSize) * p)))
-        w *= 1 + tiltSize * pt.tilt.coerceIn(0f, 1f).pow(cv.tilt)
-        w *= (1 + velocitySize * pt.v.coerceIn(0f, 1f).pow(cv.velocity)).coerceAtLeast(0.05f)
+        if (useTilt) w *= 1 + tiltSize * pt.tilt.coerceIn(0f, 1f).pow(cv.tilt)
+        if (useSpeed) w *= (1 + velocitySize * pt.v.coerceIn(0f, 1f).pow(cv.velocity)).coerceAtLeast(0.05f)
         return w
     }
 
-    fun flowAt(pt: PaintView.Point, cv: Curves) =
-        flow * (1 - pressureFlow * (1 - pt.p.coerceIn(0f, 1f).pow(cv.pressure)))
+    fun flowAt(pt: PaintView.Point, cv: Curves) = flow * (1 - pressureFlow * (1 - pressure(pt, cv)))
 
     fun toJson(): JSONObject = JSONObject()
         .put("name", name).put("tip", tip.name).put("hardness", hardness.toDouble()).put("spacing", spacing.toDouble())
@@ -75,6 +81,7 @@ data class Brush(
         .put("pressureSize", pressureSize.toDouble()).put("minSize", minSize.toDouble()).put("pressureFlow", pressureFlow.toDouble())
         .put("tiltSize", tiltSize.toDouble()).put("velocitySize", velocitySize.toDouble()).put("grain", grain.toDouble())
         .put("smudge", smudge.toDouble())
+        .put("usePressure", usePressure).put("useTilt", useTilt).put("useSpeed", useSpeed)
 
     companion object {
         // Missing fields fall back to the defaults, so brushes saved by older versions still load.
@@ -91,7 +98,9 @@ data class Brush(
                 scatter = f("scatter", d.scatter), pressureSize = f("pressureSize", d.pressureSize),
                 minSize = f("minSize", d.minSize), pressureFlow = f("pressureFlow", d.pressureFlow),
                 tiltSize = f("tiltSize", d.tiltSize), velocitySize = f("velocitySize", d.velocitySize),
-                grain = f("grain", d.grain), smudge = f("smudge", d.smudge), custom = true,
+                grain = f("grain", d.grain), smudge = f("smudge", d.smudge),
+                usePressure = o.optBoolean("usePressure", true), useTilt = o.optBoolean("useTilt", true),
+                useSpeed = o.optBoolean("useSpeed", true), custom = true,
             )
         }
     }
