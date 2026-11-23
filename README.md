@@ -143,7 +143,7 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Gelöschte und zusammengeführte Ebenen bleiben im Speicher, solange sie im Undo-Verlauf stehen.
 - Den Front-Buffer mit niedriger Latenz nutzen nur deckende Pinsel ohne Körnung und ohne Verwischen. Verwischen, Körnung, Radierer und halbtransparente Pinsel (Marker, Aquarell) laufen über die normale Darstellung.
 - Glatte Pinsel (Abstand 0) haben keinen Kopf: Form, Härte, Zufall und „Druck → Fluss“ wirken erst mit Abstand über 0 (der Pinsel-Editor schaltet dann von selbst um).
-- Verwischen ignoriert „Transparenz sperren“, Symmetrie und die Auswahl.
+- Verwischen ignoriert „Transparenz sperren“, Symmetrie und die Auswahl. Es lädt die ganze Ebene in jedem Frame neu auf die Grafikkarte, sehr große Pinsel ruckeln deshalb noch etwas.
 - Jeder Auswahl-Schritt im Undo-Verlauf hält seine Maske im Speicher (ein Byte pro Pixel des ganzen Bildes, rund 5 MB bei Bildschirmgröße).
 - Transformieren wirkt nur auf die aktive Ebene, nicht auf mehrere gleichzeitig.
 - Die Zwischenablage ist app-intern, nicht die von Android.
