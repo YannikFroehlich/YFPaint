@@ -21,12 +21,14 @@ import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.graphics.Typeface
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
@@ -205,6 +207,28 @@ private val BRUSH_PARAMS = listOf(
         Param("Neigung → Größe", 0f, 3f, { it.tiltSize }, applies = { it.useTilt }) { b, v -> b.copy(tiltSize = v) },
         Param("Tempo → Größe", -1f, 1f, { it.velocitySize }, "Links dünner, rechts breiter", applies = { it.useSpeed }) { b, v -> b.copy(velocitySize = v) },
     ),
+)
+
+// One choice in a grid menu (gridMenu): an icon, or a small picture, above its name. selected = the current one.
+private class Tile(
+    val label: String,
+    val icon: Int = 0,
+    val picture: Bitmap? = null,
+    val selected: Boolean = false,
+    val action: () -> Unit,
+)
+
+// Filters that blur, sharpen or add something, in their own section of the image menu; the rest are adjustments.
+private val FILTER_EFFECTS = listOf(FilterKind.BLUR, FilterKind.SHARPEN, FilterKind.MOTION, FilterKind.NOISE, FilterKind.PIXELATE)
+
+// Settings the filter tiles are shown with, where the defaults would change nothing (or too little to see).
+private val FILTER_DEMO = mapOf(
+    FilterKind.BRIGHTNESS to floatArrayOf(35f, 30f),
+    FilterKind.HSL to floatArrayOf(120f, 20f, 0f),
+    FilterKind.LEVELS to floatArrayOf(80f, 175f, 1f),
+    FilterKind.CURVES to floatArrayOf(-64f, 10f, 64f),
+    FilterKind.SHARPEN to floatArrayOf(2f, 3f),
+    FilterKind.NOISE to floatArrayOf(40f, 1f),
 )
 
 // Curve slider 0..100 <-> gamma 1/3..3, 50 = linear.
@@ -1000,7 +1024,15 @@ class MainActivity : Activity() {
         pipetteButton.setOnClickListener { paintView.picking = !paintView.picking; refresh() }
         // Tool: brush, fill, gradients, shapes; options for all of them.
         toolButton.setOnClickListener {
-            menu(toolButton, Tool.entries.map { t -> t.label to { paintView.tool = t } } + ("Optionen…" to { toolOptions() }))
+            val pv = paintView
+            fun tile(t: Tool) = Tile(t.label, if (t == Tool.BRUSH) R.drawable.ic_brush else toolIcon(t), selected = pv.tool == t) {
+                pv.tool = t
+            }
+            gridMenu(toolButton, listOf(
+                "Malen" to listOf(Tool.BRUSH, Tool.FILL, Tool.LIQUIFY, Tool.TEXT).map(::tile),
+                "Verläufe" to listOf(Tool.LINEAR, Tool.RADIAL, Tool.SWEEP).map(::tile),
+                "Formen" to listOf(Tool.LINE, Tool.RECT, Tool.ELLIPSE).map(::tile),
+            ), footer = listOf(Tile("Optionen…", R.drawable.ic_settings) { toolOptions() }))
         }
         symButton.setOnClickListener {
             menu(symButton, listOf<Pair<String, () -> Unit>>("Aus" to { paintView.symType = null }) + SymType.entries.map { s ->
@@ -1382,12 +1414,17 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun toolIcon(t: Tool) = when {
-        t == Tool.FILL -> R.drawable.ic_fill
-        t.gradient -> R.drawable.ic_gradient
-        t == Tool.LIQUIFY -> R.drawable.ic_liquify
-        t == Tool.TEXT -> R.drawable.ic_text
-        else -> R.drawable.ic_shapes // shapes, and the plain tool button while the brush is the tool
+    private fun toolIcon(t: Tool) = when (t) {
+        Tool.BRUSH -> R.drawable.ic_shapes // the tool button while the brush is the tool (the brush has its own chip)
+        Tool.FILL -> R.drawable.ic_fill
+        Tool.LINEAR -> R.drawable.ic_gradient_linear
+        Tool.RADIAL -> R.drawable.ic_gradient_radial
+        Tool.SWEEP -> R.drawable.ic_gradient_sweep
+        Tool.LINE -> R.drawable.ic_line
+        Tool.RECT -> R.drawable.ic_rect
+        Tool.ELLIPSE -> R.drawable.ic_ellipse
+        Tool.LIQUIFY -> R.drawable.ic_liquify
+        Tool.TEXT -> R.drawable.ic_text
     }
 
     private fun uiText(text: String, size: Float, color: Int, medium: Boolean = false) = TextView(this).apply {
@@ -1835,7 +1872,8 @@ class MainActivity : Activity() {
         val gap = (8 * dp).toInt()
         val margin = (16 * dp).toInt()
         val windowH = anchor.rootView.height
-        val x = if (beside) at[0] + anchor.width + gap else at[0]
+        // Below the button it starts at its left edge, moved left if it would leave the window.
+        val x = if (beside) at[0] + anchor.width + gap else at[0].coerceAtMost(anchor.rootView.width - w - margin).coerceAtLeast(margin)
         val y = if (beside) at[1].coerceAtMost(windowH - content.measuredHeight - margin).coerceAtLeast(margin)
         else at[1] + anchor.height + gap
         val h = minOf(content.measuredHeight, windowH - y - margin)
@@ -2253,26 +2291,58 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // Adjustments and filters on the active layer (or its mask), adjustment layers, crop and resize.
+    // Adjustments and filters on the active layer (or its mask), adjustment layers, crop and resize. Each filter
+    // tile shows what it does to a small sample picture.
     private fun imageMenu(anchor: View) {
         val pv = paintView
-        val items = ArrayList<Pair<String, () -> Unit>>()
-        for (k in FilterKind.entries) items += (k.label + if (k.params.isEmpty()) "" else "…") to {
+        // Soft hyphen: the automatic one splits "Bewegungsun-schärfe".
+        fun filterTile(k: FilterKind) = Tile(k.label.replace("Bewegungsunschärfe", "Bewegungs\u00ADunschärfe"), picture = filterSample(k)) {
             if (k.params.isEmpty()) runFilter(k, FloatArray(0)) else filterDialog(k, whole = false, start = k.defaults()) { runFilter(k, it) }
         }
-        items += "Einstellungsebene…" to {
-            menu(anchor, FilterKind.entries.filter { it.matrix }.map { k ->
-                k.label to {
-                    if (k.params.isEmpty()) pv.addAdjustment(k, FloatArray(0))
-                    else filterDialog(k, whole = true, start = k.defaults()) { pv.addAdjustment(k, it) }
-                }
-            })
+        gridMenu(anchor, listOf(
+            "Anpassungen" to FilterKind.entries.filter { it !in FILTER_EFFECTS }.map(::filterTile),
+            "Filter" to FILTER_EFFECTS.map(::filterTile),
+            "Bild" to listOf(
+                Tile("Einstellungs\u00ADebene", R.drawable.ic_layers) { // soft hyphen: breaks there in the tile
+                    gridMenu(anchor, listOf("Neue Einstellungsebene" to FilterKind.entries.filter { it.matrix }.map { k ->
+                        Tile(k.label, picture = filterSample(k)) {
+                            if (k.params.isEmpty()) pv.addAdjustment(k, FloatArray(0))
+                            else filterDialog(k, whole = true, start = k.defaults()) { pv.addAdjustment(k, it) }
+                        }
+                    }))
+                },
+                Tile("Auf Auswahl zuschneiden", R.drawable.ic_crop) {
+                    if (!pv.cropToSelection()) note("Erst einen Bereich auswählen")
+                },
+                Tile("Größe ändern", R.drawable.ic_resize) { resizeDialog() },
+            ),
+        ))
+    }
+
+    // A small landscape (sky, sun, hills) the filter tiles are shown on: colors, light and dark, soft and hard edges.
+    private val sampleScene: Bitmap by lazy {
+        val w = (76 * dp).toInt()
+        val h = (48 * dp).toInt()
+        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { b ->
+            val c = Canvas(b)
+            val p = Paint(Paint.ANTI_ALIAS_FLAG)
+            p.shader = LinearGradient(0f, 0f, 0f, h * 0.75f, 0xFF3A7BD5.toInt(), 0xFFF6A35C.toInt(), Shader.TileMode.CLAMP)
+            c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
+            p.shader = null
+            p.color = 0xFFFFE066.toInt()
+            c.drawCircle(w * 0.68f, h * 0.4f, h * 0.16f, p)
+            p.color = 0xFF43A047.toInt()
+            c.drawOval(-w * 0.25f, h * 0.6f, w * 0.7f, h * 1.5f, p)
+            p.color = 0xFF1B5E20.toInt()
+            c.drawOval(w * 0.4f, h * 0.72f, w * 1.3f, h * 1.6f, p)
+            p.color = 0xFFE53935.toInt()
+            c.drawCircle(w * 0.22f, h * 0.78f, h * 0.06f, p)
         }
-        items += "Auf Auswahl zuschneiden" to {
-            if (!pv.cropToSelection()) note("Erst einen Bereich auswählen")
-        }
-        items += "Größe ändern…" to { resizeDialog() }
-        menu(anchor, items)
+    }
+    private val filterSamples = HashMap<FilterKind, Bitmap>()
+
+    private fun filterSample(k: FilterKind) = filterSamples.getOrPut(k) {
+        Filters.apply(sampleScene, k, FILTER_DEMO[k] ?: k.defaults())
     }
 
     // A filter on the whole layer can take seconds: it runs in the background behind a modal "please wait" dialog,
@@ -3576,6 +3646,83 @@ class MainActivity : Activity() {
             val fits = x + w <= anchor.rootView.width - 16 * dp
             showAsDropDown(anchor, 0, gap, if (fits) Gravity.START else Gravity.END)
         }
+    }
+
+    // Choices as a grid of tiles in titled sections, in a popover below its button (popover: grows out of it, kept
+    // inside the window, scrolls when the window is too short), instead of a long list. footer: plain rows below
+    // the grid, for things that open a dialog. A tap runs the choice while the popover closes.
+    private fun gridMenu(anchor: View, sections: List<Pair<String, List<Tile>>>, footer: List<Tile> = emptyList(), columns: Int = 4) {
+        lateinit var pop: PopupWindow
+        val tileW = (92 * dp).toInt()
+        val pad = (12 * dp).toInt()
+        fun tap(t: Tile) {
+            pop.dismiss()
+            t.action()
+            paintView.onChange()
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, (4 * dp).toInt(), pad, pad)
+            for ((title, tiles) in sections) {
+                addView(uiText(title.uppercase(), 11f, MUTED, medium = true).apply {
+                    letterSpacing = 0.08f
+                    setPadding((6 * dp).toInt(), (12 * dp).toInt(), 0, (6 * dp).toInt())
+                })
+                // One height per section, so tiles with one or two lines of text line up.
+                val tileH = ((if (tiles.any { it.picture != null }) 106 else 84) * dp).toInt()
+                addView(GridLayout(this@MainActivity).apply {
+                    columnCount = columns
+                    for (t in tiles) addView(tileView(t) { tap(t) }, GridLayout.LayoutParams().apply {
+                        width = tileW
+                        height = tileH
+                    })
+                })
+            }
+            if (footer.isNotEmpty()) addView(View(this@MainActivity).apply { setBackgroundColor(BORDER) },
+                LinearLayout.LayoutParams(MATCH_PARENT, dp.toInt().coerceAtLeast(1)).apply { topMargin = (8 * dp).toInt() })
+            for (t in footer) addView(uiText(t.label, 15f, TEXT).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setCompoundDrawablesRelativeWithIntrinsicBounds(menuIcon(t.icon), null, null, null)
+                compoundDrawablePadding = (12 * dp).toInt()
+                setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
+                foreground = highlight(8f)
+                setOnClickListener { tap(t) }
+            }, LinearLayout.LayoutParams(MATCH_PARENT, (44 * dp).toInt()).apply { topMargin = (6 * dp).toInt() })
+        }
+        pop = popover(anchor, ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(box)
+        }, columns * 92 + 24)
+    }
+
+    // One tile of a grid menu: icon or picture, the name below in up to two lines (hyphenated); the selected one in
+    // the accent. It springs when pressed, like the buttons.
+    private fun tileView(t: Tile, onTap: () -> Unit) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        setPadding((6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
+        if (t.selected) background = rounded(ACCENT, 12f)
+        foreground = highlight(12f)
+        springy()
+        contentDescription = t.label.replace("\u00AD", "")
+        setOnClickListener { onTap() }
+        if (t.picture != null) addView(ImageView(context).apply {
+            setImageBitmap(t.picture)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(v: View, o: android.graphics.Outline) = o.setRoundRect(0, 0, v.width, v.height, 8 * dp)
+            }
+            clipToOutline = true
+        }, LinearLayout.LayoutParams((76 * dp).toInt(), (48 * dp).toInt()))
+        else addView(ImageView(context).apply {
+            setImageDrawable(menuIcon(t.icon, if (t.selected) ON_ACCENT else ICON))
+        }, LinearLayout.LayoutParams((26 * dp).toInt(), (26 * dp).toInt()))
+        addView(uiText(t.label, 12f, if (t.selected) ON_ACCENT else TEXT).apply {
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            hyphenationFrequency = android.text.Layout.HYPHENATION_FREQUENCY_NORMAL
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (6 * dp).toInt() })
     }
 
     // A line icon for a menu, in the muted color (or the given one).
