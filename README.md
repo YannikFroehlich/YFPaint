@@ -9,7 +9,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **S Pen:** Strichbreite folgt dem Druck, Seitentaste radiert (oder nimmt Farbe auf), Hover zeigt Pinselgröße und Farbe, Handballen werden ignoriert
 - **Einstellungen:** was ein Finger beim Ziehen macht (automatisch, zeichnen, Bild verschieben, nichts), Farbe aufnehmen per langem Druck, Drehen mit zwei Fingern, Tipp-Gesten für Undo/Redo, Funktion der Stift-Seitentaste, Stift-Kalibrierung, hell oder dunkel. Alles gilt sofort und bleibt gespeichert.
 - **Pinsel:** 21 Vorlagen (Stifte, Marker, Bleistifte, Kohle, Kreide, Airbrush, weiche und harte Pinsel, Aquarell, Tusche, Kalligraphie, Spritzer, Sprühdose, Verwischen), Auswahl mit Vorschau
-- **Pinsel-Editor:** Form (rund, körnig, Kreide, Spritzer), Härte, Rundheit, Winkel (auch der Strichrichtung folgend), Abstand, Streuung, Zufall für Größe, Winkel und Fluss, Deckkraft, Fluss, Papierkörnung, Verwischen, Dynamik über Druck, Neigung und Tempo. Eigene Pinsel werden gespeichert. Name und Live-Vorschau bleiben oben, die Einstellungen liegen in Tabs (Kopf, Strich, Farbe, Dynamik), Werte stehen in Prozent oder Grad. Regler, die beim aktuellen Pinsel nichts bewirken (z. B. der Kopf bei Abstand 0), sind ausgegraut.
+- **Pinsel-Editor:** Form (rund, körnig, Kreide, Spritzer), Härte, Rundheit, Winkel (auch der Strichrichtung folgend), Abstand, Streuung, Zufall für Größe, Winkel und Fluss, Deckkraft, Fluss, Papierkörnung, Verwischen, Dynamik über Druck, Neigung und Tempo. Eigene Pinsel werden gespeichert. Name und Live-Vorschau bleiben oben, die Einstellungen liegen in Tabs (Kopf, Strich, Farbe, Dynamik), Werte stehen in Prozent oder Grad. Ändert man bei einem glatten Pinsel (Abstand 0) Form, Kopf, Fluss oder Streuung, malt er mit Abdrücken (Abstand 5 %), sodass die Änderung sofort wirkt. Ausgegraut sind nur Regler, die so nichts bewirken (z. B. Härte bei Form Kreide, Mindestgröße ohne Druck → Größe).
 - **Stift-Kalibrierung:** Kurven für Druck, Neigung und Tempo, gelten für alle Pinsel
 - **Werkzeuge:** Füllen (mit Toleranz, nur aktive Ebene oder Bild als Ganzes), Verläufe (linear, radial, kreisförmig, von der Farbe nach transparent), Linie, Rechteck, Ellipse (wahlweise gefüllt). Füllen und Verläufe radieren, wenn der Radierer aktiv ist.
 - **Form-Erkennung:** Stift am Ende eines Strichs kurz ruhig halten macht eine gerade Linie, Ellipse oder ein Rechteck daraus
@@ -142,7 +142,7 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Undo spielt höchstens 25 Operationen pro Ebene neu ab, dafür hält jede Ebene bis zu drei Zwischenstände im Speicher. Weiter zurück wird es langsamer.
 - Gelöschte und zusammengeführte Ebenen bleiben im Speicher, solange sie im Undo-Verlauf stehen.
 - Den Front-Buffer mit niedriger Latenz nutzen nur deckende Pinsel ohne Körnung und ohne Verwischen. Verwischen, Körnung, Radierer und halbtransparente Pinsel (Marker, Aquarell) laufen über die normale Darstellung.
-- Bei glatten Pinseln (Abstand 0) wirken die Kopf-Einstellungen, Zufall und „Druck → Fluss“ nicht.
+- Glatte Pinsel (Abstand 0) haben keinen Kopf: Form, Härte, Zufall und „Druck → Fluss“ wirken erst mit Abstand über 0 (der Pinsel-Editor schaltet dann von selbst um).
 - Verwischen ignoriert „Transparenz sperren“, Symmetrie und die Auswahl.
 - Jeder Auswahl-Schritt im Undo-Verlauf hält seine Maske im Speicher (ein Byte pro Pixel des ganzen Bildes, rund 5 MB bei Bildschirmgröße).
 - Transformieren wirkt nur auf die aktive Ebene, nicht auf mehrere gleichzeitig.
