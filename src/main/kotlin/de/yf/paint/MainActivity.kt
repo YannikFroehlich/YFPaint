@@ -20,6 +20,7 @@ import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.PointF
@@ -281,24 +282,38 @@ private class Dial(
     }
 }
 
-// The brush in the middle of the window while size or opacity change (three fingers or a dial): a disc of the
-// current color at the current opacity, as wide on screen as the brush paints at this zoom, so the picture below
-// shows through. A dark and a light ring keep its edge visible on any color; the eraser (color null) only has the
-// rings. Lies over the canvas and takes no touches.
+// The brush in the middle of the window while size or opacity change (three fingers or a dial): one dab as the
+// brush paints it at full pressure, through the view's zoom, rotation and mirroring, so the picture below shows
+// through. Smooth brushes are a hard disc; stamped ones show their tip (hardness, grain, chalk, splatter) with its
+// roundness and angle, and paper grain cut out like in a finished stroke. opacity = brush opacity × the opacity
+// setting, the most a stroke builds up to. Flow, jitter and scatter are left out: they only show over many stamps.
+// A dark and a light ring at the brush width keep it visible on any color; the eraser (color null) and smudge
+// brushes, which paint no color, only have the rings. Lies over the canvas and takes no touches.
 private class BrushPreview(context: Context) : View(context) {
-    private var diameter = 0f
+    private var size = 0f
+    private val view = Matrix()
+    private var brush = Brush("")
     private var color: Int? = null
     private var opacity = 1f
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val matrix = Matrix()
+    // Tips.grain is shared with the renderer: only read here, its scale comes from the canvas.
+    private val grainPaint = Paint().apply {
+        shader = Tips.grain
+        blendMode = BlendMode.DST_OUT
+    }
 
-    fun show(diameter: Float, color: Int?, opacity: Float) {
-        this.diameter = diameter
+    // size in document px; view = PaintView.viewLinear.
+    fun show(size: Float, view: Matrix, brush: Brush, color: Int?, opacity: Float) {
+        this.size = size
+        this.view.set(view)
+        this.brush = brush
         this.color = color
         this.opacity = opacity
         invalidate()
     }
 
-    // Disc and rings overlap, but fading them without an offscreen layer looks the same and skips a full-window
+    // Dab and rings overlap, but fading them without an offscreen layer looks the same and skips a full-window
     // layer per frame.
     override fun hasOverlappingRendering() = false
 
@@ -306,12 +321,34 @@ private class BrushPreview(context: Context) : View(context) {
         val d = resources.displayMetrics.density
         val cx = width / 2f
         val cy = height / 2f
-        val r = diameter / 2
-        color?.let {
+        val r = size * view.mapRadius(1f) / 2
+        val b = brush
+        val col = color
+        if (col != null && b.smudge == 0f && r > 0f) {
+            val grain = b.grain > 0f
+            // Like drawFinished: grain is cut out of the whole dab once, inside a layer over its bounds.
+            if (grain) c.saveLayer(cx - r, cy - r, cx + r, cy + r, null)
             paint.style = Paint.Style.FILL
-            paint.color = it or 0xFF000000.toInt()
+            paint.color = col or 0xFF000000.toInt()
             paint.alpha = (255 * opacity).roundToInt()
-            c.drawCircle(cx, cy, r, paint)
+            if (b.smooth) c.drawCircle(cx, cy, r, paint)
+            else {
+                // The stamp's own matrix (StrokeRenderer.stamp), in document px, then through the view.
+                val tip = Tips.get(b.tip, b.hardness)
+                matrix.setTranslate(-tip.width / 2f, -tip.height / 2f)
+                matrix.postScale(size / tip.width, size * b.roundness / tip.height)
+                matrix.postRotate(b.angle)
+                matrix.postConcat(view)
+                matrix.postTranslate(cx, cy)
+                c.drawBitmap(tip, matrix, paint)
+            }
+            if (grain) {
+                grainPaint.alpha = (b.grain * 255).toInt()
+                c.translate(cx, cy)
+                c.concat(view)
+                c.drawPaint(grainPaint)
+                c.restore()
+            }
         }
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 3 * d
@@ -719,7 +756,7 @@ class MainActivity : Activity() {
             }
             if (axis != 0) {
                 hud.text = if (axis == 1) "Größe ${pv.size.roundToInt()} px" else "Deckkraft ${(pv.opacity * 100).roundToInt()} %"
-                brushPreview.show(pv.size * pv.viewScale, if (pv.eraser) null else pv.color, pv.opacity)
+                brushPreview.show(pv.size, pv.viewLinear, pv.brush, if (pv.eraser) null else pv.color, pv.opacity * pv.brush.opacity)
             }
             hud.reveal(axis != 0)
             brushPreview.reveal(axis != 0)
