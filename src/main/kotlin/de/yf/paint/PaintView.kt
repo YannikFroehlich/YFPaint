@@ -198,11 +198,6 @@ class PaintView(context: Context) : View(context) {
     var fingerRotate = true // two fingers also rotate the view (always rotate floating pixels)
     var tapGestures = true  // two-finger tap = undo, three = redo
     var penButton = PenButton.ERASE
-    // Pen input brushes react to. Off = as if constant: full pressure, an upright pen, no speed. Applied where
-    // points are recorded (add), so strokes keep what they were drawn with and replay the same.
-    var usePressure = true
-    var useTilt = true
-    var useSpeed = true
     var symType: SymType? = null
         set(v) {
             field = v
@@ -1869,8 +1864,7 @@ class PaintView(context: Context) : View(context) {
             lastSY = y
             lastT = t
         }
-        if (!useSpeed) smoothV = 0f
-        lastTilt = if (useTilt) tilt else 0f
+        lastTilt = tilt
         toDoc(x, y)
         rulerLine?.let { l ->
             val k = (pt[0] - l[0]) * l[2] + (pt[1] - l[1]) * l[3]
@@ -1903,8 +1897,8 @@ class PaintView(context: Context) : View(context) {
             dx = last.x + (dx - last.x) * k
             dy = last.y + (dy - last.y) * k
         }
-        smoothP += ((if (usePressure) p else 1f) - smoothP) * PRESSURE_SMOOTHING
-        current?.points?.add(Point(dx, dy, smoothP, lastTilt, smoothV))
+        smoothP += (p - smoothP) * PRESSURE_SMOOTHING
+        current?.points?.add(Point(dx, dy, smoothP, tilt, smoothV))
     }
 
     private fun currentSym() = symType?.let { Symmetry(it, symN, docW / 2f, docH / 2f) }
@@ -1930,7 +1924,7 @@ class PaintView(context: Context) : View(context) {
         rulerLine = rulerEdge(e.getX(i), e.getY(i))
         snapGuide = guide?.takeIf { snap && rulerLine == null }
         snapDir = null
-        smoothP = if (usePressure) e.getPressure(i) else 1f
+        smoothP = e.getPressure(i)
         smoothV = 0f
         lastSX = e.getX(i)
         lastSY = e.getY(i)

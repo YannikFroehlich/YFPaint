@@ -198,11 +198,12 @@ private val BRUSH_PARAMS = listOf(
         Param("Verwischen", 0f, 1f, { it.smudge }, "0 = malt Farbe") { b, v -> b.copy(smudge = v) },
     ),
     "Dynamik" to listOf(
-        Param("Druck → Größe", 0f, 1f, { it.pressureSize }) { b, v -> b.copy(pressureSize = v) },
-        Param("Mindestgröße", 0f, 1f, { it.minSize }, "Breite bei leichtestem Druck", applies = { it.pressureSize > 0f }) { b, v -> b.copy(minSize = v) },
-        Param("Druck → Fluss", 0f, 1f, { it.pressureFlow }, applies = TIPPED) { b, v -> b.copy(pressureFlow = v) },
-        Param("Neigung → Größe", 0f, 3f, { it.tiltSize }) { b, v -> b.copy(tiltSize = v) },
-        Param("Tempo → Größe", -1f, 1f, { it.velocitySize }, "Links dünner, rechts breiter") { b, v -> b.copy(velocitySize = v) },
+        // Dimmed while the brush ignores that input (the switches above them, Brush.usePressure …).
+        Param("Druck → Größe", 0f, 1f, { it.pressureSize }, applies = { it.usePressure }) { b, v -> b.copy(pressureSize = v) },
+        Param("Mindestgröße", 0f, 1f, { it.minSize }, "Breite bei leichtestem Druck", applies = { it.usePressure && it.pressureSize > 0f }) { b, v -> b.copy(minSize = v) },
+        Param("Druck → Fluss", 0f, 1f, { it.pressureFlow }, applies = { it.usePressure && TIPPED(it) }) { b, v -> b.copy(pressureFlow = v) },
+        Param("Neigung → Größe", 0f, 3f, { it.tiltSize }, applies = { it.useTilt }) { b, v -> b.copy(tiltSize = v) },
+        Param("Tempo → Größe", -1f, 1f, { it.velocitySize }, "Links dünner, rechts breiter", applies = { it.useSpeed }) { b, v -> b.copy(velocitySize = v) },
     ),
 )
 
@@ -686,9 +687,6 @@ class MainActivity : Activity() {
         paintView.fingerPick = prefs.getBoolean("fingerPick", paintView.fingerPick)
         paintView.fingerRotate = prefs.getBoolean("fingerRotate", paintView.fingerRotate)
         paintView.tapGestures = prefs.getBoolean("tapGestures", paintView.tapGestures)
-        paintView.usePressure = prefs.getBoolean("usePressure", true)
-        paintView.useTilt = prefs.getBoolean("useTilt", true)
-        paintView.useSpeed = prefs.getBoolean("useSpeed", true)
         paintView.penButton = PenButton.entries.find { it.name == prefs.getString("penButton", null) } ?: paintView.penButton
         palette += runCatching {
             val arr = JSONArray(prefs.getString("palette", null) ?: error("none"))
@@ -1945,12 +1943,30 @@ class MainActivity : Activity() {
             rows += this to p.applies
         }
 
-        val pages = BRUSH_PARAMS.mapIndexed { i, (_, params) ->
+        // Which pen input the brush reacts to, on top of "Dynamik". Off = as if constant: full pressure, an upright
+        // pen, no speed; the amounts below stay for when it's on again.
+        val inputRows = listOf(
+            switchRow("Druck", edited.usePressure, "Aus: jeder Strich wie mit vollem Druck") {
+                edited = edited.copy(usePressure = it)
+                update()
+            },
+            switchRow("Neigung", edited.useTilt, "Aus: wie mit aufrecht gehaltenem Stift") {
+                edited = edited.copy(useTilt = it)
+                update()
+            },
+            switchRow("Tempo", edited.useSpeed, "Aus: schnelle und langsame Striche gleich") {
+                edited = edited.copy(useSpeed = it)
+                update()
+            },
+        )
+
+        val pages = BRUSH_PARAMS.mapIndexed { i, (name, params) ->
             column().apply {
                 if (i == 0) {
                     addView(smoothNote, gap(12))
                     addView(tipRow, gap(12))
                 }
+                if (name == "Dynamik") for (row in inputRows) addView(row, gap(10))
                 for (p in params) addView(sliderRow(p), gap(14))
                 if (i == 0) addView(followRow, gap(10))
                 setPadding(0, 0, 0, (8 * dp).toInt())
@@ -2089,19 +2105,6 @@ class MainActivity : Activity() {
                 pv.penButton = PenButton.entries[it]
                 prefs.edit().putString("penButton", pv.penButton.name).apply()
             }, gap(8))
-            // What brushes react to, for all of them at once; a brush's own settings stay as they are.
-            addView(switchRow("Druck", pv.usePressure, "Aus: jeder Strich wie mit vollem Druck") {
-                pv.usePressure = it
-                prefs.edit().putBoolean("usePressure", it).apply()
-            }, gap(14))
-            addView(switchRow("Neigung", pv.useTilt, "Aus: wie mit aufrecht gehaltenem Stift") {
-                pv.useTilt = it
-                prefs.edit().putBoolean("useTilt", it).apply()
-            }, gap(12))
-            addView(switchRow("Tempo", pv.useSpeed, "Aus: schnelle und langsame Striche gleich") {
-                pv.useSpeed = it
-                prefs.edit().putBoolean("useSpeed", it).apply()
-            }, gap(12))
             addView(LinearLayout(this@MainActivity).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(LinearLayout(this@MainActivity).apply {
