@@ -204,6 +204,8 @@ object Tips {
 
 // Smudge carry where the brush holds no paint. getPixels reads a transparent pixel as 0, so the bitmap never has it.
 private const val NO_PAINT = 0x00FFFFFF
+// Steps of the smudge falloff table; finer than any visible difference in strength.
+private const val FALLOFF_STEPS = 4096
 
 // Draws strokes. One instance per thread: it owns its scratch Paint/Path/Matrix.
 // Drawing a stroke in pieces through a Cursor gives exactly the same pixels as drawing it at once,
@@ -215,6 +217,8 @@ class StrokeRenderer {
         val rnd = Random(stroke.seed)
         // Smudge: the paint the brush carries, n×n not premultiplied ARGB; NO_PAINT where it picked up nothing yet.
         var carry: IntArray? = null
+        // Smudge: strength by squared distance from the stamp center, (distance / radius)² in FALLOFF_STEPS steps.
+        var falloff: FloatArray? = null
     }
 
     private val path = Path()
@@ -440,8 +444,11 @@ class StrokeRenderer {
             c.carry = it
         }
         val r2 = r * r
-        val strength = s.brush.smudge
-        val h = s.brush.hardness
+        // A table instead of sqrt() per pixel: Math.sqrt is a JNI call in a debuggable build.
+        val falloff = c.falloff ?: FloatArray(FALLOFF_STEPS) { i ->
+            s.brush.smudge * Tips.roundAlpha(sqrt((i + 0.5f) / FALLOFF_STEPS), s.brush.hardness)
+        }.also { c.falloff = it }
+        val step = FALLOFF_STEPS / r2
         var changed = false
         for (j in 0 until rh) {
             val dy = y0 + j + 0.5f - y
@@ -452,7 +459,7 @@ class StrokeRenderer {
                 val src = carry[(y0 + j - top) * n + (x0 + i - left)]
                 val idx = j * rw + i
                 if (src == NO_PAINT || src == px[idx]) continue
-                val k = strength * Tips.roundAlpha(sqrt(d2) / r, h)
+                val k = falloff[minOf((d2 * step).toInt(), FALLOFF_STEPS - 1)]
                 if (k <= 0f) continue
                 px[idx] = mix(px[idx], src, k)
                 changed = true
@@ -464,6 +471,8 @@ class StrokeRenderer {
     }
 
     // dst moved towards src by k, in premultiplied terms, rounded to nearest. Colors are not premultiplied ARGB.
+    // Rounds with + 0.5f and toInt() (no value is negative): roundToInt() costs a JNI call per value in a debuggable
+    // build, four per pixel, which took most of the time of a fast smudge stroke.
     private fun mix(dst: Int, src: Int, k: Float): Int {
         val da = (dst ushr 24) / 255f
         val sa = (src ushr 24) / 255f
@@ -472,9 +481,10 @@ class StrokeRenderer {
         fun ch(shift: Int): Int {
             val dc = (dst shr shift and 0xFF) * da
             val sc = (src shr shift and 0xFF) * sa
-            return ((dc + (sc - dc) * k) / a).roundToInt().coerceIn(0, 255)
+            val v = ((dc + (sc - dc) * k) / a + 0.5f).toInt()
+            return if (v > 255) 255 else v
         }
-        return ((a * 255).roundToInt() shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+        return ((a * 255 + 0.5f).toInt() shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
     }
 }
 
