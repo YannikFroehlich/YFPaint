@@ -1,9 +1,11 @@
 package de.yf.paint
 
 import android.content.Context
+import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.Rect
 import android.graphics.RectF
@@ -13,9 +15,10 @@ import androidx.graphics.lowlatency.LowLatencyCanvasView
 // reach the display on its next refresh instead of waiting 2–3 frames in the normal render queue.
 // When the stroke ends, PaintView draws it into its layer; this layer moves off screen in that same frame (end()).
 //
-// On top of the real ink it draws a short predicted tail. The front buffer keeps whatever was drawn,
-// so each frame first wipes last frame's prediction (a pixel-aligned rect) and redraws the real ink
-// inside that rect, which gives exactly the pixels from before.
+// The front buffer keeps whatever was drawn. Each frame wipes the area that changed (last frame's predicted tail,
+// the new ink, the new tail; rounded out to whole screen pixels) and redraws all ink inside it from the first point,
+// then the predicted tail. Like drawFinished, that happens in one layer that gets the stroke's opacity and paper
+// grain, so overlapping stamps don't darken and the stroke looks as it will in the picture.
 //
 // Drawing runs on LowLatencyCanvasView's render thread: all state below is only touched there,
 // the UI thread hands over data through view.execute { }.
@@ -23,13 +26,21 @@ class WetLayer(context: Context) {
     val view = LowLatencyCanvasView(context)
 
     private val renderer = StrokeRenderer()
-    private var cursor: StrokeRenderer.Cursor? = null
+    private var stroke: PaintView.Stroke? = null
+    private var shown = 0 // points of the stroke that the last frame drew
     private val prediction = ArrayList<PaintView.Point>()
-    private val predDoc = RectF()   // area of the drawn prediction, document coordinates
-    private val predScreen = Rect() // same area, rounded out to whole screen pixels; empty = nothing to wipe
+    private val predDoc = RectF()  // area of the drawn prediction, document coordinates; empty = nothing to wipe
+    private val changed = RectF()  // area to redraw this frame, document coordinates
+    private val area = Rect()      // the same, rounded out to whole screen pixels
+    private val cull = RectF()     // area mapped back to document coordinates
     private val docToScreen = Matrix()
     private val screenToDoc = Matrix()
     private val docRect = RectF()
+    private val layerPaint = Paint()
+    private val grainPaint = Paint().apply {
+        shader = Tips.grain
+        blendMode = BlendMode.DST_OUT
+    }
     // The renderer merges queued requests into one frame but still calls draw once per request.
     // Everything handed over before the frame is already applied, so only the first call has work to do.
     private var dirty = false
@@ -40,8 +51,8 @@ class WetLayer(context: Context) {
             // Initial draw and after returning from background: start over from the stroke's first point.
             override fun onRedrawRequested(canvas: Canvas, width: Int, height: Int) {
                 canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-                cursor = cursor?.let { StrokeRenderer.Cursor(it.stroke) }
-                predScreen.setEmpty()
+                shown = 0
+                predDoc.setEmpty()
                 dirty = true
                 draw(canvas)
             }
@@ -51,50 +62,64 @@ class WetLayer(context: Context) {
     }
 
     private fun draw(canvas: Canvas) {
-        val c = cursor ?: return
+        val s = stroke ?: return
         if (!dirty) return
         dirty = false
-        val s = c.stroke
+        val pts = s.points
+        if (pts.isEmpty()) return
+        val reach = StrokeRenderer.reach(s)
 
-        if (!predScreen.isEmpty) {
-            canvas.save()
-            canvas.clipRect(predScreen)
-            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-            canvas.concat(docToScreen)
-            canvas.clipRect(docRect)
-            // ponytail: walks the whole stroke to redraw a small rect, O(n) per frame; index segments by area if long strokes lag.
-            renderer.drawMore(canvas, StrokeRenderer.Cursor(s), complete = false, limit = c.next, cull = predDoc)
-            canvas.restore()
-            predScreen.setEmpty()
-        }
+        // Smooth brushes draw segment i only once point i+1 is there, so the last ink can change from point size-2 on.
+        changed.set(predDoc)
+        grow(changed, pts.subList(maxOf(shown - 2, 0), pts.size), reach)
+        grow(changed, prediction, reach)
+        shown = pts.size
+        cull.set(changed)
+        docToScreen.mapRect(cull)
+        cull.roundOut(area)
+        cull.set(area)
+        screenToDoc.mapRect(cull)
 
+        val b = s.brush
+        val faded = b.opacity < 1f
+        val grain = b.grain > 0f
         canvas.save()
+        canvas.clipRect(area)
+        canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        if (faded || grain) {
+            layerPaint.alpha = if (faded) (b.opacity * 255).toInt() else 255
+            canvas.saveLayer(RectF(area), layerPaint)
+        }
         canvas.concat(docToScreen)
         canvas.clipRect(docRect)
-        renderer.drawMore(canvas, c, complete = false)
+        // ponytail: walks the whole stroke to redraw a small rect, O(n) per frame; index segments by area if long strokes lag.
+        val c = StrokeRenderer.Cursor(s)
+        renderer.drawMore(canvas, c, complete = false, cull = cull)
 
         // Prediction: continue from the last real point(s) as if the stroke ended at the predicted point.
+        predDoc.setEmpty()
         if (prediction.isNotEmpty()) {
             val start = maxOf(c.next - 1, 0)
             val tail = s.emptyCopy()
-            tail.points.addAll(s.points.subList(start, s.points.size))
+            tail.points.addAll(pts.subList(start, pts.size))
             tail.points.addAll(prediction)
             val tc = StrokeRenderer.Cursor(tail)
             tc.next = c.next - start
             tc.walked = c.walked
             renderer.drawMore(canvas, tc, complete = true)
-
-            predDoc.set(tail.points[0].x, tail.points[0].y, tail.points[0].x, tail.points[0].y)
-            for (p in tail.points) predDoc.union(p.x, p.y)
-            predDoc.inset(-s.size - 1, -s.size - 1) // width is at most size; 1 extra for anti-aliasing
-            val r = RectF(predDoc)
-            docToScreen.mapRect(r)
-            r.roundOut(predScreen)
-            // Cull the restore with exactly the area that gets wiped, rounding included.
-            predDoc.set(predScreen)
-            screenToDoc.mapRect(predDoc)
+            grow(predDoc, tail.points, reach)
         }
+        if (grain) {
+            grainPaint.alpha = (b.grain * 255).toInt()
+            canvas.drawRect(cull, grainPaint)
+        }
+        if (faded || grain) canvas.restore()
         canvas.restore()
+    }
+
+    // r grown to cover ink around these points (r may start empty).
+    private fun grow(r: RectF, points: List<PaintView.Point>, reach: Float) {
+        for (p in points) r.union(p.x - reach, p.y - reach, p.x + reach, p.y + reach)
     }
 
     // UI thread. The render thread gets its own copy of the stroke, the points are immutable and shared.
@@ -110,9 +135,10 @@ class WetLayer(context: Context) {
         view.translationX = 0f
         view.translationY = 0f
         view.execute {
-            cursor = StrokeRenderer.Cursor(copy)
+            stroke = copy
+            shown = 0
             prediction.clear()
-            predScreen.setEmpty()
+            predDoc.setEmpty()
             docToScreen.set(m)
             docToScreen.invert(screenToDoc)
             docRect.set(r)
@@ -123,7 +149,7 @@ class WetLayer(context: Context) {
         val pts = points.toList()
         val pred = predicted.toList()
         view.execute {
-            cursor?.stroke?.points?.addAll(pts)
+            stroke?.points?.addAll(pts)
             prediction.clear()
             prediction.addAll(pred)
             dirty = true
@@ -138,9 +164,9 @@ class WetLayer(context: Context) {
     // The SurfaceView inside follows its parent's position in sync. The ink is wiped at the next begin().
     fun end() {
         view.execute {
-            cursor = null
+            stroke = null
             prediction.clear()
-            predScreen.setEmpty()
+            predDoc.setEmpty()
         }
         view.translationX = view.width.toFloat()
         view.translationY = view.height.toFloat()
