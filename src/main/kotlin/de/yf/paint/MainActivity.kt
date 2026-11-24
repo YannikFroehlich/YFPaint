@@ -1359,8 +1359,11 @@ class MainActivity : Activity() {
         setContentView(FrameLayout(this).apply {
             fitsSystemWindows = true
             addView(paintView)
-            // Wet layer lies exactly over the canvas; it ignores touches, so they reach the PaintView below.
-            addView(wet.view)
+            // Wet layer lies exactly over the canvas; it ignores touches, so they reach the PaintView below. It sits in
+            // a frame of its own: LowLatencyCanvasView (graphics-core 1.0.4) lays its SurfaceView out at its own
+            // position in the parent, so away from 0,0 (edge-to-edge, below the status bar) the live stroke showed
+            // that far off the pen. In the frame its position is always 0,0.
+            addView(FrameLayout(this@MainActivity).apply { addView(wet.view) })
             addView(refView, refView.layoutParams ?: FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START))
             // Under the toolbars, so a big brush doesn't cover them.
             addView(brushPreview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
