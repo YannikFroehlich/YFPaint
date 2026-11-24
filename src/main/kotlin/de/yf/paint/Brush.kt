@@ -221,6 +221,15 @@ class StrokeRenderer {
         var falloff: FloatArray? = null
     }
 
+    companion object {
+        // How far ink of this stroke can reach from one of its points: the widest tilt and speed allow, scatter,
+        // anti-aliasing.
+        fun reach(s: PaintView.Stroke): Float {
+            val b = s.brush
+            return s.size * (1 + maxOf(0f, b.tiltSize)) * (1 + maxOf(0f, b.velocitySize)) * (1 + 2 * b.scatter) + 2
+        }
+    }
+
     private val path = Path()
     private val matrix = Matrix()
     private val eraseMode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
@@ -298,8 +307,7 @@ class StrokeRenderer {
         val p0 = s.points.firstOrNull() ?: return out.setEmpty()
         out.set(p0.x, p0.y, p0.x, p0.y)
         for (p in s.points) out.union(p.x, p.y)
-        val b = s.brush
-        val m = s.size * (1 + b.tiltSize + maxOf(0f, b.velocitySize)) * (1 + 2 * b.scatter) + 2
+        val m = reach(s)
         out.inset(-m, -m)
         val sym = s.sym ?: return
         val one = RectF(out)

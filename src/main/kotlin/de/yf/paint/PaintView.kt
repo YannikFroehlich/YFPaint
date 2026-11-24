@@ -1820,11 +1820,12 @@ class PaintView(context: Context) : View(context) {
     }
 
     // The wet layer floats above everything, so it is only exact when nothing changes how the stroke looks
-    // in the finished picture: no eraser, no stroke or layer transparency, no grain, no smudge, no symmetry,
-    // no filled shape, no selection, no blend mode, no locked transparency, no clipping, no visible layer above.
+    // in the finished picture: no eraser, no layer transparency, no smudge, no symmetry, no filled shape,
+    // no selection, no blend mode, no locked transparency, no clipping, no visible layer above.
+    // Stroke opacity and grain it applies itself, like drawFinished.
     private fun wetExact(s: Stroke): Boolean {
         val above = layers.subList(layers.indexOf(s.layer) + 1, layers.size)
-        return !s.erase && !s.lockAlpha && s.brush.opacity == 1f && s.brush.grain == 0f && s.brush.smudge == 0f &&
+        return !s.erase && !s.lockAlpha && s.brush.smudge == 0f &&
             s.sym == null && !s.fill && s.mask == null &&
             s.layer.opacity == 1f && !s.layer.clip &&
             s.layer.blend == BlendMode.SRC_OVER && above.none { it.visible }

@@ -142,7 +142,7 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Jede Ebene belegt Breite × Höhe × 4 Byte (18 MB bei Bildschirmgröße, 67 MB bei 4096 × 4096), eine Obergrenze für die Ebenen-Anzahl gibt es nicht.
 - Undo spielt höchstens 25 Operationen pro Ebene neu ab, dafür hält jede Ebene bis zu drei Zwischenstände im Speicher. Weiter zurück wird es langsamer.
 - Gelöschte und zusammengeführte Ebenen bleiben im Speicher, solange sie im Undo-Verlauf stehen.
-- Den Front-Buffer mit niedriger Latenz nutzen nur deckende Pinsel ohne Körnung und ohne Verwischen. Verwischen, Körnung, Radierer und halbtransparente Pinsel (Marker, Aquarell) laufen über die normale Darstellung.
+- Den Front-Buffer mit niedriger Latenz nutzen alle Pinsel außer Verwischen und dem Radierer, auch halbtransparente (Marker, Aquarell) und solche mit Körnung. Ebenso über die normale Darstellung laufen Striche in einer Auswahl, auf halbtransparenten Ebenen, mit Mischmodus, gesperrter Transparenz oder Schnittmaske und unter einer sichtbaren Ebene. Die Körnung im laufenden Strich wird in Bildschirmauflösung gezeichnet und rauscht deshalb im Detail etwas anders als im fertigen Strich.
 - Glatte Pinsel (Abstand 0) haben keinen Kopf: Form, Härte, Zufall und „Druck → Fluss“ wirken erst mit Abstand über 0 (der Pinsel-Editor schaltet dann von selbst um).
 - Verwischen hat keine Symmetrie. Es lädt die ganze Ebene in jedem Frame neu auf die Grafikkarte, sehr große Pinsel ruckeln deshalb noch etwas.
 - Jeder Auswahl-Schritt im Undo-Verlauf hält seine Maske im Speicher (ein Byte pro Pixel des ganzen Bildes, rund 5 MB bei Bildschirmgröße).
