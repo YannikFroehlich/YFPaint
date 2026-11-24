@@ -18,7 +18,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Ebenen:** beliebig viele, im Ebenen-Panel mit Vorschaubild. Deckkraft, 17 Mischmodi, Sichtbarkeit, Umbenennen, Duplizieren, Nach oben/unten, Mit unterer vereinen, Transparenz sperren, Schnittmaske
 - **Leinwand:** Größe beim neuen Bild wählbar (Bildschirm, Vorlagen bis 4K oder eigene Größe bis 16,7 Megapixel), Papierfarbe frei wählbar
 - **Ansicht:** zoomen (10 % bis 1600 %), verschieben und drehen mit zwei Fingern, waagerecht spiegeln. Über die Zoom-Grenzen hinaus gibt das Bild nur noch zäh nach und federt beim Loslassen zurück; nahe 0°, 90°, 180° und 270° rastet die Drehung ein; nach schnellem Wischen gleitet das Bild aus. Einpassen und Spiegeln laufen animiert.
-- **Auswahl:** Lasso, Rechteck, Ellipse, Polygon, Zauberstab, Farbbereich; neu, hinzufügen oder abziehen; alles auswählen, umkehren, weiche Kante, aufheben. Malen, Füllen, Verläufe und Leeren wirken nur innerhalb der Auswahl.
+- **Auswahl:** Lasso, Rechteck, Ellipse, Polygon, Zauberstab, Farbbereich; neu, hinzufügen oder abziehen; alles auswählen, umkehren, weiche Kante, aufheben. Malen, Verwischen, Füllen, Verläufe, Verflüssigen und Leeren wirken nur innerhalb der Auswahl.
 - **Transformieren:** frei (verschieben, mit zwei Fingern skalieren und drehen), spiegeln, verzerren (vier Ecken, auch Perspektive), verformen (4 × 4 Gitter). Ohne Auswahl die ganze Ebene. Die Auswahl wandert mit.
 - **Kopieren, Ausschneiden, Einfügen:** Einfügen legt eine neue Ebene an derselben Stelle an.
 - **Anpassungen:** Helligkeit/Kontrast, Farbton/Sättigung, Tonwerte, Kurven, Invertieren, Graustufen, Sepia, Posterisieren, jeweils mit Vorschau und innerhalb der Auswahl
@@ -31,11 +31,11 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Palette:** eigene Farben sammeln und entfernen, die ersten acht stehen als Schnellfarben in der Farbleiste links
 - **Zuletzt benutzte Farben:** die letzten vier Farben, mit denen gemalt, gefüllt oder ein Verlauf gezogen wurde, stehen kleiner über der Palette in der Farbleiste (ohne die, die schon Schnellfarben sind)
 - **Größe und Deckkraft pro Pinsel:** jeder Pinsel und der Radierer merken sich Größe und Deckkraft; beim Wechseln kommen die zuletzt benutzten zurück. Die Deckkraft wirkt auf Striche und Formen (zusätzlich zur Deckkraft des Pinsels), nicht auf Füllen und Verläufe.
-- **Hilfslinien:** 1-, 2- und 3-Punkt-Perspektive und isometrisches Raster. Fluchtpunkte lassen sich verschieben, auch außerhalb der Leinwand. Pinselstriche rasten an den Linien ein (abschaltbar). Die Hilfslinien werden mit dem Bild gespeichert.
-- **Lineal:** ein durchscheinendes Lineal über der Leinwand, mit zwei Fingern verschieben und drehen (rastet in 15°-Schritten ein, zeigt dabei den Winkel). Pinselstriche, die auf oder nahe am Lineal beginnen, laufen genau an seiner Kante entlang.
+- **Hilfslinien:** 1-, 2- und 3-Punkt-Perspektive und isometrisches Raster. Fluchtpunkte lassen sich verschieben, auch außerhalb der Leinwand. Pinselstriche rasten an den Linien ein (abschaltbar). Die Hilfslinien werden mit dem Bild gespeichert und wandern beim Zuschneiden und Größe ändern mit.
+- **Lineal:** ein durchscheinendes Lineal über der Leinwand, mit zwei Fingern verschieben und drehen (rastet in 15°-Schritten ein, zeigt dabei den Winkel). Pinselstriche und Linien, die auf oder nahe am Lineal beginnen, laufen genau an seiner Kante entlang. Das Lineal wird mit dem Bild gespeichert und wandert beim Zuschneiden und Größe ändern mit.
 - **Text:** mehrzeilig, Größe, fünf Schriften, fett; landet als neue Ebene und lässt sich gleich verschieben, drehen und skalieren
 - **Bilder importieren** aus der Galerie, direkt von der Kamera oder aus einer anderen App über „Teilen“ → YF Paint, als neue Ebene im offenen Bild
-- **Referenzbild:** ein Bild schwebt über der Leinwand, lässt sich verschieben und mit zwei Fingern skalieren; antippen nimmt die Farbe daraus
+- **Referenzbild:** ein Bild schwebt über der Leinwand, lässt sich verschieben und mit zwei Fingern skalieren (Platz und Größe bleiben erhalten); antippen nimmt die Farbe daraus
 - **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen), Filter, Masken hinzufügen/löschen/anwenden, Einstellungsebenen bearbeiten und die Auswahl (neu, alles, umkehren, weiche Kante, aufheben; Undo eines Transformierens setzt auch die Auswahl zurück). Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
 - **Gesten:** mit zwei Fingern tippen = Undo, mit drei Fingern tippen = Redo; mit drei Fingern hoch/runter ziehen = Pinselgröße, seitwärts = Deckkraft (die Richtung zählt erst, wenn sie klar ist; hebt ein Finger kurz ab, geht es mit dem Wert weiter). Dabei zeigt die Bildmitte einen Abdruck des Pinsels in echter Größe beim aktuellen Zoom: mit seiner Spitze (weich, körnig, Kreide, Spritzer, schmal und schräg bei Kalligraphie), Papierkörnung, Farbe und Deckkraft
 - **Verlauf:** Undo lange drücken öffnet einen Schieberegler durch alle Schritte, mit Namen (z. B. „Bleistift · Ebene 1“). Die Leinwand geht live mit; „Abbrechen“ springt zurück.
@@ -62,7 +62,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Hilfslinien | Hilfslinien-Button (Fluchtpunkt-Symbol): Lineal, Perspektive oder isometrisch wählen (die gewählte nochmals antippen = aus), „Punkte verschieben“ (dann die orangen Punkte mit dem Stift ziehen, zum Beenden den nun bernsteinfarbenen Button antippen), „Pinsel rastet ein“ an/aus, „Aus“. Ein Strich nimmt die Linie, deren Richtung am besten zur ersten Bewegung passt. |
 | Text | Werkzeug „Text“, an die gewünschte Stelle tippen, Text eingeben. Danach verschieben, drehen, skalieren wie beim Transformieren, „Auswahl“ → „Fertig“. Farbe = aktuelle Farbe. |
 | Bild importieren | Bildname oben links → „Bild importieren…“ oder „Foto aufnehmen…“, oder in einer anderen App (Galerie, Browser, Messenger) ein Bild „Teilen“ → YF Paint. Das Bild wird auf die Leinwand verkleinert, mittig als neue Ebene eingefügt und kann gleich transformiert werden. Fotos landen auch in `Bilder/YFPaint`. |
-| Lineal | Hilfslinien-Button → „Lineal“ (an/aus). Zwei Finger auf dem Lineal verschieben und drehen es statt der Ansicht. Mit dem Stift auf oder bis kurz neben dem Lineal ansetzen: der Strich folgt der näheren Kante. |
+| Lineal | Hilfslinien-Button → „Lineal“ (an/aus). Zwei Finger auf dem Lineal verschieben und drehen es statt der Ansicht. Mit dem Stift auf oder bis kurz neben dem Lineal ansetzen: der Strich (auch mit dem Werkzeug „Linie“) folgt der näheren Kante. |
 | Referenzbild | Hilfslinien-Button → Referenzbild „Öffnen“. Ziehen = verschieben, zwei Finger = Größe, antippen = Farbe übernehmen. Im selben Menü „Schließen“ (die Kachel zeigt das Bild). |
 | Werkzeug | Werkzeug-Button (zeigt das Symbol des gewählten Werkzeugs) öffnet ein Raster mit Symbolen, das gewählte Werkzeug ist hervorgehoben: Malen (Pinsel, Füllen, Verflüssigen, Text), Verläufe (linear, radial, kreisförmig), Formen (Linie, Rechteck, Ellipse, Lasso-Füllen), darunter „Optionen…“ (Toleranz, Bild als Ganzes füllen, Formen gefüllt, Verflüssigen). Verlauf und Formen: mit dem Stift ziehen. Füllen: antippen. Lasso-Füllen: Umriss ziehen, beim Absetzen wird die Fläche in der aktuellen Farbe gefüllt (Deckkraft und Papierkörnung vom Pinsel); der Anfang muss nicht getroffen werden, die Linie schließt sich selbst. |
 | Anpassungen, Filter, Leinwand | Bild-Button (Regler-Symbol) öffnet ein Raster: jede Anpassung und jeder Filter als Kachel mit einem kleinen Beispielbild, das zeigt, was sie tut (wirkt auf die aktive Ebene oder ihre Maske); darunter Einstellungsebene (gleiches Raster), „Auf Auswahl zuschneiden“, „Größe ändern“ |
@@ -131,7 +131,7 @@ Wie es funktioniert:
 
 Eine ZIP-Datei mit:
 
-- `project.json`: Bildgröße, aktive Ebene, Papierfarbe, Hilfslinien und pro Ebene Name, Sichtbarkeit, Deckkraft, Mischmodus
+- `project.json`: Bildgröße, aktive Ebene, Papierfarbe, Hilfslinien, Lineal und pro Ebene Name, Sichtbarkeit, Deckkraft, Mischmodus
 - `layer0.png`, `layer1.png`, …: eine PNG pro Ebene, von unten nach oben
 
 Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die Datei geprüft (höchstens 8192 px pro Seite, alle Ebenen in Bildgröße). Eine kaputte Datei lässt das aktuelle Bild unverändert.
@@ -144,7 +144,7 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Gelöschte und zusammengeführte Ebenen bleiben im Speicher, solange sie im Undo-Verlauf stehen.
 - Den Front-Buffer mit niedriger Latenz nutzen nur deckende Pinsel ohne Körnung und ohne Verwischen. Verwischen, Körnung, Radierer und halbtransparente Pinsel (Marker, Aquarell) laufen über die normale Darstellung.
 - Glatte Pinsel (Abstand 0) haben keinen Kopf: Form, Härte, Zufall und „Druck → Fluss“ wirken erst mit Abstand über 0 (der Pinsel-Editor schaltet dann von selbst um).
-- Verwischen ignoriert „Transparenz sperren“, Symmetrie und die Auswahl. Es lädt die ganze Ebene in jedem Frame neu auf die Grafikkarte, sehr große Pinsel ruckeln deshalb noch etwas.
+- Verwischen hat keine Symmetrie. Es lädt die ganze Ebene in jedem Frame neu auf die Grafikkarte, sehr große Pinsel ruckeln deshalb noch etwas.
 - Jeder Auswahl-Schritt im Undo-Verlauf hält seine Maske im Speicher (ein Byte pro Pixel des ganzen Bildes, rund 5 MB bei Bildschirmgröße).
 - Transformieren wirkt nur auf die aktive Ebene, nicht auf mehrere gleichzeitig.
 - Die Zwischenablage ist app-intern, nicht die von Android.
@@ -153,17 +153,15 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Jede Version ist eine volle Kopie des Bildes (meist einige 100 KB bis wenige MB). Viele benannte Versionen großer Bilder brauchen entsprechend Platz.
 - Der Verlauf-Schieberegler rechnet jeden Schritt sofort; mit vielen Filtern im Verlauf kann er ruckeln.
 - Einstellungsebenen ignorieren Deckkraft und Mischmodus. Tonwerte, Kurven und Filter gibt es nicht als Einstellungsebene, nur direkt auf einer Ebene.
-- Verflüssigen ignoriert die Auswahl.
 - Symmetrie, gefüllte Formen, Verläufe und Füllen laufen ohne den Front-Buffer.
 - Füllen und Zauberstab rechnen im Hintergrund, auf großen Leinwänden dauert das spürbar (Hinweis „Wird berechnet…“, bei 3840 × 2160 etwa eine halbe Sekunde). Bis das Ergebnis da ist, nehmen sie keinen weiteren Tipp an.
 - Jede Füllung behält ihre Maske für Undo im Speicher (ein Byte pro Pixel der gefüllten Fläche).
 - Kein Polygon-Werkzeug. Gerade Linien gehen mit dem Lineal, dem Werkzeug „Linie“, über die Form-Erkennung oder mit Hilfslinien.
-- Das Lineal wird nicht gespeichert und verschwindet beim Wechsel des Bildes. Ein Finger allein bewegt es nicht. Es wirkt nur auf Pinsel und Radierer, nicht auf Formen und Verläufe.
+- Ein Finger allein bewegt das Lineal nicht. Es wirkt auf Pinsel, Radierer und das Werkzeug „Linie“, nicht auf Rechteck, Ellipse und Verläufe.
 - Einrasten wirkt nur auf Pinselstriche, nicht auf Linie, Rechteck und Ellipse. Mit Einrasten gibt es keine Form-Erkennung.
 - Text wird beim Einfügen zu Pixeln und lässt sich danach nicht mehr als Text bearbeiten.
-- Es gibt ein Referenzbild, nicht mehrere. Seine Position wird nicht gespeichert, nur das Bild.
+- Es gibt ein Referenzbild, nicht mehrere. Es gehört zur App, nicht zum einzelnen Bild.
 - Wird die App beendet, während die Kamera offen ist, geht das Foto nicht ins Bild (es liegt aber in `Bilder/YFPaint`).
-- Zuschneiden und Größe ändern verschieben die Hilfslinien nicht mit.
 - Ein Absturz verliert die Änderungen der letzten zwei Sekunden.
 - PSD-Export: Ebenenmasken werden in die Pixel eingerechnet, Einstellungsebenen fehlen. Komprimiert wird wie bei Photoshop (RLE): Zeichnungen werden klein, Fotos bleiben groß.
 - PSD-Import: nur 8 Bit RGB, keine PSB. Gruppen werden aufgelöst, Masken, Effekte und Einstellungsebenen ignoriert, Textebenen kommen als Pixel.

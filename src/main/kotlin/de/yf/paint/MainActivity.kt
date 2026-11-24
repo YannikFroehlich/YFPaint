@@ -2726,9 +2726,9 @@ class MainActivity : Activity() {
         scaleType = ImageView.ScaleType.FIT_XY
         elevation = 6 * dp
         visibility = View.GONE
-        // Starts below the toolbars, right of the color rail.
-        translationX = 88 * dp
-        translationY = 76 * dp
+        // Where it was left (prefs refX, refY), at first below the toolbars, right of the color rail.
+        translationX = prefs.getFloat("refX", 88 * dp)
+        translationY = prefs.getFloat("refY", 76 * dp)
         var downX = 0f
         var downY = 0f
         var startTx = 0f
@@ -2766,7 +2766,10 @@ class MainActivity : Activity() {
                         v.translationY = startTy + e.rawY - downY
                     }
                 }
-                MotionEvent.ACTION_UP -> if (!moved) refBitmap?.let { b ->
+                MotionEvent.ACTION_UP -> if (moved) {
+                    prefs.edit().putFloat("refX", v.translationX).putFloat("refY", v.translationY)
+                        .putInt("refW", v.layoutParams.width).apply()
+                } else refBitmap?.let { b ->
                     // A tap takes the color under it.
                     val x = (e.x / v.width * b.width).toInt().coerceIn(0, b.width - 1)
                     val y = (e.y / v.height * b.height).toInt().coerceIn(0, b.height - 1)
@@ -2785,9 +2788,13 @@ class MainActivity : Activity() {
         refView.setImageBitmap(b)
         refView.visibility = if (b == null) View.GONE else View.VISIBLE
         if (b != null) refView.layoutParams = refView.layoutParams.apply {
-            width = (240 * dp).toInt()
+            width = prefs.getInt("refW", (240 * dp).toInt())
             height = width * b.height / b.width
         }
+        // Still within reach after the window got smaller (DeX, split screen) since it was placed.
+        val dm = resources.displayMetrics
+        refView.translationX = refView.translationX.coerceIn(0f, maxOf(0f, dm.widthPixels - 80 * dp))
+        refView.translationY = refView.translationY.coerceIn(0f, maxOf(0f, dm.heightPixels - 80 * dp))
         paintView.onChange()
     }
 

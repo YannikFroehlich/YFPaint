@@ -120,7 +120,7 @@ class PaintView(context: Context) : View(context) {
 
     class Project(
         val w: Int, val h: Int, val layers: List<Layer>, val active: Int, val layerCount: Int,
-        val paper: Int = Color.WHITE, val guide: Guide? = null,
+        val paper: Int = Color.WHITE, val guide: Guide? = null, val ruler: Ruler? = null,
     )
 
     // History entries. Undo replays all ops of a layer, so every op must render the same way every time.
@@ -157,7 +157,7 @@ class PaintView(context: Context) : View(context) {
         var result: Bitmap? = null
     }
     // Liquify stroke: the pen points; replay walks them again with the same dabs.
-    class Liquify(layer: Layer, val mode: LiquifyMode, val radius: Float, val strength: Float) : Op(layer) {
+    class Liquify(layer: Layer, val mode: LiquifyMode, val radius: Float, val strength: Float, val mask: Bitmap?) : Op(layer) {
         val points = ArrayList<PointF>()
     }
     // Layer list changes (add, delete, duplicate, merge, reorder, paste). Draws nothing; undo puts the old list back.
@@ -211,10 +211,10 @@ class PaintView(context: Context) : View(context) {
             invalidate()
         }
     var snap = true
-    // Straight edge over the picture (not part of it, not saved): an endless band through (x, y) in document
-    // coordinates at angle deg. Two fingers on it move and turn it; brush strokes that start on or near it run
-    // along its nearer edge. null = off.
-    class Ruler(var x: Float, var y: Float, var deg: Float)
+    // Straight edge over the picture (not part of it, saved with it like the guide): an endless band through (x, y)
+    // in document coordinates at angle deg. Two fingers on it move and turn it; brush strokes and lines that start on
+    // or near it run along its nearer edge. null = off.
+    data class Ruler(var x: Float, var y: Float, var deg: Float)
     var ruler: Ruler? = null
         set(v) {
             field = v
@@ -649,15 +649,19 @@ class PaintView(context: Context) : View(context) {
     }
 
     // Moves the ruler by a screen-space matrix (the fingers' move and turn).
-    private fun moveRuler(r: Ruler, t: Matrix) {
-        val a = Math.toRadians(r.deg.toDouble())
-        val p = floatArrayOf(r.x, r.y, r.x + cos(a).toFloat(), r.y + sin(a).toFloat())
-        docToScreen.mapPoints(p)
-        t.mapPoints(p)
-        screenToDoc.mapPoints(p)
-        r.x = p[0]
-        r.y = p[1]
-        r.deg = Math.toDegrees(atan2(p[3] - p[1], p[2] - p[0]).toDouble()).toFloat()
+    private fun moveRuler(r: Ruler, t: Matrix) = r.map(Matrix(docToScreen).apply {
+        postConcat(t)
+        postConcat(screenToDoc)
+    })
+
+    // Moves the ruler by a document-space matrix.
+    private fun Ruler.map(m: Matrix) {
+        val a = Math.toRadians(deg.toDouble())
+        val p = floatArrayOf(x, y, x + cos(a).toFloat(), y + sin(a).toFloat())
+        m.mapPoints(p)
+        x = p[0]
+        y = p[1]
+        deg = Math.toDegrees(atan2(p[3] - p[1], p[2] - p[0]).toDouble()).toFloat()
     }
 
     // The ruler edge a stroke starting at screen point (sx, sy) runs along (the nearer one), or null if too far.
@@ -753,9 +757,9 @@ class PaintView(context: Context) : View(context) {
                             }
                             l.adjust != null -> pointerId = -1 // an adjustment layer has no pixels to paint on
                             t == Tool.LIQUIFY -> {
-                                val op = Liquify(l, liquifyMode, size, liquifyStrength)
+                                val op = Liquify(l, liquifyMode, size, liquifyStrength, selMask)
                                 liquify = op
-                                liquifyWalker = LiquifyWalker(l.bitmap, op.mode, op.radius, op.strength)
+                                liquifyWalker = LiquifyWalker(l.bitmap, op.mode, op.radius, op.strength, op.mask)
                                 liquifyAdd(pt[0], pt[1])
                             }
                             t == Tool.FILL -> {
@@ -763,10 +767,19 @@ class PaintView(context: Context) : View(context) {
                                 pointerId = -1 // the rest of this touch does nothing
                             }
                             t.gradient -> preview = Gradient(l, t, startX, startY, startX, startY, color, erase, l.lockAlpha, selMask)
-                            t.shape -> current = Stroke(
-                                l, color, size, strokeBrush(), erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
-                                fill = shapeFill && t != Tool.LINE, mask = selMask,
-                            ).apply { points.addAll(shapePoints(t, startX, startY, startX, startY, 1f)) }
+                            t.shape -> {
+                                // A line that starts on or near the ruler runs along its edge, like a brush stroke.
+                                if (t == Tool.LINE) {
+                                    rulerLine = rulerEdge(e.getX(i), e.getY(i))
+                                    alongRuler()
+                                    startX = pt[0]
+                                    startY = pt[1]
+                                }
+                                current = Stroke(
+                                    l, color, size, strokeBrush(), erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
+                                    fill = shapeFill && t != Tool.LINE, mask = selMask,
+                                ).apply { points.addAll(shapePoints(t, startX, startY, startX, startY, 1f)) }
+                            }
                             // Only brush opacity and grain matter for a lasso fill; no smudge, which would stamp.
                             t == Tool.LASSO -> current = Stroke(
                                 l, color, size, strokeBrush().copy(smudge = 0f), erase, lockAlpha = l.lockAlpha, curves = curves,
@@ -819,6 +832,7 @@ class PaintView(context: Context) : View(context) {
                         }
                         tool.shape -> {
                             toDoc(e.getX(i), e.getY(i))
+                            alongRuler()
                             current?.points?.apply {
                                 clear()
                                 addAll(shapePoints(tool, startX, startY, pt[0], pt[1], 1f))
@@ -1333,13 +1347,16 @@ class PaintView(context: Context) : View(context) {
     // Crop and resize start a new history: every layer becomes a new one with the changed pixels as its base.
     fun cropToSelection(): Boolean {
         val r = selMask?.let { Masks.bounds(it) } ?: return false
-        remap(r.width(), r.height()) { Bitmap.createBitmap(it, r.left, r.top, r.width(), r.height()) }
+        val m = Matrix().apply { setTranslate(-r.left.toFloat(), -r.top.toFloat()) }
+        remap(r.width(), r.height(), m) { Bitmap.createBitmap(it, r.left, r.top, r.width(), r.height()) }
         return true
     }
 
-    fun resizeCanvas(w: Int, h: Int) = remap(w, h) { Bitmap.createScaledBitmap(it, w, h, true) }
+    fun resizeCanvas(w: Int, h: Int) =
+        remap(w, h, Matrix().apply { setScale(w.toFloat() / docW, h.toFloat() / docH) }) { Bitmap.createScaledBitmap(it, w, h, true) }
 
-    private fun remap(w: Int, h: Int, f: (Bitmap) -> Bitmap) {
+    // m: how document points move (guide and ruler go along).
+    private fun remap(w: Int, h: Int, m: Matrix, f: (Bitmap) -> Bitmap) {
         commitSelection()
         val out = layers.map { l ->
             val px = f(l.bitmap).copy(Bitmap.Config.ARGB_8888, true)
@@ -1350,7 +1367,8 @@ class PaintView(context: Context) : View(context) {
                 }
             }
         }
-        load(Project(w, h, out, active, layerCount, paper, guide))
+        val g = guide?.copy()?.also { m.mapPoints(it.pts) }
+        load(Project(w, h, out, active, layerCount, paper, g, ruler?.copy()?.also { it.map(m) }))
         onEdit()
     }
 
@@ -1679,7 +1697,7 @@ class PaintView(context: Context) : View(context) {
                 l.mask?.let { n.mask = Layer(it.name, it.bitmap.copy(Bitmap.Config.ARGB_8888, false)) }
             }
         }
-        return Project(docW, docH, copies, active, layerCount, paper, guide?.copy())
+        return Project(docW, docH, copies, active, layerCount, paper, guide?.copy(), ruler?.copy())
     }
 
     // Starts over with one empty layer.
@@ -1704,7 +1722,7 @@ class PaintView(context: Context) : View(context) {
         guide = p.guide
         active = p.active
         editMask = false
-        ruler = null // its place belongs to the old picture
+        ruler = p.ruler
         selMask = null
         mode = Mode.DRAW // also notifies onChange
         fit()
@@ -1878,11 +1896,7 @@ class PaintView(context: Context) : View(context) {
         }
         lastTilt = tilt
         toDoc(x, y)
-        rulerLine?.let { l ->
-            val k = (pt[0] - l[0]) * l[2] + (pt[1] - l[1]) * l[3]
-            pt[0] = l[0] + l[2] * k
-            pt[1] = l[1] + l[3] * k
-        }
+        alongRuler()
         val g = snapGuide
         if (g != null && current?.points?.isNotEmpty() == true) {
             val dx = pt[0] - startX
@@ -1915,6 +1929,14 @@ class PaintView(context: Context) : View(context) {
         current?.points?.add(Point(dx, dy, smoothP, tilt, smoothV))
     }
 
+    // Moves pt onto the ruler edge of the stroke in progress, if it runs along one.
+    private fun alongRuler() {
+        val l = rulerLine ?: return
+        val k = (pt[0] - l[0]) * l[2] + (pt[1] - l[1]) * l[3]
+        pt[0] = l[0] + l[2] * k
+        pt[1] = l[1] + l[3] * k
+    }
+
     private fun currentSym() = symType?.let { Symmetry(it, symN, docW / 2f, docH / 2f) }
 
     private fun lassoAdd(x: Float, y: Float) {
@@ -1933,10 +1955,10 @@ class PaintView(context: Context) : View(context) {
 
     private fun startBrush(e: MotionEvent, i: Int, l: Layer, erase: Boolean) {
         val smudge = brush.smudge > 0f && !erase
-        // Smudge works on the layer pixels where the pen is, so it has no symmetric copies and ignores the selection.
+        // Smudge works on the layer pixels where the pen is, so it has no symmetric copies.
         val s = Stroke(
             l, color, size, strokeBrush(), erase, lockAlpha = l.lockAlpha, curves = curves,
-            sym = if (smudge) null else currentSym(), mask = if (smudge) null else selMask,
+            sym = if (smudge) null else currentSym(), mask = selMask,
         )
         current = s
         // On or near the ruler the stroke runs along its edge; guides don't apply then.
@@ -2069,9 +2091,10 @@ class PaintView(context: Context) : View(context) {
 
     // An op limited to a selection is drawn as plain paint into an offscreen layer, cut to the mask, and then put
     // on the layer in one go: normally, with SRC_ATOP for locked transparency, or with DST_OUT to erase.
+    // Smudge strokes apply their mask and lock themselves, pixel by pixel.
     private fun render(canvas: Canvas, op: Op) {
         val mask = when (op) {
-            is Stroke -> op.mask
+            is Stroke -> op.mask.takeIf { op.brush.smudge == 0f || op.erase }
             is Gradient -> op.mask
             else -> null
         }
@@ -2151,7 +2174,7 @@ class PaintView(context: Context) : View(context) {
             }
             is Liquify -> {
                 // Works on the layer bitmap directly, like smudge; canvas is that layer's canvas.
-                val w = LiquifyWalker(op.layer.bitmap, op.mode, op.radius, op.strength)
+                val w = LiquifyWalker(op.layer.bitmap, op.mode, op.radius, op.strength, op.mask)
                 for (p in op.points) w.add(p.x, p.y)
             }
             is Structure, is Select -> {}
