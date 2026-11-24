@@ -266,8 +266,12 @@ object Filters {
 enum class LiquifyMode(val label: String) { PUSH("Schieben"), BLOAT("Aufblähen"), PINCH("Zusammenziehen"), SWIRL("Wirbeln") }
 
 // Walks a liquify stroke and warps the bitmap one dab at a time. Live drawing and replay feed it the same points
-// in the same order, so both give the same pixels.
-class LiquifyWalker(private val bmp: Bitmap, private val mode: LiquifyMode, private val radius: Float, private val strength: Float) {
+// in the same order, so both give the same pixels. mask (ALPHA_8 selection): the warp weakens towards its edge and
+// leaves pixels outside it as they are.
+class LiquifyWalker(
+    private val bmp: Bitmap, private val mode: LiquifyMode, private val radius: Float, private val strength: Float,
+    private val mask: Bitmap?,
+) {
     private var lastX = Float.NaN
     private var lastY = Float.NaN
 
@@ -305,6 +309,7 @@ class LiquifyWalker(private val bmp: Bitmap, private val mode: LiquifyMode, priv
         val rh = y1 - y0
         val src = IntArray(rw * rh)
         bmp.getPixels(src, 0, rw, x0, y0, rw, rh)
+        val sel = mask?.let { m -> IntArray(rw * rh).also { m.getPixels(it, 0, rw, x0, y0, rw, rh) } }
         val out = src.copyOf()
         for (j in 0 until rh) for (i in 0 until rw) {
             val px = x0 + i + 0.5f
@@ -313,7 +318,9 @@ class LiquifyWalker(private val bmp: Bitmap, private val mode: LiquifyMode, priv
             val dy = py - cy
             val d = sqrt(dx * dx + dy * dy) / r
             if (d >= 1f) continue
-            val f = (1 - d * d).let { it * it } * strength
+            val inside = if (sel == null) 1f else (sel[j * rw + i] ushr 24) / 255f
+            if (inside == 0f) continue
+            val f = (1 - d * d).let { it * it } * strength * inside
             // Where this pixel's new color comes from.
             var sx: Float
             var sy: Float

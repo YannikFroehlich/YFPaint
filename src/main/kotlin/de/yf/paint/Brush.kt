@@ -238,6 +238,7 @@ class StrokeRenderer {
     }
     private val bounds = RectF()
     private var smudgePx = IntArray(0) // the layer pixels under one smudge stamp
+    private var maskPx = IntArray(0) // the stroke's selection under it
 
     fun draw(canvas: Canvas, s: PaintView.Stroke) = drawMore(canvas, Cursor(s), complete = true)
 
@@ -420,7 +421,7 @@ class StrokeRenderer {
     // rounding: blending with the canvas in 8 bit drifts towards black over hundreds of overlapping stamps.
     // Only the stamp's circle inside the bitmap is read and written: past the canvas edge the brush keeps the paint
     // it carries there and puts none down, so dragging in from outside brings in nothing (not transparency, which
-    // showed as paper).
+    // showed as paper). The selection weakens it pixel by pixel; locked transparency keeps each pixel's alpha.
     private fun smudge(c: Cursor, x: Float, y: Float, w: Float) {
         val s = c.stroke
         val bmp = s.layer.bitmap
@@ -439,6 +440,11 @@ class StrokeRenderer {
         if (smudgePx.size < rw * rh) smudgePx = IntArray(n * n)
         val px = smudgePx
         bmp.getPixels(px, 0, rw, x0, y0, rw, rh) // not premultiplied
+        val mask = s.mask
+        if (mask != null) {
+            if (maskPx.size < rw * rh) maskPx = IntArray(n * n)
+            mask.getPixels(maskPx, 0, rw, x0, y0, rw, rh) // ALPHA_8: the selection in the alpha byte
+        }
         val carry = c.carry ?: IntArray(n * n).also {
             it.fill(NO_PAINT)
             c.carry = it
@@ -459,9 +465,12 @@ class StrokeRenderer {
                 val src = carry[(y0 + j - top) * n + (x0 + i - left)]
                 val idx = j * rw + i
                 if (src == NO_PAINT || src == px[idx]) continue
-                val k = falloff[minOf((d2 * step).toInt(), FALLOFF_STEPS - 1)]
+                var k = falloff[minOf((d2 * step).toInt(), FALLOFF_STEPS - 1)]
+                if (mask != null) k *= (maskPx[idx] ushr 24) / 255f
                 if (k <= 0f) continue
-                px[idx] = mix(px[idx], src, k)
+                val dst = px[idx]
+                val out = mix(dst, src, k)
+                px[idx] = if (s.lockAlpha) (out and 0xFFFFFF) or (dst and 0xFF000000.toInt()) else out
                 changed = true
             }
         }

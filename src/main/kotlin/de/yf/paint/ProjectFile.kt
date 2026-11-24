@@ -50,6 +50,7 @@ fun writeProject(out: OutputStream, p: PaintView.Project) {
             .put("paper", p.paper)
             .put("layers", layers)
         p.guide?.let { g -> json.put("guide", JSONObject().put("type", g.type.name).put("points", JSONArray(g.pts.map { it.toDouble() }))) }
+        p.ruler?.let { r -> json.put("ruler", JSONObject().put("x", r.x.toDouble()).put("y", r.y.toDouble()).put("deg", r.deg.toDouble())) }
         zip.putNextEntry(ZipEntry("project.json"))
         zip.write(json.toString().toByteArray())
         zip.closeEntry()
@@ -100,15 +101,19 @@ fun readProject(input: InputStream): PaintView.Project {
         }
     }
     val paper = json.optInt("paper", Color.WHITE) or 0xFF000000.toInt()
-    // A broken guide is dropped; the picture still opens.
+    // A broken guide or ruler is dropped; the picture still opens.
+    val lim = 10f * maxOf(w, h)
+    fun coord(v: Double) = v.toFloat().takeIf { it.isFinite() }?.coerceIn(-lim, lim) ?: 0f
     val guide = json.optJSONObject("guide")?.let { g ->
         runCatching {
             val type = GuideType.valueOf(g.getString("type"))
             val ps = g.getJSONArray("points")
             require(ps.length() == 2 * type.points)
-            val lim = 10f * maxOf(w, h)
-            Guide(type, FloatArray(ps.length()) { k -> ps.getDouble(k).toFloat().takeIf { it.isFinite() }?.coerceIn(-lim, lim) ?: 0f })
+            Guide(type, FloatArray(ps.length()) { k -> coord(ps.getDouble(k)) })
         }.getOrNull()
     }
-    return PaintView.Project(w, h, layers, json.getInt("active").coerceIn(layers.indices), json.getInt("layerCount"), paper, guide)
+    val ruler = json.optJSONObject("ruler")?.let { r ->
+        runCatching { PaintView.Ruler(coord(r.getDouble("x")), coord(r.getDouble("y")), (r.getDouble("deg") % 360).toFloat().takeIf { it.isFinite() } ?: 0f) }.getOrNull()
+    }
+    return PaintView.Project(w, h, layers, json.getInt("active").coerceIn(layers.indices), json.getInt("layerCount"), paper, guide, ruler)
 }
