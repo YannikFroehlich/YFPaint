@@ -1,6 +1,5 @@
 package de.yf.paint
 
-import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
@@ -23,7 +22,6 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
-import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -42,11 +40,6 @@ private const val MAX_ZOOM = 16f
 private const val ZOOM_RUBBER = 0.25f
 // After two fingers turned the view, it snaps to the nearest right angle when within this many degrees of it.
 private const val ROTATE_SNAP_DEG = 5f
-// Glide after two fingers let go while moving: time constant of the slowdown, the least speed (px per ms) that
-// starts it, and how soon before letting go the fingers must still have moved.
-private const val FLING_TAU_MS = 250f
-private const val FLING_MIN_SPEED = 0.3f
-private const val FLING_MAX_GAP_MS = 50L
 // A finger tap (2 fingers = undo, 3 = redo) is shorter than this and does not move.
 private const val TAP_MS = 250L
 // Three-finger drag (size up/down, opacity left/right): a direction counts once it is this many times the other
@@ -361,11 +354,8 @@ class PaintView(context: Context) : View(context) {
     private var lastFy = 0f
     private var lastSpan = 0f
     private var lastAngle = 0f
-    // The two-finger gesture moved the view (navMoved), the focus point's speed in px per ms and its last time.
+    // The two-finger gesture moved the view.
     private var navMoved = false
-    private var navVx = 0f
-    private var navVy = 0f
-    private var lastNavT = 0L
     // Animated view changes (fit, flip, settling after a pinch); any new touch stops it where it is.
     private var viewAnim: ValueAnimator? = null
 
@@ -467,14 +457,14 @@ class PaintView(context: Context) : View(context) {
         animateView(Matrix(docToScreen).apply { postScale(-1f, 1f, c[0], c[1]) })
     }
 
-    // Moves the view to `to` with a spring (or the given curve), blending the parts of the two views (Pose).
-    private fun animateView(to: Matrix, curve: TimeInterpolator = Spring(), ms: Long = Motion.ENTER_MS) {
+    // Moves the view to `to` with a spring, blending the parts of the two views (Pose).
+    private fun animateView(to: Matrix) {
         viewAnim?.cancel()
         val a = Pose(docToScreen)
         val b = Pose(to)
         viewAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = ms
-            interpolator = curve
+            duration = Motion.ENTER_MS
+            interpolator = Spring()
             addUpdateListener {
                 a.blend(b, it.animatedValue as Float, docToScreen)
                 matrixChanged()
@@ -504,12 +494,9 @@ class PaintView(context: Context) : View(context) {
         }
     }
 
-    // Glide: the speed falls off exponentially (time constant = a quarter of the duration) from the fingers' speed.
-    private val decay = TimeInterpolator { t -> (1 - exp(-4 * t)) / (1 - exp(-4f)) }
-
     // Two fingers stopped moving the view: back inside the zoom limits, the rotation snapped to a right angle when
-    // close to one, and if they let go while moving (fling), the view glides on and slows down.
-    private fun endNav(fling: Boolean) {
+    // close to one. No glide after letting go: fingers usually lift while still moving fast, so it stays put.
+    private fun endNav() {
         if (navIds == null) return
         navIds = null
         if (rulerGrab) {
@@ -526,13 +513,7 @@ class PaintView(context: Context) : View(context) {
             val off = Pose(target).deg.let { it - 90f * (it / 90f).roundToInt() }
             if (abs(off) < ROTATE_SNAP_DEG) target.postRotate(-off, lastFx, lastFy)
         }
-        if (fling && hypot(navVx, navVy) > FLING_MIN_SPEED) {
-            // At most half the screen, so a hard flick doesn't throw the picture out of sight.
-            val d = hypot(navVx, navVy) * FLING_TAU_MS
-            val k = minOf(1f, maxOf(width, height) / 2f / d) * FLING_TAU_MS
-            target.postTranslate(navVx * k, navVy * k)
-            animateView(target, decay, (4 * FLING_TAU_MS).toLong())
-        } else if (target != docToScreen) animateView(target)
+        if (target != docToScreen) animateView(target)
     }
 
     // Finished strokes live in the layer bitmaps; only the active stroke is drawn live,
@@ -974,7 +955,7 @@ class PaintView(context: Context) : View(context) {
             adjAxis = 0
         }
         if (f.size < 2 || a0 == MotionEvent.ACTION_CANCEL || (activePen && pointerId != -1)) {
-            endNav(false)
+            endNav()
             return false
         }
         if (f.size == 3 && !threeSeen) {
@@ -985,7 +966,7 @@ class PaintView(context: Context) : View(context) {
             adjIds = null
         }
         if (threeSeen) {
-            endNav(false)
+            endNav()
             if (f.size != 3 || a0 == MotionEvent.ACTION_POINTER_UP) {
                 adjIds = null
                 return true
@@ -1004,10 +985,9 @@ class PaintView(context: Context) : View(context) {
             if (a0 == MotionEvent.ACTION_MOVE) adjustAxis()
             return true
         }
-        // One of the two fingers lifts: the gesture ends here, before the other one lifts too (which comes a few
-        // moves later), so a flick glides on.
+        // One of the two fingers lifts: the gesture ends here, so the other one doesn't move the view on its own.
         if (a0 == MotionEvent.ACTION_POINTER_UP && navIds?.contains(e.getPointerId(e.actionIndex)) == true) {
-            endNav(e.eventTime - lastNavT < FLING_MAX_GAP_MS)
+            endNav()
             return true
         }
         val (a, b) = f
@@ -1035,9 +1015,6 @@ class PaintView(context: Context) : View(context) {
                 tapMoved = true // letting go is no undo tap
             }
             navMoved = false
-            navVx = 0f
-            navVy = 0f
-            lastNavT = e.eventTime
         }
         if (ids == navIds && lastSpan > 0) {
             val t = Matrix()
@@ -1072,11 +1049,6 @@ class PaintView(context: Context) : View(context) {
                 docToScreen.postConcat(t)
                 matrixChanged()
                 navMoved = true
-                // Speed of the focus point, smoothed over the last moves (for the glide after letting go).
-                val dt = (e.eventTime - lastNavT).coerceAtLeast(1L)
-                navVx = 0.5f * navVx + 0.5f * (fx - lastFx) / dt
-                navVy = 0.5f * navVy + 0.5f * (fy - lastFy) / dt
-                lastNavT = e.eventTime
             }
             // onTouchEvent returns before its own invalidate() when no pen action runs.
             invalidate()
