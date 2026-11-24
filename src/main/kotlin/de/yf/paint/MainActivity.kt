@@ -1865,42 +1865,68 @@ class MainActivity : Activity() {
     private fun storeCustomBrushes() =
         prefs.edit().putString("brushes", JSONArray(customBrushes.map { it.toJson() }).toString()).apply()
 
-    // Brushes as a grid of sample strokes, in a popover below the brush button. Tap = use it.
+    // Brushes as grids of sample strokes, one per group (Brushes.groups, then own brushes), in a popover below the
+    // brush button: the groups on the left, the chosen group's brushes on the right. Tap = use it. All grids are
+    // built at once (hidden ones INVISIBLE, so the card keeps the height of the tallest); a grid draws its previews
+    // the first time it shows. Opens on the group of the current brush.
     private fun brushPicker(anchor: View) {
         lateinit var pop: PopupWindow
         val cardW = (184 * dp).toInt()
         val pw = cardW - (24 * dp).toInt()
         val ph = (28 * dp).toInt()
-        val grid = GridLayout(this).apply { columnCount = 2 }
-        for (b in Brushes.presets + customBrushes) {
-            val selected = b == paintView.brush
-            grid.addView(LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
-                background = if (selected) rounded(RAISED, 10f).apply { setStroke((2 * dp).toInt(), ACCENT) }
-                else rounded(Color.TRANSPARENT, 10f, BORDER)
-                foreground = highlight(10f)
-                contentDescription = "Pinsel ${b.name}"
-                addView(ImageView(this@MainActivity).apply {
-                    setImageBitmap(brushPreview(b, paintView.curves, pw, ph, TEXT))
-                }, LinearLayout.LayoutParams(pw, ph))
-                addView(uiText(if (b.custom) "${b.name} (eigen)" else b.name, 12f, if (selected) TEXT else MUTED, medium = true).apply {
-                    setSingleLine()
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding(0, (6 * dp).toInt(), 0, 0)
+        val groups = Brushes.groups + listOfNotNull(("Eigene" to customBrushes.toList()).takeIf { customBrushes.isNotEmpty() })
+        val grids = FrameLayout(this)
+        val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val previews = groups.map { ArrayList<Pair<ImageView, Brush>>() }
+        for ((gi, group) in groups.withIndex()) {
+            val grid = GridLayout(this).apply { columnCount = 2 }
+            for (b in group.second) {
+                val selected = b == paintView.brush
+                grid.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+                    background = if (selected) rounded(RAISED, 10f).apply { setStroke((2 * dp).toInt(), ACCENT) }
+                    else rounded(Color.TRANSPARENT, 10f, BORDER)
+                    foreground = highlight(10f)
+                    contentDescription = "Pinsel ${b.name}"
+                    addView(ImageView(this@MainActivity).also { previews[gi] += it to b }, LinearLayout.LayoutParams(pw, ph))
+                    addView(uiText(b.name, 12f, if (selected) TEXT else MUTED, medium = true).apply {
+                        setSingleLine()
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(0, (6 * dp).toInt(), 0, 0)
+                    })
+                    setOnClickListener {
+                        paintView.brush = b
+                        paintView.eraser = false
+                        paintView.onChange()
+                        pop.dismiss()
+                    }
+                }, GridLayout.LayoutParams().apply {
+                    width = cardW
+                    val m = (3 * dp).toInt()
+                    setMargins(m, m, m, m)
                 })
-                setOnClickListener {
-                    paintView.brush = b
-                    paintView.eraser = false
-                    paintView.onChange()
-                    pop.dismiss()
-                }
-            }, GridLayout.LayoutParams().apply {
-                width = cardW
-                val m = (3 * dp).toInt()
-                setMargins(m, m, m, m)
-            })
+            }
+            grids.addView(grid)
+            labels.addView(uiText(group.first, 13f, MUTED, medium = true).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((12 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+                foreground = highlight(10f)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, (40 * dp).toInt()).apply { bottomMargin = (2 * dp).toInt() })
         }
+        fun show(i: Int) {
+            for (k in groups.indices) {
+                grids.getChildAt(k).visibility = if (k == i) View.VISIBLE else View.INVISIBLE
+                (labels.getChildAt(k) as TextView).apply {
+                    setTextColor(if (k == i) TEXT else MUTED)
+                    background = if (k == i) rounded(RAISED, 10f) else null
+                }
+            }
+            for ((iv, b) in previews[i]) if (iv.drawable == null) iv.setImageBitmap(brushPreview(b, paintView.curves, pw, ph, TEXT))
+        }
+        for (k in groups.indices) labels.getChildAt(k).setOnClickListener { show(k) }
+        val current = paintView.brush
+        show(groups.indexOfFirst { g -> g.second.any { it.name == current.name && it.custom == current.custom } }.coerceAtLeast(0))
         val own = customBrushes.size
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1912,10 +1938,16 @@ class MainActivity : Activity() {
                 addView(uiText("Pinsel", 15f, TEXT, medium = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 addView(uiText("${Brushes.presets.size} Vorlagen" + if (own > 0) " · $own eigene" else "", 12f, MUTED))
             })
-            // The grid scrolls; header and buttons stay.
-            addView(ScrollView(this@MainActivity).apply {
-                isVerticalScrollBarEnabled = false
-                addView(grid)
+            // Groups and grid scroll; header and buttons stay.
+            addView(LinearLayout(this@MainActivity).apply {
+                addView(ScrollView(this@MainActivity).apply {
+                    isVerticalScrollBarEnabled = false
+                    addView(labels)
+                }, LinearLayout.LayoutParams((168 * dp).toInt(), MATCH_PARENT).apply { marginEnd = (8 * dp).toInt() })
+                addView(ScrollView(this@MainActivity).apply {
+                    isVerticalScrollBarEnabled = false
+                    addView(grids)
+                }, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
             }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(LinearLayout(this@MainActivity).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -1930,7 +1962,7 @@ class MainActivity : Activity() {
                 addView(pill("Bearbeiten", R.drawable.ic_pencil, primary = true) { pop.dismiss(); brushEditor(paintView.brush) })
             })
         }
-        pop = popover(anchor, content, 404)
+        pop = popover(anchor, content, 580)
     }
 
     // A card that opens at its button: below it, or beside it (beside = true, for the color rail). Tap outside or
