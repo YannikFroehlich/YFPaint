@@ -112,32 +112,69 @@ data class Brush(
 }
 
 object Brushes {
-    val presets = listOf(
-        Brush("Stift"),
-        Brush("Fineliner", pressureSize = 0f),
-        // Even width, smoothed: clean line art.
-        Brush("Monoline", pressureSize = 0f, smoothing = 0.5f),
-        Brush("Tempo-Stift", pressureSize = 0.5f, velocitySize = -0.7f),
-        Brush("Marker", opacity = 0.5f, pressureSize = 0.3f),
-        Brush("Filzstift", hardness = 0.8f, spacing = 0.08f, flow = 0.7f, opacity = 0.9f, pressureSize = 0.4f),
-        Brush("Bleistift", tip = Tip.GRAIN, spacing = 0.3f, flow = 0.5f, angleJitter = 1f),
-        Brush("HB-Bleistift", tip = Tip.GRAIN, spacing = 0.2f, flow = 0.35f, angleJitter = 1f, pressureFlow = 0.8f, tiltSize = 1.5f, grain = 0.3f),
-        Brush("Kohle", tip = Tip.CHALK, spacing = 0.15f, flow = 0.6f, angleJitter = 1f, pressureFlow = 0.5f, grain = 0.6f),
-        Brush("Kreide", tip = Tip.CHALK, spacing = 0.2f, flow = 0.5f, angleJitter = 1f, tiltSize = 1f, grain = 0.8f),
-        Brush("Airbrush", hardness = 0f, spacing = 0.08f, flow = 0.08f),
-        Brush("Weicher Pinsel", hardness = 0.3f, spacing = 0.1f, flow = 0.3f, pressureFlow = 0.7f),
-        Brush("Harter Pinsel", hardness = 0.9f, spacing = 0.05f, flow = 0.9f, pressureSize = 0.8f),
-        Brush("Aquarell", hardness = 0.2f, spacing = 0.05f, flow = 0.1f, opacity = 0.6f, sizeJitter = 0.2f, pressureFlow = 0.5f),
-        Brush("Tusche", spacing = 0.02f, roundness = 0.35f, angle = 45f, pressureSize = 0.8f),
-        Brush("Kalligraphie", spacing = 0.02f, roundness = 0.15f, angle = 30f, pressureSize = 0.5f),
-        // Angle 90 + following the stroke: the long side of the tip stays across the stroke, a ribbon.
-        Brush("Bandzug", spacing = 0.02f, roundness = 0.2f, angle = 90f, followStroke = true, pressureSize = 0.6f),
-        Brush("Spritzer", tip = Tip.SPLATTER, spacing = 0.5f, scatter = 0.6f, sizeJitter = 0.5f, angleJitter = 1f, flowJitter = 0.4f, pressureSize = 0.5f),
-        Brush("Sprühdose", tip = Tip.SPLATTER, spacing = 0.3f, flow = 0.5f, scatter = 1f, sizeJitter = 0.3f, angleJitter = 1f, pressureSize = 0.3f, pressureFlow = 0.6f),
-        Brush("Struktur", tip = Tip.CHALK, spacing = 0.4f, scatter = 0.3f, sizeJitter = 0.4f, angleJitter = 1f, flow = 0.8f),
-        Brush("Verwischen", hardness = 0.5f, spacing = 0.05f, smudge = 0.8f, pressureSize = 0.5f),
-        Brush("Weich verwischen", hardness = 0.1f, spacing = 0.05f, smudge = 0.5f, pressureSize = 0.3f),
+    // The brush picker shows the presets in these groups, in this order. The first one is the default brush.
+    val groups = listOf(
+        "Stifte" to listOf(
+            Brush("Stift"),
+            Brush("Fineliner", pressureSize = 0f),
+            // Even width, smoothed: clean line art.
+            Brush("Monoline", pressureSize = 0f, smoothing = 0.5f),
+            Brush("Tempo-Stift", pressureSize = 0.5f, velocitySize = -0.7f),
+            // Thin, darker the harder it is pressed: low flow, so the stamps only build up under pressure.
+            Brush("Kugelschreiber", spacing = 0.08f, flow = 0.35f, pressureSize = 0.25f, minSize = 0.6f, pressureFlow = 0.8f),
+            // Brush pen: from a hairline to full width, a little thinner when fast.
+            Brush("Pinselstift", pressureSize = 1f, minSize = 0.05f, velocitySize = -0.3f, smoothing = 0.3f),
+        ),
+        "Marker" to listOf(
+            Brush("Marker", opacity = 0.5f, pressureSize = 0.3f),
+            Brush("Filzstift", hardness = 0.8f, spacing = 0.08f, flow = 0.7f, opacity = 0.9f, pressureSize = 0.4f),
+            // Chisel tip: wide across horizontal strokes, narrow across vertical ones.
+            Brush("Textmarker", spacing = 0.02f, opacity = 0.4f, roundness = 0.3f, angle = 75f, pressureSize = 0f),
+        ),
+        "Bleistift und Kreide" to listOf(
+            Brush("Bleistift", tip = Tip.GRAIN, spacing = 0.3f, flow = 0.5f, angleJitter = 1f),
+            Brush("HB-Bleistift", tip = Tip.GRAIN, spacing = 0.2f, flow = 0.35f, angleJitter = 1f, pressureFlow = 0.8f, tiltSize = 1.5f, grain = 0.3f),
+            Brush("6B-Bleistift", tip = Tip.GRAIN, spacing = 0.15f, flow = 0.7f, angleJitter = 1f, pressureSize = 0.5f, pressureFlow = 0.6f, tiltSize = 2f, grain = 0.2f),
+            Brush("Buntstift", tip = Tip.GRAIN, spacing = 0.15f, flow = 0.55f, angleJitter = 1f, pressureSize = 0.4f, pressureFlow = 0.7f, tiltSize = 1f, grain = 0.45f),
+            Brush("Kohle", tip = Tip.CHALK, spacing = 0.15f, flow = 0.6f, angleJitter = 1f, pressureFlow = 0.5f, grain = 0.6f),
+            Brush("Kreide", tip = Tip.CHALK, spacing = 0.2f, flow = 0.5f, angleJitter = 1f, tiltSize = 1f, grain = 0.8f),
+            Brush("Wachsmalstift", tip = Tip.CHALK, spacing = 0.12f, flow = 0.9f, angleJitter = 1f, sizeJitter = 0.1f, pressureSize = 0.3f, grain = 0.55f),
+        ),
+        "Pinsel" to listOf(
+            Brush("Weicher Pinsel", hardness = 0.3f, spacing = 0.1f, flow = 0.3f, pressureFlow = 0.7f),
+            Brush("Harter Pinsel", hardness = 0.9f, spacing = 0.05f, flow = 0.9f, pressureSize = 0.8f),
+            Brush("Gouache", hardness = 0.7f, spacing = 0.03f, flow = 0.5f, sizeJitter = 0.05f, pressureSize = 0.5f, pressureFlow = 0.5f),
+            // Flat tips across the stroke, like Bandzug; dry brush with a chalk tip and paper grain.
+            Brush("Flachpinsel", hardness = 0.8f, spacing = 0.03f, flow = 0.7f, roundness = 0.25f, angle = 90f, followStroke = true, pressureSize = 0.4f),
+            Brush("Trockenpinsel", tip = Tip.CHALK, spacing = 0.05f, flow = 0.5f, roundness = 0.4f, angle = 90f, followStroke = true, pressureFlow = 0.5f, grain = 0.5f),
+        ),
+        "Aquarell und Airbrush" to listOf(
+            Brush("Aquarell", hardness = 0.2f, spacing = 0.05f, flow = 0.1f, opacity = 0.6f, sizeJitter = 0.2f, pressureFlow = 0.5f),
+            Brush("Aquarell auf Papier", hardness = 0f, spacing = 0.04f, flow = 0.08f, opacity = 0.5f, sizeJitter = 0.3f, scatter = 0.1f, pressureFlow = 0.5f, grain = 0.2f),
+            // A thin, even glaze over what is there.
+            Brush("Lasur", hardness = 0f, spacing = 0.05f, flow = 0.06f, opacity = 0.35f, pressureFlow = 0.6f),
+            Brush("Airbrush", hardness = 0f, spacing = 0.08f, flow = 0.08f),
+        ),
+        "Tusche" to listOf(
+            Brush("Tusche", spacing = 0.02f, roundness = 0.35f, angle = 45f, pressureSize = 0.8f),
+            // Dip pen: strong pressure, slightly flat nib.
+            Brush("Feder", spacing = 0.02f, roundness = 0.6f, angle = 30f, pressureSize = 1f, minSize = 0.1f, velocitySize = -0.3f),
+            Brush("Kalligraphie", spacing = 0.02f, roundness = 0.15f, angle = 30f, pressureSize = 0.5f),
+            // Angle 90 + following the stroke: the long side of the tip stays across the stroke, a ribbon.
+            Brush("Bandzug", spacing = 0.02f, roundness = 0.2f, angle = 90f, followStroke = true, pressureSize = 0.6f),
+        ),
+        "Struktur" to listOf(
+            Brush("Spritzer", tip = Tip.SPLATTER, spacing = 0.5f, scatter = 0.6f, sizeJitter = 0.5f, angleJitter = 1f, flowJitter = 0.4f, pressureSize = 0.5f),
+            Brush("Sprühdose", tip = Tip.SPLATTER, spacing = 0.3f, flow = 0.5f, scatter = 1f, sizeJitter = 0.3f, angleJitter = 1f, pressureSize = 0.3f, pressureFlow = 0.6f),
+            Brush("Struktur", tip = Tip.CHALK, spacing = 0.4f, scatter = 0.3f, sizeJitter = 0.4f, angleJitter = 1f, flow = 0.8f),
+            Brush("Schwamm", tip = Tip.CHALK, spacing = 0.3f, flow = 0.4f, scatter = 0.2f, sizeJitter = 0.3f, angleJitter = 1f, pressureSize = 0f, pressureFlow = 0.6f),
+        ),
+        "Verwischen" to listOf(
+            Brush("Verwischen", hardness = 0.5f, spacing = 0.05f, smudge = 0.8f, pressureSize = 0.5f),
+            Brush("Weich verwischen", hardness = 0.1f, spacing = 0.05f, smudge = 0.5f, pressureSize = 0.3f),
+        ),
     )
+    val presets = groups.flatMap { it.second }
 }
 
 // Stamp tips as alpha masks, drawn in the paint color. Generated once per shape and hardness.
