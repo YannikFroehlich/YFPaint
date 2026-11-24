@@ -611,6 +611,9 @@ class MainActivity : Activity() {
     private val ON_ACCENT get() = getColor(R.color.on_accent)
     private val DANGER get() = getColor(R.color.danger)
     private fun night() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    // Phone: smaller buttons, drawing tools in a second row at the bottom. Read when the UI is built.
+    // ponytail: not rebuilt when a foldable opens; rebuild in onConfigurationChanged if that matters.
+    private val compact get() = resources.configuration.smallestScreenWidthDp < 600
     // Dark mode the toolbars were built for; onConfigurationChanged rebuilds them when it changes.
     private var builtNight = false
     private lateinit var wet: WetLayer
@@ -880,7 +883,18 @@ class MainActivity : Activity() {
             contentDescription = "Farbe wählen"
             tooltipText = "Farbe (auf das Bild ziehen: Farbe aufnehmen)"
         }
-        val brushChip = chip(R.drawable.ic_brush, paintView.brush.name)
+        val brushChip = chip(R.drawable.ic_brush, paintView.brush.name).apply {
+            // Phone: icon only, as big as the other buttons; the brush name is in its description.
+            if (compact) {
+                text = ""
+                compoundDrawablePadding = 0
+                setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+                layoutParams = LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()).apply {
+                    marginStart = dp.toInt()
+                    marginEnd = dp.toInt()
+                }
+            }
+        }
         val eraserButton = iconButton(R.drawable.ic_eraser, "Radierer")
         val pipetteButton = iconButton(R.drawable.ic_pipette, "Pipette")
         val toolButton = iconButton(R.drawable.ic_shapes, "Werkzeug")
@@ -894,7 +908,8 @@ class MainActivity : Activity() {
             maxWidth = (220 * dp).toInt()
             setSingleLine()
             ellipsize = TextUtils.TruncateAt.END
-            setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.ic_chevron_down, 0)
+            // Phone: no chevron, the name needs the room.
+            setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, if (compact) 0 else R.drawable.ic_chevron_down, 0)
             compoundDrawablePadding = (6 * dp).toInt()
             compoundDrawableTintList = ColorStateList.valueOf(MUTED)
             setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
@@ -985,7 +1000,7 @@ class MainActivity : Activity() {
             for (k in 0 until swatchBar.childCount) {
                 setSwatch(swatchBar.getChildAt(k), palette[k], !pv.eraser && palette[k] == pv.color)
             }
-            brushChip.text = pv.brush.name
+            if (!compact) brushChip.text = pv.brush.name
             brushChip.contentDescription = "Pinsel: ${pv.brush.name}"
             toolButton.setImageResource(toolIcon(pv.tool))
             toolButton.contentDescription = "Werkzeug: ${pv.tool.label}"
@@ -1125,7 +1140,9 @@ class MainActivity : Activity() {
         val undoButton = iconButton(R.drawable.ic_undo, "Rückgängig (lange drücken: Verlauf)") { paintView.undo(); refresh() }
         undoButton.setOnLongClickListener { historySlider(); true }
         val redoButton = iconButton(R.drawable.ic_redo, "Wiederholen") { paintView.redo(); refresh() }
-        val fitButton = iconButton(R.drawable.ic_fit, "Einpassen") { paintView.fit(animate = true) }
+        val fitButton = iconButton(R.drawable.ic_fit, "Einpassen (lange drücken: Ansicht spiegeln)") { paintView.fit(animate = true) }
+        // Long press flips too; on a phone that is the only way, there is no room for the flip button.
+        fitButton.setOnLongClickListener { paintView.flipView(); true }
         val flipButton = iconButton(R.drawable.ic_flip, "Ansicht spiegeln") { paintView.flipView() }
         // Logo = main menu (the gallery).
         val logoButton = ImageView(this).apply {
@@ -1172,10 +1189,11 @@ class MainActivity : Activity() {
         showTitle()
         paintView.invalidate()
 
+        val bar = ((if (compact) 40 else 44) * dp).toInt()
         val left = island().apply {
-            addView(logoButton, LinearLayout.LayoutParams((44 * dp).toInt(), (44 * dp).toInt()))
+            addView(logoButton, LinearLayout.LayoutParams(bar, bar))
             addView(divider())
-            addView(titleView, LinearLayout.LayoutParams(WRAP_CONTENT, (44 * dp).toInt()))
+            addView(titleView, LinearLayout.LayoutParams(WRAP_CONTENT, bar))
         }
         val middle = island().apply {
             addView(brushChip)
@@ -1195,22 +1213,15 @@ class MainActivity : Activity() {
             addView(redoButton)
             addView(divider())
             addView(fitButton)
-            addView(flipButton)
+            if (!compact) addView(flipButton)
             addView(divider())
             addView(layerButton)
         }
-        val margin = (16 * dp).toInt()
-        val topRow = LinearLayout(this).apply {
-            setPadding(margin, (12 * dp).toInt(), margin, (12 * dp).toInt())
-            addView(left)
-            addView(Space(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f).apply { marginStart = (12 * dp).toInt() })
-            addView(middle)
-            addView(Space(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f).apply { marginEnd = (12 * dp).toInt() })
-            addView(right)
-        }
-        // Scrolls sideways only when the toolbars don't fit (portrait, small DeX window). Otherwise it ignores touches,
-        // so the gaps between the toolbars still belong to the canvas.
-        val top = object : HorizontalScrollView(this) {
+        val margin = ((if (compact) 8 else 16) * dp).toInt()
+        val gap = ((if (compact) 8 else 12) * dp).toInt()
+        // Scrolls sideways only when the toolbars don't fit (portrait, small DeX window, narrow phone). Otherwise it
+        // ignores touches, so the gaps between the toolbars still belong to the canvas.
+        fun scroller(row: View) = object : HorizontalScrollView(this) {
             override fun onTouchEvent(e: MotionEvent) = (canScrollHorizontally(1) || canScrollHorizontally(-1)) && super.onTouchEvent(e)
 
             // Buttons show their press at once unless the row can scroll.
@@ -1218,8 +1229,27 @@ class MainActivity : Activity() {
         }.apply {
             isFillViewport = true
             isHorizontalScrollBarEnabled = false
-            addView(topRow)
+            addView(row)
         }
+        val topRow = LinearLayout(this).apply {
+            setPadding(margin, gap, margin, gap)
+            addView(left)
+            addView(Space(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f).apply { marginStart = gap })
+            // Phone: the drawing tools get their own row at the bottom.
+            if (!compact) {
+                addView(middle)
+                addView(Space(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f).apply { marginEnd = gap })
+            }
+            addView(right)
+        }
+        val top = scroller(topRow)
+        val bottom = if (compact) scroller(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(margin, gap, margin, gap)
+            addView(middle)
+        }) else null
+        // Toolbar row height: island = button + 2 × 4 dp padding.
+        val rowH = 2 * gap + bar + (8 * dp).toInt()
         // Color, recent colors, palette, size and opacity. The card scrolls if the window is too short for it. Its
         // column animates changes (a new recent color).
         val rail = object : ScrollView(this) {
@@ -1319,9 +1349,11 @@ class MainActivity : Activity() {
             }
         }
 
-        // The picture fits between the toolbars: rail on the left, toolbar row on top.
-        val belowTop = (76 * dp).toInt()
-        paintView.fitInsets.set((88 * dp).toInt(), belowTop, margin, margin)
+        // The picture fits between the toolbars: rail on the left (40 dp + 2 × 8 dp padding), toolbar row on top and,
+        // on a phone, the tools row at the bottom.
+        val belowTop = rowH
+        val aboveBottom = if (compact) rowH else margin
+        paintView.fitInsets.set(2 * margin + (56 * dp).toInt(), belowTop, margin, aboveBottom)
         // A rebuild first takes the kept views out of the old layout.
         for (v in listOf(paintView, wet.view, refView)) (v.parent as? ViewGroup)?.removeView(v)
         setContentView(FrameLayout(this).apply {
@@ -1335,14 +1367,15 @@ class MainActivity : Activity() {
             addView(rail, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL).apply {
                 leftMargin = margin
                 topMargin = belowTop
-                bottomMargin = margin
+                bottomMargin = aboveBottom
             })
             addView(layerPanel, FrameLayout.LayoutParams((288 * dp).toInt(), WRAP_CONTENT, Gravity.END or Gravity.TOP).apply {
                 topMargin = belowTop
                 rightMargin = margin
-                bottomMargin = margin
+                bottomMargin = aboveBottom
             })
             addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+            bottom?.let { addView(it, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)) }
             addView(hud, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
                 topMargin = belowTop
             })
@@ -1387,7 +1420,7 @@ class MainActivity : Activity() {
     }
 
     // Square icon button (size in dp); the label is its tooltip (long press) and content description.
-    private fun iconButton(icon: Int, label: String, size: Int = 44, onClick: (View) -> Unit = {}) = ImageView(this).apply {
+    private fun iconButton(icon: Int, label: String, size: Int = if (compact) 40 else 44, onClick: (View) -> Unit = {}) = ImageView(this).apply {
         setImageResource(icon)
         scaleType = ImageView.ScaleType.CENTER
         imageTintList = ColorStateList.valueOf(ICON)
@@ -1396,8 +1429,8 @@ class MainActivity : Activity() {
         foreground = highlight(10f)
         springy()
         layoutParams = LinearLayout.LayoutParams((size * dp).toInt(), (size * dp).toInt()).apply {
-            marginStart = (2 * dp).toInt()
-            marginEnd = (2 * dp).toInt()
+            marginStart = ((if (compact) 1 else 2) * dp).toInt()
+            marginEnd = marginStart
         }
         setOnClickListener(onClick)
     }
@@ -1871,7 +1904,10 @@ class MainActivity : Activity() {
     // the first time it shows. Opens on the group of the current brush.
     private fun brushPicker(anchor: View) {
         lateinit var pop: PopupWindow
-        val cardW = (184 * dp).toInt()
+        // Phone: one column of brushes, as wide as the card leaves (popover width minus padding, group list, margins).
+        val labelW = ((if (compact) 112 else 168) * dp).toInt()
+        val cardW = if (compact) minOf((580 * dp).toInt(), anchor.rootView.width - (32 * dp).toInt()) - labelW - (38 * dp).toInt()
+        else (184 * dp).toInt()
         val pw = cardW - (24 * dp).toInt()
         val ph = (28 * dp).toInt()
         val groups = Brushes.groups + listOfNotNull(("Eigene" to customBrushes.toList()).takeIf { customBrushes.isNotEmpty() })
@@ -1879,7 +1915,7 @@ class MainActivity : Activity() {
         val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val previews = groups.map { ArrayList<Pair<ImageView, Brush>>() }
         for ((gi, group) in groups.withIndex()) {
-            val grid = GridLayout(this).apply { columnCount = 2 }
+            val grid = GridLayout(this).apply { columnCount = if (compact) 1 else 2 }
             for (b in group.second) {
                 val selected = b == paintView.brush
                 grid.addView(LinearLayout(this).apply {
@@ -1943,7 +1979,7 @@ class MainActivity : Activity() {
                 addView(ScrollView(this@MainActivity).apply {
                     isVerticalScrollBarEnabled = false
                     addView(labels)
-                }, LinearLayout.LayoutParams((168 * dp).toInt(), MATCH_PARENT).apply { marginEnd = (8 * dp).toInt() })
+                }, LinearLayout.LayoutParams(labelW, MATCH_PARENT).apply { marginEnd = (8 * dp).toInt() })
                 addView(ScrollView(this@MainActivity).apply {
                     isVerticalScrollBarEnabled = false
                     addView(grids)
@@ -1969,20 +2005,34 @@ class MainActivity : Activity() {
     // Back closes it. Taller than the window allows, it is moved up (beside) or cut to fit, so long content scrolls
     // inside itself. It grows out of the button (Pop) and shrinks back when it closes.
     private fun popover(anchor: View, content: View, widthDp: Int, beside: Boolean = false): PopupWindow {
-        val w = (widthDp * dp).toInt()
+        val gap = (8 * dp).toInt()
+        val margin = (16 * dp).toInt()
+        val windowW = anchor.rootView.width
+        val windowH = anchor.rootView.height
+        // Never wider than the window (phone).
+        val w = minOf((widthDp * dp).toInt(), windowW - 2 * margin)
         content.measure(
             View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
         val at = IntArray(2).also { anchor.getLocationInWindow(it) }
-        val gap = (8 * dp).toInt()
-        val margin = (16 * dp).toInt()
-        val windowH = anchor.rootView.height
-        // Below the button it starts at its left edge, moved left if it would leave the window.
-        val x = if (beside) at[0] + anchor.width + gap else at[0].coerceAtMost(anchor.rootView.width - w - margin).coerceAtLeast(margin)
-        val y = if (beside) at[1].coerceAtMost(windowH - content.measuredHeight - margin).coerceAtLeast(margin)
-        else at[1] + anchor.height + gap
-        val h = minOf(content.measuredHeight, windowH - y - margin)
+        // Below the button it starts at its left edge; either way moved left if it would leave the window.
+        val x = (if (beside) at[0] + anchor.width + gap else at[0]).coerceAtMost(windowW - w - margin).coerceAtLeast(margin)
+        val below = at[1] + anchor.height + gap
+        val roomBelow = windowH - below - margin
+        val roomAbove = at[1] - gap - margin
+        // A button near the bottom (phone tool row) opens it above when there is more room there.
+        val above = !beside && content.measuredHeight > roomBelow && roomAbove > roomBelow
+        val h = when {
+            beside -> minOf(content.measuredHeight, windowH - 2 * margin)
+            above -> minOf(content.measuredHeight, roomAbove)
+            else -> minOf(content.measuredHeight, roomBelow)
+        }
+        val y = when {
+            beside -> at[1].coerceAtMost(windowH - h - margin).coerceAtLeast(margin)
+            above -> at[1] - gap - h
+            else -> below
+        }
         return PopupWindow(content, w, h, true).apply {
             setBackgroundDrawable(rounded(SURFACE, 16f, BORDER))
             elevation = 12 * dp
@@ -2003,7 +2053,8 @@ class MainActivity : Activity() {
     private fun brushEditor(original: Brush) {
         var edited = original
         val dialog = Dialog(this, R.style.YF_Dialog)
-        val pw = (456 * dp).toInt()
+        // On a phone as wide as the card leaves (window minus card margins and padding).
+        val pw = minOf((456 * dp).toInt(), resources.displayMetrics.widthPixels - (96 * dp).toInt())
         val ph = (80 * dp).toInt()
         val preview = ImageView(this)
         val rows = ArrayList<Pair<View, (Brush) -> Boolean>>()
@@ -3209,8 +3260,8 @@ class MainActivity : Activity() {
         val dialog = Dialog(this, R.style.YF_Gallery)
         val metrics = resources.displayMetrics
         val cols = if (metrics.widthPixels / dp >= 900) 3 else 2
-        val side = (40 * dp).toInt()
-        val gap = (24 * dp).toInt()
+        val side = ((if (compact) 16 else 40) * dp).toInt()
+        val gap = ((if (compact) 16 else 24) * dp).toInt()
         val cellW = (metrics.widthPixels - 2 * side - (cols - 1) * gap) / cols
         // All cards are children of one grid (half the gap as margin on each side), so its layout transition lets
         // them come, go and move up into a gap.
@@ -3245,10 +3296,10 @@ class MainActivity : Activity() {
         }
         fill(null)
         val wordmark = SpannableString("YF Paint").apply { setSpan(StyleSpan(Typeface.BOLD), 0, 2, 0) }
-        dialog.setContentView(LinearLayout(this).apply {
+        // fitsSystemWindows replaces a view's padding with the insets, so it sits on a wrapper around the padded column.
+        dialog.setContentView(FrameLayout(this).apply { fitsSystemWindows = true }.also { it.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
-            setPadding(side, (28 * dp).toInt(), side, 0)
+            setPadding(side, ((if (compact) 16 else 28) * dp).toInt(), side, 0)
             addView(LinearLayout(this@MainActivity).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(ImageView(this@MainActivity).apply {
@@ -3256,12 +3307,16 @@ class MainActivity : Activity() {
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     contentDescription = "YF Paint"
                 }, LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()))
+                // Phone: no room for the wordmark, and "Öffnen" is an icon.
                 addView(uiText("", 22f, TEXT).apply {
-                    text = wordmark
+                    if (!compact) text = wordmark
                     letterSpacing = -0.02f
                     setPadding((12 * dp).toInt(), 0, 0, 0)
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                addView(pill("Öffnen", R.drawable.ic_folder, primary = false) { dialog.dismiss(); openDocument() })
+                if (compact) addView(iconButton(R.drawable.ic_folder, "Öffnen") { dialog.dismiss(); openDocument() }.apply {
+                    background = rounded(Color.TRANSPARENT, 10f, BORDER)
+                })
+                else addView(pill("Öffnen", R.drawable.ic_folder, primary = false) { dialog.dismiss(); openDocument() })
                 addView(iconButton(R.drawable.ic_settings, "Einstellungen") { settings(over = dialog) }.apply {
                     background = rounded(Color.TRANSPARENT, 10f, BORDER)
                     layoutParams = (layoutParams as LinearLayout.LayoutParams).apply { marginStart = (8 * dp).toInt(); marginEnd = 0 }
@@ -3291,7 +3346,7 @@ class MainActivity : Activity() {
                 marginStart = -gap / 2
                 marginEnd = -gap / 2
             })
-        })
+        }) })
         dialog.show()
         // The cards come in one after another; from then on the grid animates changes.
         for (k in 0 until grid.childCount) grid.getChildAt(k).apply {
