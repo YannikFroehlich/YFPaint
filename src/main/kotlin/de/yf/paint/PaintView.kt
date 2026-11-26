@@ -1,19 +1,27 @@
 package de.yf.paint
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.Rect
+import android.graphics.RenderEffect
+import android.graphics.RenderNode
+import android.graphics.Shader
 import android.graphics.RectF
+import android.os.Build
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -37,6 +45,13 @@ private const val MIN_ZOOM = 0.1f
 private const val MAX_ZOOM = 16f
 // Longest side of the small layer copies for previews; the timelapse frames (FRAME_SIDE) are this big.
 private const val SMALL_SIDE = 1280
+// Layer flash (flashLayer): how long, the glow's color, width (screen px) and strength, and how far the rest of the
+// picture fades back meanwhile.
+private const val FLASH_MS = 1000L
+private const val FLASH_COLOR = 0xFF3D7BFF.toInt()
+private const val FLASH_GLOW_PX = 14f
+private const val FLASH_GLOW_GAIN = 3f
+private const val FLASH_DIM = 0.72f
 // Pinching past the zoom limits gets harder (the scale step is raised to this power) and stops at half MIN_ZOOM or
 // twice MAX_ZOOM; on release the view springs back inside.
 private const val ZOOM_RUBBER = 0.25f
@@ -558,6 +573,7 @@ class PaintView(context: Context) : View(context) {
         canvas.clipRect(docRect)
         hwFrame = canvas.isHardwareAccelerated
         composite(canvas, live = true)
+        flash?.let { drawFlash(canvas, it) }
         hwFrame = false
         // Copies of layers that were not drawn (hidden, deleted, undone) go; the GC frees them.
         gpu.keys.retainAll(gpuUsed)
@@ -720,7 +736,10 @@ class PaintView(context: Context) : View(context) {
     override fun onTouchEvent(e: MotionEvent): Boolean {
         // record() throws on an event stream it considers inconsistent; a missed prediction is harmless.
         runCatching { predictor.record(e) }
-        if (e.actionMasked == MotionEvent.ACTION_DOWN) viewAnim?.cancel()
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            viewAnim?.cancel()
+            flashAnim?.cancel()
+        }
         trackTap(e)
         // A pinch cancels a one-finger action that its first finger just started.
         if (twoFingers(e) && !activePen) release()
@@ -1919,6 +1938,66 @@ class PaintView(context: Context) : View(context) {
             clipTo?.let { drawPixels(canvas, it.bitmap, maskPaint) }
             canvas.restore()
         }
+    }
+
+    // Layer flash: after a layer is picked in the panel, the rest of the picture fades back towards the paper while the
+    // layer stays in its own colors with a soft blue glow around everything on it, then all fades back. Only drawn on
+    // screen, nothing in the document changes; a touch ends it.
+    private var flash: Layer? = null
+    private var flashAnim: ValueAnimator? = null
+    private var flashK = 0f // 0..1, how strongly the flash shows now
+    private var flashGlow: RenderNode? = null // the layer tinted and blurred, recorded at the flash's first frame
+    private val flashPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val flashTint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        colorFilter = PorterDuffColorFilter(FLASH_COLOR, PorterDuff.Mode.SRC_IN)
+    }
+
+    fun flashLayer(l: Layer) {
+        flashAnim?.cancel()
+        if (l.adjust != null) return // no pixels of its own
+        flash = l
+        flashAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = FLASH_MS
+            addUpdateListener {
+                // Eases in over the first 15 %, holds, then eases out from 35 % on.
+                val t = it.animatedFraction
+                flashK = when {
+                    t < 0.15f -> 1 - (1 - t / 0.15f).let { u -> u * u * u }
+                    t < 0.35f -> 1f
+                    else -> (1 - (t - 0.35f) / 0.65f).let { u -> u * u * (3 - 2 * u) }
+                }
+                invalidate()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    flash = null
+                    flashGlow = null
+                    invalidate()
+                }
+            })
+            start()
+        }
+    }
+
+    private fun drawFlash(canvas: Canvas, l: Layer) {
+        val k = flashK
+        canvas.drawColor((((255 * FLASH_DIM * k).toInt()) shl 24) or (paper and 0xFFFFFF))
+        // Glow: blurred, then its alpha raised so thin lines still get a visible halo (hardware canvas only).
+        if (canvas.isHardwareAccelerated && Build.VERSION.SDK_INT >= 31) {
+            val glow = flashGlow ?: RenderNode("flash").also { n ->
+                val r = FLASH_GLOW_PX / docToScreen.mapRadius(1f)
+                val gain = ColorMatrixColorFilter(ColorMatrix().apply { setScale(1f, 1f, 1f, FLASH_GLOW_GAIN) })
+                n.setPosition(0, 0, docW, docH)
+                n.setRenderEffect(RenderEffect.createColorFilterEffect(gain, RenderEffect.createBlurEffect(r, r, Shader.TileMode.DECAL)))
+                n.beginRecording(docW, docH).drawBitmap(shown(l.bitmap), 0f, 0f, flashTint)
+                n.endRecording()
+                flashGlow = n
+            }
+            glow.setAlpha(k)
+            canvas.drawRenderNode(glow)
+        }
+        flashPaint.alpha = (255 * k).toInt()
+        drawPixels(canvas, l.bitmap, flashPaint)
     }
 
     // GPU copies of the layer bitmaps for the screen. HWUI uploads a mutable bitmap again in every frame that draws

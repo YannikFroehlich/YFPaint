@@ -1751,7 +1751,11 @@ class MainActivity : Activity() {
         val tw = (48 * dp).toInt()
         val th = (tw * paintView.docH / paintView.docW).coerceIn(1, 2 * tw)
         rowBase(row, i == paintView.active, l.group != null)
-        row.setOnClickListener { paintView.active = i; paintView.onChange() }
+        row.setOnClickListener {
+            paintView.active = i
+            paintView.flashLayer(l)
+            paintView.onChange()
+        }
         row.setOnLongClickListener { layerMenu(it, i); true }
         // Clipped layers are indented under their base with an arrow, like in other painting apps.
         if (l.clip) row.addView(ImageView(this).apply {
@@ -1853,13 +1857,24 @@ class MainActivity : Activity() {
         return listOf(
             // No-break space: the "%" stays with its number when the label wraps.
             Tile("Deckkraft ${(opacity * 100).roundToInt()}${Typography.nbsp}%", R.drawable.ic_opacity) {
-                val slider = SeekBar(this).apply {
-                    setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
-                    max = 100
-                    progress = (opacity * 100).roundToInt()
-                    onChange { setOpacity(it / 100f); pv.invalidate(); pv.onEdit() }
+                // Slider with the value beside it, updated while dragging; fixed width so the slider doesn't jump.
+                val value = uiText("", 16f, TEXT, medium = true).apply {
+                    gravity = Gravity.END
+                    fontFeatureSettings = "tnum"
                 }
-                AlertDialog.Builder(this).setTitle("Deckkraft $name").setView(slider).setPositiveButton("OK", null).show()
+                fun show(p: Int) { value.text = "$p${Typography.nbsp}%" }
+                show((opacity * 100).roundToInt())
+                val row = LinearLayout(this).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
+                    addView(SeekBar(this@MainActivity).apply {
+                        max = 100
+                        progress = (opacity * 100).roundToInt()
+                        onChange { show(it); setOpacity(it / 100f); pv.invalidate(); pv.onEdit() }
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(value, LinearLayout.LayoutParams((56 * dp).toInt(), WRAP_CONTENT))
+                }
+                AlertDialog.Builder(this).setTitle("Deckkraft $name").setView(row).setPositiveButton("OK", null).show()
             },
             Tile("Modus: ${blendName(blend)}", R.drawable.ic_blend) {
                 gridMenu(anchor, listOf("Modus" to BLENDS.map { (label, mode) ->
