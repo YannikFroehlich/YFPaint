@@ -19,7 +19,9 @@ enum class SelTool(val label: String) {
     LASSO("Lasso"), RECT("Rechteck"), ELLIPSE("Ellipse"), POLY("Polygon"), WAND("Zauberstab"), RANGE("Farbbereich"),
 }
 
-enum class SelCombine(val label: String) { NEW("Neu"), ADD("Hinzufügen"), SUBTRACT("Abziehen") }
+enum class SelCombine(val label: String, val short: String) {
+    NEW("Neu", "Neu"), ADD("Hinzufügen", "+"), SUBTRACT("Abziehen", "−"), INTERSECT("Schnittmenge", "∩"),
+}
 
 enum class TransformKind(val label: String) { FREE("Transformieren"), DISTORT("Verzerren"), WARP("Verformen") }
 
@@ -55,7 +57,11 @@ object Masks {
     fun combine(old: Bitmap?, new: Bitmap, how: SelCombine): Bitmap = when {
         old == null || how == SelCombine.NEW -> new
         else -> old.copy(Bitmap.Config.ALPHA_8, true).also {
-            Canvas(it).drawBitmap(new, 0f, 0f, if (how == SelCombine.ADD) null else dstOut)
+            val c = Canvas(it)
+            when (how) {
+                SelCombine.INTERSECT -> keepInside(c, new)
+                else -> c.drawBitmap(new, 0f, 0f, if (how == SelCombine.ADD) null else dstOut)
+            }
         }
     }
 
@@ -65,6 +71,68 @@ object Masks {
         val off = IntArray(2)
         val blurred = m.extractAlpha(Paint().apply { maskFilter = BlurMaskFilter(radius, BlurMaskFilter.Blur.NORMAL) }, off)
         return empty(m.width, m.height).also { Canvas(it).drawBitmap(blurred, off[0].toFloat(), off[1].toFloat(), null) }
+    }
+
+    // Distance from every pixel to the nearest one that is selected (toInside, alpha at least half) or not, in chamfer
+    // units: 3 per step, 4 per diagonal step (within 8 % of the true distance). Computed once per slider dialog, so
+    // moving the slider only thresholds it (grow).
+    fun distance(m: Bitmap, toInside: Boolean): IntArray {
+        val w = m.width
+        val h = m.height
+        val a = bytes(m)
+        val d = IntArray(w * h) { if (((a[it].toInt() and 255) >= 128) == toInside) 0 else Int.MAX_VALUE / 2 }
+        for (y in 0 until h) for (x in 0 until w) {
+            val i = y * w + x
+            var v = d[i]
+            if (v == 0) continue
+            if (x > 0) v = minOf(v, d[i - 1] + 3)
+            if (y > 0) {
+                v = minOf(v, d[i - w] + 3)
+                if (x > 0) v = minOf(v, d[i - w - 1] + 4)
+                if (x < w - 1) v = minOf(v, d[i - w + 1] + 4)
+            }
+            d[i] = v
+        }
+        for (y in h - 1 downTo 0) for (x in w - 1 downTo 0) {
+            val i = y * w + x
+            var v = d[i]
+            if (v == 0) continue
+            if (x < w - 1) v = minOf(v, d[i + 1] + 3)
+            if (y < h - 1) {
+                v = minOf(v, d[i + w] + 3)
+                if (x < w - 1) v = minOf(v, d[i + w + 1] + 4)
+                if (x > 0) v = minOf(v, d[i + w - 1] + 4)
+            }
+            d[i] = v
+        }
+        return d
+    }
+
+    // The selection grown (r > 0, d = distance(m, toInside = true)) or shrunk (r < 0, d = distance(m, false)) by
+    // |r| px, with a one-pixel soft edge; soft edges it had stay where the change doesn't reach.
+    fun grow(m: Bitmap, d: IntArray, r: Float): Bitmap {
+        val a = bytes(m)
+        for (i in a.indices) {
+            val old = a[i].toInt() and 255
+            val dist = d[i] / 3f
+            a[i] = (if (r >= 0) maxOf(old, ((r + 0.5f - dist).coerceIn(0f, 1f) * 255).toInt())
+            else minOf(old, ((dist + r + 0.5f).coerceIn(0f, 1f) * 255).toInt())).toByte()
+        }
+        return empty(m.width, m.height).also { out ->
+            val stride = out.rowBytes
+            val buf = ByteArray(stride * m.height)
+            for (y in 0 until m.height) System.arraycopy(a, y * m.width, buf, y * stride, m.width)
+            out.copyPixelsFromBuffer(ByteBuffer.wrap(buf))
+        }
+    }
+
+    // The mask's alpha, one byte per pixel without row padding.
+    private fun bytes(m: Bitmap): ByteArray {
+        val stride = m.rowBytes
+        val buf = ByteArray(stride * m.height)
+        m.copyPixelsToBuffer(ByteBuffer.wrap(buf))
+        if (stride == m.width) return buf
+        return ByteArray(m.width * m.height).also { for (y in 0 until m.height) System.arraycopy(buf, y * stride, it, y * m.width, m.width) }
     }
 
     // m ∩ the area of a cropped mask at (left, top), as a new cropped mask.
