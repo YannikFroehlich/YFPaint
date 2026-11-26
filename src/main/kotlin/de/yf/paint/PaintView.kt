@@ -288,6 +288,12 @@ class PaintView(context: Context) : View(context) {
             invalidate()
             onChange()
         }
+    // Shown instead of selMask while a slider changes the selection (soft edge, grow, shrink); not in the history.
+    var selPreview: Bitmap? = null
+        set(v) {
+            field = v
+            invalidate()
+        }
     var selTool = SelTool.LASSO
         private set
     var selCombine = SelCombine.NEW
@@ -580,7 +586,7 @@ class PaintView(context: Context) : View(context) {
         gpuUsed.clear()
         val zoom = docToScreen.mapRadius(1f)
         // Selection: a blue tint over what is selected.
-        selMask?.takeIf { mode != Mode.TRANSFORM }?.let {
+        (selPreview ?: selMask)?.takeIf { mode != Mode.TRANSFORM }?.let {
             canvas.saveLayer(docRect, null)
             canvas.drawPaint(selTint)
             Masks.keepInside(canvas, it)
@@ -1212,11 +1218,11 @@ class PaintView(context: Context) : View(context) {
         close()
     }
 
-    // New area combined with the current selection (new, add, subtract); then back to drawing.
+    // New area combined with the current selection (new, add, subtract, intersect). Selecting goes on until
+    // cancelSelect(), so several areas can be added one after the other.
     private fun finishSelection(area: Bitmap) {
         select(Masks.combine(selMask, area, selCombine), "Auswahl (${selTool.label})")
         selPts = null
-        mode = Mode.DRAW
     }
 
     // Sets the selection as an undo step. Not an edit of the picture (the selection isn't saved), so no onEdit.
@@ -1242,9 +1248,31 @@ class PaintView(context: Context) : View(context) {
         select(Masks.invert(selMask ?: return), "Auswahl umkehren")
     }
 
-    fun featherSelection(radius: Float) {
+    // A selection made from the current one (soft edge, grow, shrink) as an undo step.
+    fun changeSelection(m: Bitmap, label: String) {
         commitSelection()
-        select(Masks.feather(selMask ?: return, radius), "Weiche Kante")
+        select(m, label)
+    }
+
+    // What is painted on the active layer (its alpha) as a new area, combined like one drawn with a selection tool.
+    fun selectLayer() {
+        commitSelection()
+        select(Masks.combine(selMask, layers[active].bitmap.extractAlpha(), selCombine), "Auswahl aus Ebene")
+    }
+
+    // The selected pixels as a new layer above the active one: copied from the active layer, cut out of it, or copied
+    // from all visible layers (merged, without the paper). The selection stays.
+    // ponytail: cutting is two undo steps (clear, then the new layer); one op for both if that bothers.
+    fun selectionToLayer(cut: Boolean = false, merged: Boolean = false) {
+        commitSelection()
+        val m = selMask ?: return
+        val full = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
+        Canvas(full).apply {
+            if (merged) composite(this, live = false, withPaper = false) else drawBitmap(layers[active].bitmap, 0f, 0f, null)
+            Masks.keepInside(this, m)
+        }
+        if (cut) clear()
+        insertAbove(Layer("Auswahl ${++layerCount}", full, full.copy(Bitmap.Config.ARGB_8888, false)))
     }
 
     fun fillSelection() {
@@ -1866,15 +1894,15 @@ class PaintView(context: Context) : View(context) {
     // is closed where its adjustment layer sits, so its color filter applies to the paper and everything below.
     // Groups: each is drawn into an offscreen layer with the group's opacity and blend mode, so blend modes,
     // clipping and adjustments inside a group only reach the group's own layers.
-    private fun composite(canvas: Canvas, live: Boolean) = drawLayers(canvas, layers, live, null)
+    private fun composite(canvas: Canvas, live: Boolean, withPaper: Boolean = true) = drawLayers(canvas, layers, live, null, withPaper)
 
     // The layers of one level: the whole list (g = null, on the paper) or the layers of group g.
-    private fun drawLayers(canvas: Canvas, list: List<Layer>, live: Boolean, g: Group?) {
+    private fun drawLayers(canvas: Canvas, list: List<Layer>, live: Boolean, g: Group?, withPaper: Boolean = true) {
         for (a in list.filter { it.group === g && it.adjust != null && it.visible }.asReversed()) {
             val adj = a.adjust!!
             canvas.saveLayer(docRect, Paint().apply { colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params)) })
         }
-        if (g == null) canvas.drawColor(paper)
+        if (g == null && withPaper) canvas.drawColor(paper)
         val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: preview
         var base: Layer? = null // bottom layer of the current clipping group
         var skip = 0

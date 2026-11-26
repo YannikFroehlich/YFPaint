@@ -980,6 +980,36 @@ class MainActivity : Activity() {
         // While a color picked by dragging flies back to the chip, the chip keeps showing the old one.
         var chipHeld: Int? = null
         val toolPill = SlidingPill(ACCENT, 10 * dp)
+        // While selecting: how new areas combine, the most used actions and "Fertig", in a card at the bottom. Filled
+        // again when selecting starts or the combination was changed elsewhere (the selection menu).
+        val selectBar = island().apply { visibility = View.GONE }
+        var barCombine: SelCombine? = null
+        fun fillSelectBar() {
+            val pv = paintView
+            barCombine = pv.selCombine
+            selectBar.removeAllViews()
+            selectBar.addView(iconButton(R.drawable.ic_more, "Auswahl-Menü") { selectionMenu(it) })
+            val combine = segmented(SelCombine.entries.map { it.short }, pv.selCombine.ordinal) {
+                pv.selCombine = SelCombine.entries[it]
+                barCombine = pv.selCombine
+            }
+            for (k in 0 until combine.childCount) combine.getChildAt(k).apply {
+                contentDescription = SelCombine.entries[k].label
+                tooltipText = SelCombine.entries[k].label
+            }
+            selectBar.addView(combine, LinearLayout.LayoutParams(((if (compact) 160 else 200) * dp).toInt(), WRAP_CONTENT).apply {
+                marginStart = (4 * dp).toInt()
+                marginEnd = (4 * dp).toInt()
+            })
+            // Phone: no room for more than the combination and "Fertig"; the rest is in the menu.
+            if (!compact) {
+                selectBar.addView(divider())
+                selectBar.addView(iconButton(R.drawable.ic_swap, "Umkehren") { pv.invertSelection() })
+                selectBar.addView(iconButton(R.drawable.ic_feather, "Weiche Kante") { featherDialog() })
+                selectBar.addView(iconButton(R.drawable.ic_x, "Auswahl aufheben") { pv.deselect() })
+            }
+            selectBar.addView(pill("Fertig", R.drawable.ic_check, primary = true) { pv.cancelSelect() })
+        }
         // Accent = the current tool or mode, raised = switched on (symmetry, selection, guides, layer panel).
         fun refresh() {
             val pv = paintView
@@ -1024,13 +1054,17 @@ class MainActivity : Activity() {
                 pv.guide != null || pv.ruler != null || refBitmap != null -> 1
                 else -> 0
             }
-            // One accent slides between the drawing tools (toolPill); a second one at the same time (a fill tool while
-            // selecting, say) sits on its own button.
+            // One accent slides between the drawing tools (toolPill); a second one at the same time (guides being
+            // edited while a fill tool is on, say) sits on its own button. While selecting, the pen selects, so the
+            // accent is on the selection button alone.
+            val selecting = pv.mode == PaintView.Mode.SELECT
+            if (selecting && (selectBar.visibility != View.VISIBLE || barCombine != pv.selCombine)) fillSelectBar()
+            selectBar.reveal(selecting)
             val tools = listOf(
-                brushChip to if (pv.tool == Tool.BRUSH && !pv.eraser && !pv.picking) 2 else 0,
-                eraserButton to if (pv.eraser) 2 else 0,
-                pipetteButton to if (pv.picking) 2 else 0,
-                toolButton to if (pv.tool != Tool.BRUSH) 2 else 0,
+                brushChip to if (!selecting && pv.tool == Tool.BRUSH && !pv.eraser && !pv.picking) 2 else 0,
+                eraserButton to if (!selecting && pv.eraser) 2 else 0,
+                pipetteButton to if (!selecting && pv.picking) 2 else 0,
+                toolButton to if (!selecting && pv.tool != Tool.BRUSH) 2 else 0,
                 selectButton to selectState,
                 guideButton to guideState,
             )
@@ -1081,8 +1115,9 @@ class MainActivity : Activity() {
         // (also for shapes, which draw with the brush).
         brushChip.setOnClickListener {
             val pv = paintView
-            if (pv.tool == Tool.BRUSH && !pv.eraser && !pv.picking) brushPicker(brushChip)
+            if (pv.mode != PaintView.Mode.SELECT && pv.tool == Tool.BRUSH && !pv.eraser && !pv.picking) brushPicker(brushChip)
             else {
+                pv.cancelSelect()
                 pv.tool = Tool.BRUSH
                 pv.eraser = false
                 pv.picking = false
@@ -1090,14 +1125,26 @@ class MainActivity : Activity() {
             }
         }
         brushChip.setOnLongClickListener { brushPicker(brushChip); true }
-        eraserButton.setOnClickListener { paintView.eraser = !paintView.eraser; refresh() }
+        // While selecting, eraser, pipette and tools end it and switch on rather than toggle.
+        eraserButton.setOnClickListener {
+            val pv = paintView
+            pv.eraser = !pv.eraser || pv.mode == PaintView.Mode.SELECT
+            pv.cancelSelect()
+            refresh()
+        }
         // Pipette: the next touch takes the color from the picture. A long finger press does the same anytime.
-        pipetteButton.setOnClickListener { paintView.picking = !paintView.picking; refresh() }
+        pipetteButton.setOnClickListener {
+            val pv = paintView
+            pv.picking = !pv.picking || pv.mode == PaintView.Mode.SELECT
+            pv.cancelSelect()
+            refresh()
+        }
         // Tool: brush, fill, gradients, shapes; options for all of them.
         toolButton.setOnClickListener {
             val pv = paintView
             fun tile(t: Tool) = Tile(t.label, if (t == Tool.BRUSH) R.drawable.ic_brush else toolIcon(t), selected = pv.tool == t) {
                 pv.tool = t
+                pv.cancelSelect()
             }
             gridMenu(toolButton, listOf(
                 "Malen" to listOf(Tool.BRUSH, Tool.FILL, Tool.LIQUIFY, Tool.TEXT).map(::tile),
@@ -1379,6 +1426,9 @@ class MainActivity : Activity() {
             })
             addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
             bottom?.let { addView(it, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)) }
+            addView(selectBar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                bottomMargin = aboveBottom + margin
+            })
             addView(hud, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
                 topMargin = belowTop
             })
@@ -1792,6 +1842,7 @@ class MainActivity : Activity() {
             "Ebene" to listOfNotNull(
                 Tile("Umbenennen", R.drawable.ic_pencil) { rename("Ebene umbenennen", l.name) { l.name = it } },
                 Tile("Duplizieren", R.drawable.ic_copy) { pv.duplicateLayer() },
+                Tile("Auswählen", R.drawable.ic_lasso) { pv.selectLayer() }.takeIf { l.adjust == null },
                 // At a group's edge, up/down first takes the layer out of the group.
                 Tile("Nach oben", R.drawable.ic_arrow_up) { pv.moveLayer(1) }.takeIf { i < last || l.group != null },
                 Tile("Nach unten", R.drawable.ic_arrow_down) { pv.moveLayer(-1) }.takeIf { i > 0 || l.group != null },
@@ -2491,7 +2542,10 @@ class MainActivity : Activity() {
             SelTool.LASSO to R.drawable.ic_lasso, SelTool.RECT to R.drawable.ic_rect, SelTool.ELLIPSE to R.drawable.ic_ellipse,
             SelTool.POLY to R.drawable.ic_polygon, SelTool.WAND to R.drawable.ic_wand, SelTool.RANGE to R.drawable.ic_pipette,
         )
-        val combineIcons = mapOf(SelCombine.NEW to R.drawable.ic_select_all, SelCombine.ADD to R.drawable.ic_plus, SelCombine.SUBTRACT to R.drawable.ic_minus)
+        val combineIcons = mapOf(
+            SelCombine.NEW to R.drawable.ic_select_all, SelCombine.ADD to R.drawable.ic_plus,
+            SelCombine.SUBTRACT to R.drawable.ic_minus, SelCombine.INTERSECT to R.drawable.ic_intersect,
+        )
         val selecting = pv.mode == PaintView.Mode.SELECT
         val sel = pv.selMask != null
         val what = if (sel) "" else " (ganze Ebene)"
@@ -2500,16 +2554,26 @@ class MainActivity : Activity() {
             "Auswählen" to SelTool.entries.map { t ->
                 val on = selecting && pv.selTool == t
                 Tile(t.label, selIcons.getValue(t), selected = on) { if (on) pv.cancelSelect() else pv.startSelect(t) }
-            } + Tile("Alles", R.drawable.ic_select_all) { pv.selectAll() },
+            } + listOfNotNull(
+                Tile("Alles", R.drawable.ic_select_all) { pv.selectAll() },
+                Tile("Aktive Ebene", R.drawable.ic_layers) { pv.selectLayer() }.takeIf { pv.layers[pv.active].adjust == null },
+            ),
             "Neue Auswahl" to SelCombine.entries.map { c ->
                 Tile(c.label, combineIcons.getValue(c), selected = pv.selCombine == c) { pv.selCombine = c }
             },
             ("Auswahl" to listOf(
                 Tile("Umkehren", R.drawable.ic_swap) { pv.invertSelection() },
                 Tile("Weiche Kante", R.drawable.ic_feather) { featherDialog() },
+                Tile("Erweitern", R.drawable.ic_grow) { growDialog(true) },
+                Tile("Verkleinern", R.drawable.ic_shrink) { growDialog(false) },
                 Tile("Aufheben", R.drawable.ic_x) { pv.deselect() },
                 Tile("Füllen", R.drawable.ic_fill) { pv.fillSelection() },
                 Tile("Leeren", R.drawable.ic_eraser) { pv.clear() },
+            )).takeIf { sel },
+            ("Als neue Ebene" to listOf(
+                Tile("Kopieren", R.drawable.ic_copy) { pv.selectionToLayer() },
+                Tile("Ausschneiden", R.drawable.ic_scissors) { pv.selectionToLayer(cut = true) },
+                Tile("Alle Ebenen kopieren", R.drawable.ic_layers) { pv.selectionToLayer(merged = true) },
             )).takeIf { sel },
             ("Bearbeiten" + what) to listOfNotNull(
                 Tile(TransformKind.FREE.label, R.drawable.ic_move) { pv.startTransform(TransformKind.FREE) },
@@ -2522,26 +2586,74 @@ class MainActivity : Activity() {
         ))
     }
 
-    private fun featherDialog() {
-        val label = TextView(this)
-        val bar = SeekBar(this).apply {
-            min = 1
-            max = 100
-            progress = 10
-            onChange { label.text = "Radius: $it px" }
+    private fun featherDialog() = selectionSlider("Weiche Kante", 10) { m, r -> Masks.feather(m, r.toFloat()) }
+
+    // The distance map is made once per dialog (at its first value); the slider then only thresholds it.
+    private fun growDialog(grow: Boolean) {
+        var d: IntArray? = null
+        selectionSlider(if (grow) "Erweitern" else "Verkleinern", 10) { m, r ->
+            val dist = d ?: Masks.distance(m, toInside = grow).also { d = it }
+            Masks.grow(m, dist, if (grow) r.toFloat() else -r.toFloat())
         }
-        label.text = "Radius: 10 px"
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(label)
-            addView(bar)
+    }
+
+    // A slider (0..100 px) that changes the selection, shown on the picture while it moves (PaintView.selPreview) and
+    // kept on OK as one undo step. The card sits at the bottom without dimming, so the picture stays visible. Each
+    // value is computed at most once per frame, from the latest one.
+    private fun selectionSlider(title: String, start: Int, make: (Bitmap, Int) -> Bitmap) {
+        val pv = paintView
+        pv.commitSelection()
+        val base = pv.selMask ?: return
+        var value = start
+        var done = -1
+        var shown = base
+        val update = Runnable {
+            if (value != done) {
+                shown = if (value == 0) base else make(base, value)
+                done = value
+                pv.selPreview = shown
+            }
+        }
+        val label = uiText("", 16f, TEXT, medium = true).apply {
+            gravity = Gravity.END
+            fontFeatureSettings = "tnum"
+        }
+        fun show(v: Int) { label.text = "$v${Typography.nbsp}px" }
+        show(start)
+        val row = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
+            addView(SeekBar(this@MainActivity).apply {
+                max = 100
+                progress = start
+                onChange {
+                    value = it
+                    show(it)
+                    pv.removeCallbacks(update)
+                    pv.post(update)
+                }
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(label, LinearLayout.LayoutParams((64 * dp).toInt(), WRAP_CONTENT))
         }
         AlertDialog.Builder(this)
-            .setTitle("Weiche Kante")
-            .setView(padded(box))
-            .setPositiveButton("OK") { _, _ -> paintView.featherSelection(bar.progress.toFloat()) }
+            .setTitle(title)
+            .setView(row)
+            .setPositiveButton("OK") { _, _ ->
+                pv.removeCallbacks(update)
+                update.run()
+                if (shown !== base) pv.changeSelection(shown, title)
+            }
             .setNegativeButton("Abbrechen", null)
-            .show()
+            .setOnDismissListener {
+                pv.removeCallbacks(update)
+                pv.selPreview = null
+            }
+            .create().apply {
+                window?.setGravity(Gravity.BOTTOM)
+                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                show()
+            }
+        update.run()
     }
 
     // Adjustments and filters on the active layer (or its mask), adjustment layers, crop and resize. Each filter
