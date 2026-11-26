@@ -1924,8 +1924,9 @@ class PaintView(context: Context) : View(context) {
     // GPU copies of the layer bitmaps for the screen. HWUI uploads a mutable bitmap again in every frame that draws
     // it (each draw makes a new image of it), so every visible layer cost a full upload per frame (~2.5 ms at screen
     // size) whenever the view redrew: strokes off the wet path, zoom, pan, hover. A HARDWARE copy stays on the GPU and
-    // is made again only when the layer's pixels changed (generationId). Copies are dropped, not recycled: a frame
-    // still being drawn may use them.
+    // is made again only when the layer's pixels changed (generationId), right after the frame that found it stale
+    // (that frame draws the layer itself). Copies are dropped, not recycled: a frame still being drawn may use them.
+    // An immutable software copy instead also avoids the uploads but tripled the GPU time per frame.
     private val gpu = HashMap<Bitmap, Pair<Int, Bitmap>>()
     private val gpuUsed = HashSet<Bitmap>()
     private var hwFrame = false // composite() is drawing to the screen
@@ -1959,11 +1960,20 @@ class PaintView(context: Context) : View(context) {
         val live = (if (direct != null) current?.layer else liquify?.layer)?.bitmap
         if (b === live) return b
         gpuUsed += b
-        val gen = b.generationId
-        gpu[b]?.let { (g, copy) -> if (g == gen) return copy }
-        val copy = b.copy(Bitmap.Config.HARDWARE, false) ?: return b
-        gpu[b] = gen to copy
-        return copy
+        gpu[b]?.let { (g, copy) -> if (g == b.generationId) return copy }
+        // The copy is made after this frame: made during onDraw, it left the whole window black in release builds.
+        if (gpuStale.add(b)) {
+            removeCallbacks(makeGpuCopies)
+            post(makeGpuCopies)
+        }
+        return b
+    }
+
+    private val gpuStale = LinkedHashSet<Bitmap>()
+    private val makeGpuCopies = Runnable {
+        for (b in gpuStale) if (!b.isRecycled) b.copy(Bitmap.Config.HARDWARE, false)?.let { gpu[b] = b.generationId to it }
+        gpuStale.clear()
+        invalidate()
     }
 
     // White under black, visible on any background at any zoom.
