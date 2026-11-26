@@ -111,7 +111,7 @@ private fun rle(plane: ByteArray, w: Int, h: Int): Pair<ByteArray, ByteArray> {
 }
 
 // Photoshop file, 8 bit RGB, RLE compressed like Photoshop's own files. Every layer covers the whole canvas; masks
-// are applied to the pixels, adjustment layers are left out. The paper becomes the bottom layer "Papier".
+// are applied to the pixels, adjustment layers and groups are left out. The paper becomes the bottom layer "Papier".
 // All channels are compressed in memory first, because the layer records before them need their sizes.
 fun writePsd(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
     val w = p.w
@@ -119,7 +119,11 @@ fun writePsd(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
     val n = w * h
     val layers = listOf(PsdLayer("Papier", null, p.paper, 1f, BlendMode.SRC_OVER, false, true, false)) +
         p.layers.mapNotNull { l ->
-            shownPixels(l)?.let { PsdLayer(l.name, it, 0, l.opacity, l.blend, l.clip, l.visible, l.lockAlpha) }
+            // Groups are left out: a group's visibility and opacity go into its layers, its blend mode is lost.
+            val g = l.group
+            shownPixels(l)?.let {
+                PsdLayer(l.name, it, 0, l.opacity * (g?.opacity ?: 1f), l.blend, l.clip, l.visible && g?.visible != false, l.lockAlpha)
+            }
         }
     fun pascal(s: String): ByteArray {
         val b = s.take(255).map { c -> if (c.code in 32..255) c.code.toByte() else '?'.code.toByte() }.toByteArray()

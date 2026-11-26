@@ -15,9 +15,14 @@ import java.util.zip.ZipOutputStream
 private const val MAX_SIDE = 8192
 
 // .yfpaint file = zip with project.json plus one PNG per layer (layer0.png = bottom).
+// A layer that carries its PNG (Layer.png, from snapshot(forSave = true)) is written as it is; every other one is
+// encoded and handed to encoded.
 // ponytail: pixels only, the undo history is not saved.
-fun writeProject(out: OutputStream, p: PaintView.Project) {
+fun writeProject(out: OutputStream, p: PaintView.Project, encoded: (PaintView.Layer, ByteArray) -> Unit = { _, _ -> }) {
+    fun png(l: PaintView.Layer): ByteArray = l.png
+        ?: java.io.ByteArrayOutputStream().also { l.bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray().also { encoded(l, it) }
     val layers = JSONArray()
+    val groups = p.layers.mapNotNull { it.group }.distinct()
     ZipOutputStream(out).use { zip ->
         p.layers.forEachIndexed { i, l ->
             val o = JSONObject()
@@ -31,13 +36,14 @@ fun writeProject(out: OutputStream, p: PaintView.Project) {
             l.adjust?.let { a ->
                 o.put("adjust", a.kind.name).put("adjustParams", JSONArray(a.params.map { it.toDouble() }))
             }
+            l.group?.let { o.put("group", groups.indexOf(it)) }
             layers.put(o)
             zip.putNextEntry(ZipEntry("layer$i.png"))
-            l.bitmap.compress(Bitmap.CompressFormat.PNG, 100, zip)
+            zip.write(png(l))
             zip.closeEntry()
             l.mask?.let {
                 zip.putNextEntry(ZipEntry("mask$i.png"))
-                it.bitmap.compress(Bitmap.CompressFormat.PNG, 100, zip)
+                zip.write(png(it))
                 zip.closeEntry()
             }
         }
@@ -49,6 +55,14 @@ fun writeProject(out: OutputStream, p: PaintView.Project) {
             .put("layerCount", p.layerCount)
             .put("paper", p.paper)
             .put("layers", layers)
+            .put("groups", JSONArray(groups.map { g ->
+                JSONObject()
+                    .put("name", g.name)
+                    .put("visible", g.visible)
+                    .put("opacity", g.opacity.toDouble())
+                    .put("blend", g.blend.name)
+                    .put("collapsed", g.collapsed)
+            }))
         p.guide?.let { g -> json.put("guide", JSONObject().put("type", g.type.name).put("points", JSONArray(g.pts.map { it.toDouble() }))) }
         p.ruler?.let { r -> json.put("ruler", JSONObject().put("x", r.x.toDouble()).put("y", r.y.toDouble()).put("deg", r.deg.toDouble())) }
         zip.putNextEntry(ZipEntry("project.json"))
@@ -78,6 +92,17 @@ fun readProject(input: InputStream): PaintView.Project {
         val pixels = base.copy(Bitmap.Config.ARGB_8888, true).apply { setHasAlpha(true) }
         return PaintView.Layer(name, pixels, base)
     }
+    // Optional (files from before groups have none).
+    val groupArr = json.optJSONArray("groups") ?: JSONArray()
+    val groups = (0 until groupArr.length()).map { k ->
+        val o = groupArr.getJSONObject(k)
+        PaintView.Group(o.getString("name")).apply {
+            visible = o.optBoolean("visible", true)
+            opacity = o.optDouble("opacity", 1.0).toFloat().coerceIn(0f, 1f)
+            blend = BlendMode.valueOf(o.optString("blend", "SRC_OVER"))
+            collapsed = o.optBoolean("collapsed")
+        }
+    }
     val layers = (0 until arr.length()).map { i ->
         val o = arr.getJSONObject(i)
         layer(o.getString("name"), "layer$i.png").apply {
@@ -88,6 +113,7 @@ fun readProject(input: InputStream): PaintView.Project {
             lockAlpha = o.optBoolean("lockAlpha")
             clip = o.optBoolean("clip")
             if (o.optBoolean("mask")) mask = layer("Maske", "mask$i.png")
+            group = groups.getOrNull(o.optInt("group", -1))
             if (o.has("adjust")) {
                 val kind = FilterKind.valueOf(o.getString("adjust"))
                 require(kind.matrix) { "Einstellungsebene ${kind.name} gibt es nicht" }
@@ -99,6 +125,13 @@ fun readProject(input: InputStream): PaintView.Project {
                 })
             }
         }
+    }
+    // A group's layers must lie together: a layer that comes after its group ended is left outside it.
+    val ended = HashSet<PaintView.Group>()
+    layers.forEachIndexed { i, l ->
+        val prev = layers.getOrNull(i - 1)?.group
+        if (prev != null && prev !== l.group) ended += prev
+        if (l.group in ended) l.group = null
     }
     val paper = json.optInt("paper", Color.WHITE) or 0xFF000000.toInt()
     // A broken guide or ruler is dropped; the picture still opens.
