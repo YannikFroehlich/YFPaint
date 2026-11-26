@@ -1634,12 +1634,13 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
-    // Layers top to bottom. Tap = select, eye = show/hide, ⋯ or long press = options.
-    // Every layer keeps its row (layerRows), so the list's layout transition animates rows that come and go, and
-    // rows that move: they are put in order with bringChildToFront, which the transition sees as a layout change
+    // Layers top to bottom, a group's row above its layers (left out while the group is folded). Tap = select (on a
+    // group: fold in or out), eye = show/hide, ⋯ or long press = options.
+    // Every layer and group keeps its row (layerRows), so the list's layout transition animates rows that come and go,
+    // and rows that move: they are put in order with bringChildToFront, which the transition sees as a layout change
     // (CHANGING, the rows slide) instead of a removal and an addition.
     // ponytail: refills all rows and thumbnails on every change while open; refill only changed rows if many layers lag.
-    private val layerRows = HashMap<PaintView.Layer, LinearLayout>()
+    private val layerRows = HashMap<Any, LinearLayout>() // key: a Layer or a Group
 
     private fun refreshLayers() {
         if (!::layerPanel.isInitialized || !layersOpen || paintView.docW == 0) return
@@ -1656,35 +1657,100 @@ class MainActivity : Activity() {
             })
         }
         val layers = paintView.layers
-        layerRows.keys.filter { it !in layers }.forEach { layerList.removeView(layerRows.remove(it)) }
-        val rows = layers.indices.reversed().mapIndexed { k, i ->
-            layerRows.getOrPut(layers[i]) {
+        val keys = ArrayList<Any>()
+        for (i in layers.indices.reversed()) {
+            val g = layers[i].group
+            if (g != null && layers.getOrNull(i + 1)?.group !== g) keys += g
+            if (g == null || !g.collapsed) keys += layers[i]
+        }
+        layerRows.keys.filter { it !in keys }.forEach { layerList.removeView(layerRows.remove(it)) }
+        val rows = keys.mapIndexed { k, key ->
+            layerRows.getOrPut(key) {
                 LinearLayout(this).also { layerList.addView(it, minOf(k + 1, layerList.childCount)) }
-            }.also { fillLayerRow(it, i) }
+            }.also { if (key is PaintView.Group) fillGroupRow(it, key) else fillLayerRow(it, layers.indexOf(key)) }
         }
         if ((1 until layerList.childCount).map { layerList.getChildAt(it) } != rows) rows.forEach { layerList.bringChildToFront(it) }
         layerList.layoutTransition = transition
     }
 
-    private fun fillLayerRow(row: LinearLayout, i: Int) {
-        val l = paintView.layers[i]
-        val tw = (48 * dp).toInt()
-        val th = (tw * paintView.docH / paintView.docW).coerceIn(1, 2 * tw)
+    // Empties a row for filling. It is raised while active; a change fades (tag = whether it was active).
+    // indent: a layer in a group sits further in.
+    private fun rowBase(row: LinearLayout, active: Boolean, indent: Boolean) {
         row.removeAllViews()
         val bg = row.background as? GradientDrawable ?: rounded(Color.TRANSPARENT, 10f).also {
             row.background = it
             row.gravity = Gravity.CENTER_VERTICAL
-            row.setPadding((6 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt())
             row.foreground = highlight(10f)
         }
-        // The active layer's row is raised; a change fades (tag = whether it was active).
-        val active = i == paintView.active
+        row.setPadding(((if (indent) 22 else 6) * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt())
         if (row.tag != active) {
             val clear = RAISED and 0xFFFFFF
             if (row.tag == null) bg.setColor(if (active) RAISED else clear)
             else Motion.fadeColor(if (active) clear else RAISED, if (active) RAISED else clear) { bg.setColor(it) }
             row.tag = active
         }
+    }
+
+    // Name, details, eye and ⋯ at the end of a layer's or group's row.
+    private fun rowEnd(row: LinearLayout, name: String, details: String, visible: Boolean, toggle: () -> Unit, menu: (View) -> Unit) {
+        row.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((10 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+            addView(uiText(name, 13f, if (visible) TEXT else MUTED, medium = true).apply {
+                setSingleLine()
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            addView(uiText(details, 11f, MUTED).apply {
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            })
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        row.addView(iconButton(
+            if (visible) R.drawable.ic_eye else R.drawable.ic_eye_off,
+            (if (visible) "Ausblenden: " else "Einblenden: ") + name,
+            36,
+        ) {
+            paintView.commitSelection()
+            toggle()
+            paintView.invalidate()
+            paintView.onEdit()
+        }.apply { if (!visible) imageTintList = ColorStateList.valueOf(MUTED) })
+        row.addView(iconButton(R.drawable.ic_more, "Optionen für $name", 36) { menu(it) }.apply {
+            imageTintList = ColorStateList.valueOf(MUTED)
+        })
+    }
+
+    // A group's row: tap folds its layers in and out. While folded, it is raised when the active layer is inside.
+    private fun fillGroupRow(row: LinearLayout, g: PaintView.Group) {
+        val pv = paintView
+        val n = pv.layers.count { it.group === g }
+        rowBase(row, g.collapsed && pv.layers.getOrNull(pv.active)?.group === g, indent = false)
+        row.setOnClickListener { g.collapsed = !g.collapsed; pv.onEdit() }
+        row.setOnLongClickListener { groupMenu(it, g); true }
+        // Chevron and folder together are as wide as a layer's thumbnail.
+        row.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_chevron_down)
+            imageTintList = ColorStateList.valueOf(MUTED)
+            rotation = if (g.collapsed) -90f else 0f
+        }, LinearLayout.LayoutParams((20 * dp).toInt(), (20 * dp).toInt()))
+        row.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_folder)
+            imageTintList = ColorStateList.valueOf(if (g.visible) TEXT else MUTED)
+            scaleType = ImageView.ScaleType.CENTER
+        }, LinearLayout.LayoutParams((28 * dp).toInt(), (36 * dp).toInt()))
+        val details = listOfNotNull(
+            if (n == 1) "1 Ebene" else "$n Ebenen",
+            "${(g.opacity * 100).roundToInt()} %",
+            blendName(g.blend).takeIf { g.blend != BlendMode.SRC_OVER },
+        ).joinToString(" · ")
+        rowEnd(row, g.name, details, g.visible, { g.visible = !g.visible }) { groupMenu(it, g) }
+    }
+
+    private fun fillLayerRow(row: LinearLayout, i: Int) {
+        val l = paintView.layers[i]
+        val tw = (48 * dp).toInt()
+        val th = (tw * paintView.docH / paintView.docW).coerceIn(1, 2 * tw)
+        rowBase(row, i == paintView.active, l.group != null)
         row.setOnClickListener { paintView.active = i; paintView.onChange() }
         row.setOnLongClickListener { layerMenu(it, i); true }
         // Clipped layers are indented under their base with an arrow, like in other painting apps.
@@ -1695,7 +1761,7 @@ class MainActivity : Activity() {
             scaleY = 0.7f
         }, LinearLayout.LayoutParams((20 * dp).toInt(), (20 * dp).toInt()).apply { marginEnd = (4 * dp).toInt() })
         row.addView(ImageView(this).apply {
-            setImageBitmap(Bitmap.createScaledBitmap(l.bitmap, tw, th, true))
+            setImageBitmap(Bitmap.createScaledBitmap(paintView.small(l.bitmap), tw, th, true))
             background = rounded(paintView.paper, 5f, BORDER)
             clipToOutline = true
             alpha = if (l.visible) 1f else 0.4f
@@ -1708,31 +1774,7 @@ class MainActivity : Activity() {
             l.mask?.let { if (paintView.editMask && i == paintView.active) "Maske (wird bearbeitet)" else "Maske" },
             l.adjust?.let { "Einstellung: ${it.kind.label}" },
         ).joinToString(" · ")
-        row.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding((10 * dp).toInt(), 0, (4 * dp).toInt(), 0)
-            addView(uiText(l.name, 13f, if (l.visible) TEXT else MUTED, medium = true).apply {
-                setSingleLine()
-                ellipsize = TextUtils.TruncateAt.END
-            })
-            addView(uiText(details, 11f, MUTED).apply {
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-            })
-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        row.addView(iconButton(
-            if (l.visible) R.drawable.ic_eye else R.drawable.ic_eye_off,
-            (if (l.visible) "Ausblenden: " else "Einblenden: ") + l.name,
-            36,
-        ) {
-            paintView.commitSelection()
-            l.visible = !l.visible
-            paintView.invalidate()
-            paintView.onEdit()
-        }.apply { if (!l.visible) imageTintList = ColorStateList.valueOf(MUTED) })
-        row.addView(iconButton(R.drawable.ic_more, "Optionen für ${l.name}", 36) { layerMenu(it, i) }.apply {
-            imageTintList = ColorStateList.valueOf(MUTED)
-        })
+        rowEnd(row, l.name, details, l.visible, { l.visible = !l.visible }) { layerMenu(it, i) }
     }
 
     // Options for layer i as a grid (gridMenu); it becomes the active layer first, since the PaintView actions work
@@ -1744,36 +1786,18 @@ class MainActivity : Activity() {
         val last = pv.layers.lastIndex
         gridMenu(anchor, listOfNotNull(
             "Ebene" to listOfNotNull(
-                Tile("Umbenennen", R.drawable.ic_pencil) { rename(l) },
+                Tile("Umbenennen", R.drawable.ic_pencil) { rename("Ebene umbenennen", l.name) { l.name = it } },
                 Tile("Duplizieren", R.drawable.ic_copy) { pv.duplicateLayer() },
-                Tile("Nach oben", R.drawable.ic_arrow_up) { pv.moveLayer(1) }.takeIf { i < last },
-                Tile("Nach unten", R.drawable.ic_arrow_down) { pv.moveLayer(-1) }.takeIf { i > 0 },
-                Tile("Mit unterer vereinen", R.drawable.ic_merge) { pv.mergeDown() }.takeIf { i > 0 },
+                // At a group's edge, up/down first takes the layer out of the group.
+                Tile("Nach oben", R.drawable.ic_arrow_up) { pv.moveLayer(1) }.takeIf { i < last || l.group != null },
+                Tile("Nach unten", R.drawable.ic_arrow_down) { pv.moveLayer(-1) }.takeIf { i > 0 || l.group != null },
+                Tile("Mit unterer vereinen", R.drawable.ic_merge) { pv.mergeDown() }.takeIf { i > 0 && pv.layers[i - 1].group === l.group },
+                if (l.group == null) Tile("Neue Gruppe", R.drawable.ic_folder) { pv.groupLayer() }
+                else Tile("Aus Gruppe lösen", R.drawable.ic_folder) { pv.leaveGroup() },
                 Tile("Leeren", R.drawable.ic_eraser) { pv.clear() },
                 Tile("Löschen", R.drawable.ic_trash, danger = true) { pv.deleteLayer() }.takeIf { last > 0 },
             ),
-            "Darstellung" to listOf(
-                // No-break space: the "%" stays with its number when the label wraps.
-                Tile("Deckkraft ${(l.opacity * 100).roundToInt()}${Typography.nbsp}%", R.drawable.ic_opacity) {
-                    val slider = SeekBar(this).apply {
-                        setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
-                        max = 100
-                        progress = (l.opacity * 100).roundToInt()
-                        onChange { l.opacity = it / 100f; pv.invalidate(); pv.onEdit() }
-                    }
-                    AlertDialog.Builder(this).setTitle("Deckkraft ${l.name}").setView(slider).setPositiveButton("OK", null).show()
-                },
-                Tile("Modus: ${blendName(l.blend)}", R.drawable.ic_blend) {
-                    gridMenu(anchor, listOf("Modus" to BLENDS.map { (name, mode) ->
-                        // Soft hyphen: the automatic one splits "Ineinanderko-pieren".
-                        val label = name.replace("Ineinanderkopieren", "Ineinander${Char(0xAD)}kopieren")
-                        Tile(label, picture = blendSample(mode), selected = l.blend == mode) {
-                            l.blend = mode
-                            pv.invalidate()
-                            pv.onEdit()
-                        }
-                    }))
-                },
+            "Darstellung" to lookTiles(anchor, l.name, l.opacity, l.blend, { l.opacity = it }, { l.blend = it }) + listOf(
                 Tile("Transparenz sperren", R.drawable.ic_lock, selected = l.lockAlpha) { l.lockAlpha = !l.lockAlpha; pv.onEdit() },
                 Tile("Schnittmaske", R.drawable.ic_clip, selected = l.clip) { l.clip = !l.clip; pv.invalidate(); pv.onEdit() },
             ),
@@ -1803,17 +1827,64 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun rename(l: PaintView.Layer) {
+    // Options for a group, like layerMenu.
+    private fun groupMenu(anchor: View, g: PaintView.Group) {
+        val pv = paintView
+        val r = pv.layers.indexOfFirst { it.group === g }..pv.layers.indexOfLast { it.group === g }
+        gridMenu(anchor, listOf(
+            "Gruppe" to listOfNotNull(
+                Tile("Umbenennen", R.drawable.ic_pencil) { rename("Gruppe umbenennen", g.name) { g.name = it } },
+                Tile("Nach oben", R.drawable.ic_arrow_up) { pv.moveGroup(g, 1) }.takeIf { r.last < pv.layers.lastIndex },
+                Tile("Nach unten", R.drawable.ic_arrow_down) { pv.moveGroup(g, -1) }.takeIf { r.first > 0 },
+                Tile("Zu einer Ebene vereinen", R.drawable.ic_merge) { pv.mergeGroup(g) },
+                Tile("Auflösen", R.drawable.ic_layers) { pv.ungroup(g) },
+                Tile("Löschen", R.drawable.ic_trash, danger = true) { pv.deleteGroup(g) }
+                    .takeIf { r.first > 0 || r.last < pv.layers.lastIndex },
+            ),
+            "Darstellung" to lookTiles(anchor, g.name, g.opacity, g.blend, { g.opacity = it }, { g.blend = it }),
+        ))
+    }
+
+    // Opacity and blend mode tiles of a layer or group.
+    private fun lookTiles(
+        anchor: View, name: String, opacity: Float, blend: BlendMode, setOpacity: (Float) -> Unit, setBlend: (BlendMode) -> Unit,
+    ): List<Tile> {
+        val pv = paintView
+        return listOf(
+            // No-break space: the "%" stays with its number when the label wraps.
+            Tile("Deckkraft ${(opacity * 100).roundToInt()}${Typography.nbsp}%", R.drawable.ic_opacity) {
+                val slider = SeekBar(this).apply {
+                    setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
+                    max = 100
+                    progress = (opacity * 100).roundToInt()
+                    onChange { setOpacity(it / 100f); pv.invalidate(); pv.onEdit() }
+                }
+                AlertDialog.Builder(this).setTitle("Deckkraft $name").setView(slider).setPositiveButton("OK", null).show()
+            },
+            Tile("Modus: ${blendName(blend)}", R.drawable.ic_blend) {
+                gridMenu(anchor, listOf("Modus" to BLENDS.map { (label, mode) ->
+                    // Soft hyphen: the automatic one splits "Ineinanderko-pieren".
+                    Tile(label.replace("Ineinanderkopieren", "Ineinander${Char(0xAD)}kopieren"), picture = blendSample(mode), selected = blend == mode) {
+                        setBlend(mode)
+                        pv.invalidate()
+                        pv.onEdit()
+                    }
+                }))
+            },
+        )
+    }
+
+    private fun rename(title: String, name: String, set: (String) -> Unit) {
         val input = EditText(this).apply {
-            setText(l.name)
+            setText(name)
             setSingleLine()
             selectAll()
         }
         AlertDialog.Builder(this)
-            .setTitle("Ebene umbenennen")
+            .setTitle(title)
             .setView(padded(input))
             .setPositiveButton("OK") { _, _ ->
-                input.text.toString().trim().takeIf { it.isNotEmpty() }?.let { l.name = it; paintView.onEdit() }
+                input.text.toString().trim().takeIf { it.isNotEmpty() }?.let { set(it); paintView.onEdit() }
             }
             .setNegativeButton("Abbrechen", null)
             .show()
@@ -3019,7 +3090,7 @@ class MainActivity : Activity() {
     // last version becomes a version. versionName: a save point the user asked for; it is always made and kept.
     private fun saveAutosave(leaving: Boolean = false, versionName: String? = null) {
         if (!restored || paintView.layers.isEmpty()) return
-        val project = paintView.snapshot()
+        val project = paintView.snapshot(forSave = true)
         val thumb = paintView.preview(THUMB_SIDE)
         val id = currentId
         val now = System.currentTimeMillis()
@@ -3032,7 +3103,14 @@ class MainActivity : Activity() {
             try {
                 // Temp file + rename: a kill mid-write never destroys the last good save.
                 val tmp = File(picturesDir, "$id.tmp")
-                tmp.outputStream().use { writeProject(it, project) }
+                tmp.outputStream().use {
+                    // Encoded layers are kept, so the next save only encodes what changed after this one.
+                    writeProject(it, project) { l, png ->
+                        val b = l.source ?: return@writeProject
+                        val gen = l.sourceGen
+                        paintView.post { paintView.rememberPng(b, gen, png) }
+                    }
+                }
                 tmp.renameTo(pictureFile(id))
                 thumbFile(id).outputStream().use { thumb.compress(Bitmap.CompressFormat.PNG, 100, it) }
                 if (version) addVersion(id, now, versionName)

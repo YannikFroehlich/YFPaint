@@ -35,6 +35,8 @@ private const val VELOCITY_SMOOTHING = 0.2f
 private const val VELOCITY_FULL = 4f
 private const val MIN_ZOOM = 0.1f
 private const val MAX_ZOOM = 16f
+// Longest side of the small layer copies for previews; the timelapse frames (FRAME_SIDE) are this big.
+private const val SMALL_SIDE = 1280
 // Pinching past the zoom limits gets harder (the scale step is raised to this power) and stops at half MIN_ZOOM or
 // twice MAX_ZOOM; on release the view springs back inside.
 private const val ZOOM_RUBBER = 0.25f
@@ -96,6 +98,14 @@ class PaintView(context: Context) : View(context) {
         var mask: Layer? = null
         // Adjustment layer: has no pixels of its own, applies a color filter to everything below it.
         var adjust: Adjust? = null
+        // The group this layer is in. Which layers are in which group is part of the layer list's state:
+        // Structure ops record it, so only restructure() changes it for layers in the list.
+        var group: Group? = null
+        // Only on copies made by snapshot(forSave = true): the live bitmap and its generationId when copied, and
+        // its PNG if it had not changed since the last save (then bitmap is the live one and must not be read).
+        var source: Bitmap? = null
+        var sourceGen = 0
+        var png: ByteArray? = null
         // (number of this layer's ops drawn, pixels after them)
         val checkpoints = ArrayList<Pair<Int, Bitmap>>()
 
@@ -106,6 +116,24 @@ class PaintView(context: Context) : View(context) {
             lockAlpha = from.lockAlpha
             clip = from.clip
             adjust = from.adjust
+            group = from.group
+        }
+    }
+
+    // Layer group: its layers lie next to each other in the list and share this object. It exists as long as it
+    // has layers. Like layer settings, its own settings are plain fields, not in the history.
+    // ponytail: one level, no groups in groups; nest (a parent per group) if deep layer trees are needed.
+    class Group(var name: String) {
+        var visible = true
+        var opacity = 1f
+        var blend = BlendMode.SRC_OVER
+        var collapsed = false // in the layer panel
+
+        fun copy() = Group(name).also {
+            it.visible = visible
+            it.opacity = opacity
+            it.blend = blend
+            it.collapsed = collapsed
         }
     }
 
@@ -154,7 +182,11 @@ class PaintView(context: Context) : View(context) {
         val points = ArrayList<PointF>()
     }
     // Layer list changes (add, delete, duplicate, merge, reorder, paste). Draws nothing; undo puts the old list back.
-    class Structure(layer: Layer, val before: List<Layer>, val after: List<Layer>, val activeBefore: Int, val activeAfter: Int) : Op(layer)
+    // groupsBefore/After: each layer's group, in list order.
+    class Structure(
+        layer: Layer, val before: List<Layer>, val after: List<Layer>, val activeBefore: Int, val activeAfter: Int,
+        val groupsBefore: List<Group?>, val groupsAfter: List<Group?>,
+    ) : Op(layer)
     // Selection change (new area, all, none, invert, soft edge). Draws nothing; undo puts the old mask back.
     // Masks are never changed in place, so keeping both references is enough.
     // ponytail: each step keeps its document-size mask alive (~5 MB at screen size); crop to bounds if memory gets tight.
@@ -524,7 +556,12 @@ class PaintView(context: Context) : View(context) {
         canvas.concat(docToScreen)
         canvas.save()
         canvas.clipRect(docRect)
+        hwFrame = canvas.isHardwareAccelerated
         composite(canvas, live = true)
+        hwFrame = false
+        // Copies of layers that were not drawn (hidden, deleted, undone) go; the GC frees them.
+        gpu.keys.retainAll(gpuUsed)
+        gpuUsed.clear()
         val zoom = docToScreen.mapRadius(1f)
         // Selection: a blue tint over what is selected.
         selMask?.takeIf { mode != Mode.TRANSFORM }?.let {
@@ -724,7 +761,7 @@ class PaintView(context: Context) : View(context) {
                             return true
                         }
                         val erase = eraser || (sideButton && penButton == PenButton.ERASE) || tool == MotionEvent.TOOL_TYPE_ERASER
-                        val layer = layers[active].also { it.visible = true }
+                        val layer = layers[active].also { it.visible = true; it.group?.visible = true }
                         // Editing the mask: everything below paints on the mask layer instead.
                         val l = if (editMask) layer.mask ?: layer else layer
                         startX = pt[0]
@@ -1219,7 +1256,7 @@ class PaintView(context: Context) : View(context) {
         val full = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
         Canvas(full).drawBitmap(b, r.left.toFloat(), r.top.toFloat(), null)
         val l = Layer("Eingefügt ${++layerCount}", full, full.copy(Bitmap.Config.ARGB_8888, false))
-        restructure(layers.toMutableList().apply { add(active + 1, l) }, active + 1)
+        insertAbove(l)
     }
 
     // --- Image ---
@@ -1262,7 +1299,7 @@ class PaintView(context: Context) : View(context) {
     fun addAdjustment(kind: FilterKind, params: FloatArray) {
         commitSelection()
         val l = Layer(kind.label, Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)).apply { adjust = Adjust(kind, params.copyOf()) }
-        restructure(layers.toMutableList().apply { add(active + 1, l) }, active + 1)
+        insertAbove(l)
     }
 
     // Mask and adjustment changes replace the layer with a new one (a Structure op), so undo puts the old one back.
@@ -1351,7 +1388,7 @@ class PaintView(context: Context) : View(context) {
         val full = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
         Canvas(full).drawBitmap(b, x, y, bitmapPaint)
         editMask = false
-        restructure(layers.toMutableList().apply { add(active + 1, Layer(name, full, full.copy(Bitmap.Config.ARGB_8888, false))) }, active + 1)
+        insertAbove(Layer(name, full, full.copy(Bitmap.Config.ARGB_8888, false)))
         startTransform(TransformKind.FREE, whole = true)
     }
 
@@ -1461,7 +1498,7 @@ class PaintView(context: Context) : View(context) {
             invalidate()
             return
         }
-        restructure(layers.toMutableList().apply { add(active + 1, l) }, active + 1)
+        insertAbove(l)
     }
 
     fun deleteLayer() {
@@ -1475,14 +1512,21 @@ class PaintView(context: Context) : View(context) {
         val copy = Layer("${l.name} Kopie", l.bitmap.copy(Bitmap.Config.ARGB_8888, true), l.bitmap.copy(Bitmap.Config.ARGB_8888, false))
             .copyProps(l)
         l.mask?.let { copy.mask = Layer(it.name, it.bitmap.copy(Bitmap.Config.ARGB_8888, true), it.bitmap.copy(Bitmap.Config.ARGB_8888, false)) }
-        restructure(layers.toMutableList().apply { add(active + 1, copy) }, active + 1)
+        insertAbove(copy)
     }
 
-    // dir = +1 up, -1 down
+    // dir = +1 up, -1 down. At a group's edge the layer first leaves the group, next to a group it first joins it,
+    // without changing place; so a group's layers always stay together.
     fun moveLayer(dir: Int) {
-        val to = active + dir
-        if (to !in layers.indices) return
-        restructure(layers.toMutableList().apply { add(to, removeAt(active)) }, to)
+        val l = layers[active]
+        val g = l.group
+        val next = layers.getOrNull(active + dir)
+        when {
+            g != null && next?.group !== g -> regroup(l, null)
+            next == null -> {}
+            g == null && next.group != null -> regroup(l, next.group)
+            else -> restructure(layers.toMutableList().apply { add(active + dir, removeAt(active)) }, active + dir)
+        }
     }
 
     // The active layer is drawn into the one below, as it looks now. The result keeps the lower layer's name and settings.
@@ -1492,6 +1536,7 @@ class PaintView(context: Context) : View(context) {
         val upper = layers[active]
         val lower = layers[active - 1]
         if (lower.adjust != null) return // nothing to merge into
+        if (lower.group !== upper.group) return // only within one group (or outside groups)
         val ua = upper.adjust
         // An adjustment merged down is applied to the pixels below.
         val merged = if (ua != null && upper.visible) Filters.apply(lower.bitmap, ua.kind, ua.params) else lower.bitmap.copy(Bitmap.Config.ARGB_8888, true)
@@ -1515,20 +1560,86 @@ class PaintView(context: Context) : View(context) {
         restructure(layers.toMutableList().apply { set(active - 1, l); removeAt(active) }, active - 1)
     }
 
-    private fun restructure(after: List<Layer>, activeAfter: Int) {
+    // groups: each layer's group after the change (default: as the layers have it now; a new layer's is set before).
+    private fun restructure(after: List<Layer>, activeAfter: Int, groups: List<Group?> = after.map { it.group }) {
         commitSelection()
-        val op = Structure(layers[active], layers.toList(), after, active, activeAfter)
+        val op = Structure(layers[active], layers.toList(), after, active, activeAfter, layers.map { it.group }, groups)
         history.add(op)
         redoStack.clear()
-        setLayers(op.after, activeAfter)
+        setLayers(op.after, activeAfter, groups)
         onEdit()
     }
 
-    private fun setLayers(list: List<Layer>, a: Int) {
+    private fun setLayers(list: List<Layer>, a: Int, groups: List<Group?>) {
         layers.clear()
         layers.addAll(list)
+        list.forEachIndexed { i, l -> l.group = groups[i] }
         active = a
         invalidate()
+    }
+
+    // A new layer goes right above the active one, into the active one's group.
+    private fun insertAbove(l: Layer) {
+        l.group = layers[active].group
+        restructure(layers.toMutableList().apply { add(active + 1, l) }, active + 1)
+    }
+
+    // --- Groups ---
+
+    private fun regroup(l: Layer, g: Group?) = restructure(layers.toList(), active, layers.map { if (it === l) g else it.group })
+
+    private fun members(g: Group) = layers.indexOfFirst { it.group === g }..layers.indexOfLast { it.group === g }
+
+    // The active layer in a new group of its own; more layers join it with "up"/"down" or are added into it.
+    fun groupLayer() {
+        val l = layers[active]
+        if (l.group != null) return
+        val n = layers.mapNotNull { it.group }.distinct().size
+        regroup(l, Group("Gruppe ${n + 1}"))
+    }
+
+    // The active layer out of its group, placed right above it.
+    fun leaveGroup() {
+        val l = layers[active]
+        val g = l.group ?: return
+        val top = members(g).last
+        val list = layers.toMutableList().apply { removeAt(active); add(top, l) }
+        restructure(list, top, list.map { if (it === l) null else it.group })
+    }
+
+    // The group's layers stay where they are, without a group.
+    fun ungroup(g: Group) = restructure(layers.toList(), active, layers.map { if (it.group === g) null else it.group })
+
+    // The whole group past the layer (or group) above (dir = +1) or below (-1).
+    fun moveGroup(g: Group, dir: Int) {
+        val r = members(g)
+        val n = layers.getOrNull(if (dir > 0) r.last + 1 else r.first - 1) ?: return
+        val other = n.group?.let { members(it) } ?: layers.indexOf(n).let { it..it }
+        val (lo, hi) = if (dir > 0) r to other else other to r
+        val list = layers.subList(0, lo.first) + layers.slice(hi) + layers.slice(lo) + layers.subList(hi.last + 1, layers.size)
+        restructure(list, list.indexOf(layers[active]))
+    }
+
+    fun deleteGroup(g: Group) {
+        val r = members(g)
+        if (r.first == 0 && r.last == layers.lastIndex) return // a picture keeps at least one layer
+        val list = layers.filter { it.group !== g }
+        restructure(list, (r.first - 1).coerceIn(0, list.lastIndex))
+    }
+
+    // The group as it looks now, as one layer with the group's name, opacity, blend mode and visibility.
+    fun mergeGroup(g: Group) {
+        commitSelection()
+        val r = members(g)
+        val b = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
+        drawLayers(Canvas(b), layers.slice(r), live = false, g)
+        val l = Layer(g.name, b, b.copy(Bitmap.Config.ARGB_8888, false)).apply {
+            visible = g.visible
+            opacity = g.opacity
+            blend = g.blend
+        }
+        val list = layers.toMutableList().apply { subList(r.first, r.last + 1).clear(); add(r.first, l) }
+        restructure(list, r.first)
     }
 
     fun toggleVisible() {
@@ -1575,14 +1686,14 @@ class PaintView(context: Context) : View(context) {
     // What undo and redo change besides layer pixels: the layer list and the selection (a transform moved the
     // selection along). Returns whether the op's layer needs its pixels rebuilt or redrawn.
     private fun undoState(op: Op): Boolean = when (op) {
-        is Structure -> { setLayers(op.before, op.activeBefore); false }
+        is Structure -> { setLayers(op.before, op.activeBefore, op.groupsBefore); false }
         is Select -> { selMask = op.before; false }
         is Transform -> { op.mask?.let { selMask = it }; true }
         else -> true
     }
 
     private fun redoState(op: Op): Boolean = when (op) {
-        is Structure -> { setLayers(op.after, op.activeAfter); false }
+        is Structure -> { setLayers(op.after, op.activeAfter, op.groupsAfter); false }
         is Select -> { selMask = op.after; false }
         is Transform -> { op.mask?.let { selMask = transformMask(it, op.place) }; true }
         else -> true
@@ -1656,19 +1767,49 @@ class PaintView(context: Context) : View(context) {
         return Bitmap.createBitmap(maxOf(1, (docW * s).toInt()), maxOf(1, (docH * s).toInt()), Bitmap.Config.ARGB_8888).also {
             Canvas(it).apply {
                 scale(s, s)
-                composite(this, live = false)
+                smallFrame = true
+                try {
+                    composite(this, live = false)
+                } finally {
+                    smallFrame = false
+                }
             }
+            // Small copies of layers that are gone (deleted, undone, another picture) go too.
+            val keep = layers.flatMap { l -> listOfNotNull(l.bitmap, l.mask?.bitmap) }.toSet()
+            smalls.keys.retainAll(keep)
         }
     }
 
-    // Copies of all layers, safe to write on a background thread while drawing goes on.
-    fun snapshot(): Project {
+    // PNGs of the layers (and masks) as last autosaved, by live bitmap: (generationId, bytes). UI thread only.
+    private val savedPngs = HashMap<Bitmap, Pair<Int, ByteArray>>()
+
+    fun rememberPng(b: Bitmap, gen: Int, png: ByteArray) {
+        savedPngs[b] = gen to png
+    }
+
+    // Copies of all layers, safe to write on a background thread while drawing goes on. forSave: layers unchanged
+    // since the last autosave are not copied but carry their PNG (Layer.png), so a save copies and encodes only what
+    // changed (copying six screen-size layers took ~65 ms on the UI thread).
+    fun snapshot(forSave: Boolean = false): Project {
         commitSelection()
-        val copies = layers.map { l ->
-            Layer(l.name, l.bitmap.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also { n ->
-                l.mask?.let { n.mask = Layer(it.name, it.bitmap.copy(Bitmap.Config.ARGB_8888, false)) }
+        fun copy(l: Layer): Layer {
+            val b = l.bitmap
+            val gen = b.generationId
+            val png = if (forSave) savedPngs[b]?.takeIf { it.first == gen }?.second else null
+            return Layer(l.name, if (png != null) b else b.copy(Bitmap.Config.ARGB_8888, false)).also {
+                it.source = b
+                it.sourceGen = gen
+                it.png = png
             }
         }
+        val groups = HashMap<Group, Group>() // copies too, the panel changes the live ones
+        val copies = layers.map { l ->
+            copy(l).copyProps(l).also { n ->
+                n.group = l.group?.let { groups.getOrPut(it) { it.copy() } }
+                l.mask?.let { n.mask = copy(it) }
+            }
+        }
+        if (forSave) savedPngs.keys.retainAll(layers.flatMap { l -> listOfNotNull(l.bitmap, l.mask?.bitmap) }.toSet())
         return Project(docW, docH, copies, active, layerCount, paper, guide?.copy(), ruler?.copy())
     }
 
@@ -1704,15 +1845,34 @@ class PaintView(context: Context) : View(context) {
     // live = also the stroke or gradient in progress and floating pixels.
     // Adjustment layers: one offscreen layer per adjustment is opened up front (the topmost outermost), and each
     // is closed where its adjustment layer sits, so its color filter applies to the paper and everything below.
-    private fun composite(canvas: Canvas, live: Boolean) {
-        for (a in layers.filter { it.adjust != null && it.visible }.asReversed()) {
+    // Groups: each is drawn into an offscreen layer with the group's opacity and blend mode, so blend modes,
+    // clipping and adjustments inside a group only reach the group's own layers.
+    private fun composite(canvas: Canvas, live: Boolean) = drawLayers(canvas, layers, live, null)
+
+    // The layers of one level: the whole list (g = null, on the paper) or the layers of group g.
+    private fun drawLayers(canvas: Canvas, list: List<Layer>, live: Boolean, g: Group?) {
+        for (a in list.filter { it.group === g && it.adjust != null && it.visible }.asReversed()) {
             val adj = a.adjust!!
             canvas.saveLayer(docRect, Paint().apply { colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params)) })
         }
-        canvas.drawColor(paper)
+        if (g == null) canvas.drawColor(paper)
         val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: preview
         var base: Layer? = null // bottom layer of the current clipping group
-        for (l in layers) {
+        var skip = 0
+        for ((i, l) in list.withIndex()) {
+            if (i < skip) continue
+            val lg = l.group
+            if (lg != null && lg !== g) {
+                skip = i
+                while (skip < list.size && list[skip].group === lg) skip++
+                if (lg.visible) {
+                    canvas.saveLayer(docRect, Paint().apply { alpha = (lg.opacity * 255).toInt(); blendMode = lg.blend })
+                    drawLayers(canvas, list.subList(i, skip), live, lg)
+                    canvas.restore()
+                }
+                base = null // nothing clips to a group
+                continue
+            }
             if (l.adjust != null) {
                 if (l.visible) canvas.restore()
                 continue
@@ -1726,12 +1886,12 @@ class PaintView(context: Context) : View(context) {
             layerPaint.alpha = (l.opacity * 255).toInt()
             layerPaint.blendMode = l.blend
             if (liveOp == null && fl == null && clipTo == null && m == null) {
-                canvas.drawBitmap(l.bitmap, 0f, 0f, layerPaint)
+                drawPixels(canvas, l.bitmap, layerPaint)
                 continue
             }
             // Offscreen layer: the eraser cuts only into this layer, and opacity/blend apply to the result.
             canvas.saveLayer(docRect, layerPaint)
-            canvas.drawBitmap(l.bitmap, 0f, 0f, bitmapPaint)
+            drawPixels(canvas, l.bitmap, bitmapPaint)
             if (fl != null) {
                 // Hole where the pixels were lifted, then the pixels where they float now.
                 if (fl.mask != null) {
@@ -1749,16 +1909,61 @@ class PaintView(context: Context) : View(context) {
                 if (liveOp != null && liveOp.layer === m) {
                     // Painting on the mask: the mask with the stroke in progress, applied as one.
                     canvas.saveLayer(docRect, maskPaint)
-                    canvas.drawBitmap(m.bitmap, 0f, 0f, bitmapPaint)
+                    drawPixels(canvas, m.bitmap, bitmapPaint)
                     render(canvas, liveOp)
                     canvas.restore()
                 } else {
-                    canvas.drawBitmap(m.bitmap, 0f, 0f, maskPaint)
+                    drawPixels(canvas, m.bitmap, maskPaint)
                 }
             }
-            clipTo?.let { canvas.drawBitmap(it.bitmap, 0f, 0f, maskPaint) }
+            clipTo?.let { drawPixels(canvas, it.bitmap, maskPaint) }
             canvas.restore()
         }
+    }
+
+    // GPU copies of the layer bitmaps for the screen. HWUI uploads a mutable bitmap again in every frame that draws
+    // it (each draw makes a new image of it), so every visible layer cost a full upload per frame (~2.5 ms at screen
+    // size) whenever the view redrew: strokes off the wet path, zoom, pan, hover. A HARDWARE copy stays on the GPU and
+    // is made again only when the layer's pixels changed (generationId). Copies are dropped, not recycled: a frame
+    // still being drawn may use them.
+    private val gpu = HashMap<Bitmap, Pair<Int, Bitmap>>()
+    private val gpuUsed = HashSet<Bitmap>()
+    private var hwFrame = false // composite() is drawing to the screen
+
+    // Small copies of the layers (longest side SMALL_SIDE) for preview() and the panel's thumbnails, made again only
+    // when a layer's pixels changed. preview() composites these instead of the full layers (a timelapse frame of six
+    // layers took ~45 ms on the UI thread after every stroke). Blending scaled layers differs from scaling the blended
+    // picture by less than a thumbnail shows.
+    private val smalls = HashMap<Bitmap, Pair<Int, Bitmap>>()
+    private var smallFrame = false // composite() is drawing a preview
+
+    fun small(b: Bitmap): Bitmap {
+        val gen = b.generationId
+        smalls[b]?.let { (g, s) -> if (g == gen) return s }
+        val k = SMALL_SIDE.toFloat() / maxOf(b.width, b.height)
+        val s = if (k >= 1f) b else Bitmap.createScaledBitmap(b, maxOf(1, (b.width * k).roundToInt()), maxOf(1, (b.height * k).roundToInt()), true)
+        smalls[b] = gen to s
+        return s
+    }
+
+    // A layer's (or mask's) pixels over the whole document, from its GPU copy or small copy where one is used.
+    private fun drawPixels(canvas: Canvas, b: Bitmap, paint: Paint?) {
+        val s = shown(b)
+        if (s.width == b.width && s.height == b.height) canvas.drawBitmap(s, 0f, 0f, paint) else canvas.drawBitmap(s, null, docRect, paint)
+    }
+
+    private fun shown(b: Bitmap): Bitmap {
+        if (smallFrame) return small(b)
+        if (!hwFrame) return b
+        // Smudge and liquify change their layer in every frame: a copy per frame would only cost more.
+        val live = (if (direct != null) current?.layer else liquify?.layer)?.bitmap
+        if (b === live) return b
+        gpuUsed += b
+        val gen = b.generationId
+        gpu[b]?.let { (g, copy) -> if (g == gen) return copy }
+        val copy = b.copy(Bitmap.Config.HARDWARE, false) ?: return b
+        gpu[b] = gen to copy
+        return copy
     }
 
     // White under black, visible on any background at any zoom.
@@ -1821,14 +2026,15 @@ class PaintView(context: Context) : View(context) {
 
     // The wet layer floats above everything, so it is only exact when nothing changes how the stroke looks
     // in the finished picture: no eraser, no layer transparency, no smudge, no symmetry, no filled shape,
-    // no selection, no blend mode, no locked transparency, no clipping, no visible layer above.
+    // no selection, no blend mode, no locked transparency, no clipping, no visible layer above, no group opacity or blend mode.
     // Stroke opacity and grain it applies itself, like drawFinished.
     private fun wetExact(s: Stroke): Boolean {
         val above = layers.subList(layers.indexOf(s.layer) + 1, layers.size)
         return !s.erase && !s.lockAlpha && s.brush.smudge == 0f &&
             s.sym == null && !s.fill && s.mask == null &&
             s.layer.opacity == 1f && !s.layer.clip &&
-            s.layer.blend == BlendMode.SRC_OVER && above.none { it.visible }
+            s.layer.blend == BlendMode.SRC_OVER && above.none { it.visible } &&
+            s.layer.group.let { it == null || (it.opacity == 1f && it.blend == BlendMode.SRC_OVER) }
     }
 
     private fun push(op: Op) {

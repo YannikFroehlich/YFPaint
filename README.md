@@ -16,6 +16,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Strich-Glättung** gegen zittrige Linien, pro Pinsel einstellbar (Pinsel-Editor → Strich → Glättung); die Vorlage „Monoline“ malt gleichmäßig breit und geglättet, für saubere Linien
 - **Symmetrie:** vertikal, horizontal, beides, radial und Kaleidoskop (2 bis 16 Segmente), um die Leinwandmitte, mit Hilfslinien
 - **Ebenen:** beliebig viele, im Ebenen-Panel mit Vorschaubild. Deckkraft, 17 Mischmodi, Sichtbarkeit, Umbenennen, Duplizieren, Nach oben/unten, Mit unterer vereinen, Transparenz sperren, Schnittmaske
+- **Ebenengruppen:** Ebenen in einer Gruppe zusammenfassen, mit eigener Sichtbarkeit, Deckkraft und eigenem Mischmodus; im Panel auf- und zuklappen, als Ganzes verschieben, zu einer Ebene vereinen, auflösen oder löschen. Mischmodi, Schnittmasken und Einstellungsebenen in einer Gruppe wirken nur auf die Ebenen der Gruppe.
 - **Leinwand:** Größe beim neuen Bild wählbar (Bildschirm, Vorlagen bis 4K oder eigene Größe bis 16,7 Megapixel), Papierfarbe frei wählbar
 - **Ansicht:** zoomen (10 % bis 1600 %), verschieben und drehen mit zwei Fingern, waagerecht spiegeln. Über die Zoom-Grenzen hinaus gibt das Bild nur noch zäh nach und federt beim Loslassen zurück; nahe 0°, 90°, 180° und 270° rastet die Drehung ein; beim Loslassen bleibt das Bild sofort stehen. Einpassen und Spiegeln laufen animiert.
 - **Auswahl:** Lasso, Rechteck, Ellipse, Polygon, Zauberstab, Farbbereich; neu, hinzufügen oder abziehen; alles auswählen, umkehren, weiche Kante, aufheben. Malen, Verwischen, Füllen, Verläufe, Verflüssigen und Leeren wirken nur innerhalb der Auswahl.
@@ -36,7 +37,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Text:** mehrzeilig, Größe, fünf Schriften, fett; landet als neue Ebene und lässt sich gleich verschieben, drehen und skalieren
 - **Bilder importieren** aus der Galerie, direkt von der Kamera oder aus einer anderen App über „Teilen“ → YF Paint, als neue Ebene im offenen Bild
 - **Referenzbild:** ein Bild schwebt über der Leinwand, lässt sich verschieben und mit zwei Fingern skalieren (Platz und Größe bleiben erhalten); antippen nimmt die Farbe daraus
-- **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen), Filter, Masken hinzufügen/löschen/anwenden, Einstellungsebenen bearbeiten und die Auswahl (neu, alles, umkehren, weiche Kante, aufheben; Undo eines Transformierens setzt auch die Auswahl zurück). Ebenen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
+- **Undo/Redo** für Striche, Verschieben, „Ebene leeren“ und alle Änderungen an der Ebenen-Liste (neu, löschen, duplizieren, verschieben, zusammenführen, Gruppen bilden, auflösen und ändern, welche Ebenen darin sind), Filter, Masken hinzufügen/löschen/anwenden, Einstellungsebenen bearbeiten und die Auswahl (neu, alles, umkehren, weiche Kante, aufheben; Undo eines Transformierens setzt auch die Auswahl zurück). Ebenen- und Gruppen-Einstellungen (Deckkraft, Modus, Name, Sperre, Schnittmaske, Sichtbarkeit) lassen sich nicht rückgängig machen.
 - **Gesten:** mit zwei Fingern tippen = Undo, mit drei Fingern tippen = Redo; mit drei Fingern hoch/runter ziehen = Pinselgröße, seitwärts = Deckkraft (die Richtung zählt erst, wenn sie klar ist; hebt ein Finger kurz ab, geht es mit dem Wert weiter). Dabei zeigt die Bildmitte einen Abdruck des Pinsels in echter Größe beim aktuellen Zoom: mit seiner Spitze (weich, körnig, Kreide, Spritzer, schmal und schräg bei Kalligraphie), Papierkörnung, Farbe und Deckkraft
 - **Verlauf:** Undo lange drücken öffnet einen Schieberegler durch alle Schritte, mit Namen (z. B. „Bleistift · Ebene 1“). Die Leinwand geht live mit; „Abbrechen“ springt zurück.
 - **Versionen:** Jedes Bild bekommt automatisch eine Version, wenn du es verlässt (anderes Bild, App im Hintergrund), und beim Malen höchstens alle 10 Minuten, aber nur wenn sich etwas geändert hat. Dazu kommen Sicherungspunkte mit Namen. Eine Version lässt sich wiederherstellen (der aktuelle Stand wird vorher selbst zur Version, nichts geht verloren) oder als neues Bild öffnen. Die letzten 20 automatischen Versionen bleiben, benannte bis du sie löschst.
@@ -79,6 +80,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 | Auswahl | Auswahl-Button (Lasso) → Werkzeug antippen (das gerade benutzte nochmals = Auswählen beenden), darunter wie eine neue Auswahl mit der alten verknüpft wird (Neu, Hinzufügen, Abziehen); dann mit dem Stift ziehen (Polygon: Ecken antippen, erste Ecke schließt; Zauberstab und Farbbereich: antippen). Die Auswahl ist blau getönt. Im selben Menü: umkehren, weiche Kante, aufheben, füllen, leeren, transformieren, kopieren, ausschneiden, einfügen. |
 | Transformieren | Auswahl-Button → Transformieren, Verzerren oder Verformen. Mit dem Stift ziehen = verschieben, blaue Punkte ziehen = verzerren/verformen, zwei Finger = skalieren und drehen (nur Transformieren). Menü: Fertig, spiegeln, Abbrechen. Undo bricht ebenfalls ab. |
 | Ebenen | Ebenen-Button (rechts oben) öffnet das Panel. Zeile antippen = Ebene wählen, Auge = ein-/ausblenden, „+“ = neue Ebene, „⋯“ oder lange drücken = Optionen als Raster mit Symbolen: Ebene (umbenennen, duplizieren, nach oben/unten, mit unterer vereinen, leeren, löschen), Darstellung (Deckkraft, Modus, Transparenz sperren, Schnittmaske; eingeschaltete sind hervorgehoben), Maske. Ebenen mit Schnittmaske sind mit einem Pfeil eingerückt. |
+| Ebenengruppen | Ebene → „⋯“ → „Neue Gruppe“ legt eine Gruppe mit dieser Ebene an. Neue Ebenen landen in der Gruppe der aktiven Ebene. „Nach oben/unten“ an der Kante einer Gruppe nimmt die Ebene erst heraus, neben einer Gruppe erst hinein; „Aus Gruppe lösen“ setzt sie direkt über die Gruppe. Gruppenzeile antippen = auf- oder zuklappen, Auge = ein-/ausblenden, „⋯“ = umbenennen, nach oben/unten, zu einer Ebene vereinen, auflösen, löschen, Deckkraft, Modus. |
 | Galerie | Logo oben links: Bild antippen = öffnen, „⋯“ oder lange drücken = umbenennen, Versionen, duplizieren oder löschen. Oben „Öffnen“, Sichern/Wiederherstellen und „Neues Bild“. Das aktuelle Bild hat einen bernsteinfarbenen Rahmen, antippen führt zurück; es lässt sich nicht löschen. Zurück-Geste schließt die Galerie. |
 | Einstellungen | Datei-Menü (Bildname) → „Einstellungen…“ oder Galerie → Zahnrad |
 | Hell oder dunkel | Einstellungen → Design: „Wie Android“, „Hell“ oder „Dunkel“ (ab Android 12). Das Bild und der Undo-Verlauf bleiben beim Umschalten erhalten. |
@@ -120,18 +122,18 @@ Die Bilder der Galerie liegen im App-Speicher unter `files/pictures/`. Wird die 
 
 Wie es funktioniert:
 
-- **Ebenen** sind Bitmaps in Dokumentgröße. Fertige Striche werden einmal hineingezeichnet. Die Ansicht setzt pro Frame nur die Bitmaps zusammen.
+- **Ebenen** sind Bitmaps in Dokumentgröße. Fertige Striche werden einmal hineingezeichnet. Die Ansicht setzt pro Frame nur die Bitmaps zusammen, aus GPU-Kopien, die nur neu entstehen, wenn sich eine Ebene geändert hat (sonst lädt Android jede Ebene in jedem Frame neu hoch). Vorschaubilder und Zeitraffer nehmen kleine Kopien der Ebenen, Autosave kopiert und kodiert nur geänderte Ebenen.
 - **Undo** speichert Operationen (Strich, Leeren, Verschieben), keine Bilder. Rückgängig machen leert die Ebene und spielt ihre übrigen Operationen neu ab. Ein geladenes Projekt dient dabei als Ausgangsbild der Ebene.
 - **Der laufende Strich** wird von `WetLayer` über `LowLatencyCanvasView` (androidx.graphics) direkt in den Front-Buffer gezeichnet und ist damit beim nächsten Display-Refresh sichtbar. Am Strich-Ende landet er in der Ebene, und der Front-Buffer wird im selben Frame geleert.
 - **Die Vorhersage** (androidx.input.motionprediction) zeichnet ein kurzes Stück voraus. Im nächsten Frame wird dieses Stück weggewischt und die echte Tinte darunter pixelgenau neu gezeichnet.
-- **Der schnelle Weg** wird nur genommen, wenn er exakt aussieht. Radierer, Marker, Ebenen mit Deckkraft oder Mischmodus und Ebenen unter einer sichtbaren Ebene laufen über die normale Darstellung.
+- **Der schnelle Weg** wird nur genommen, wenn er exakt aussieht. Radierer, Marker, Ebenen mit Deckkraft oder Mischmodus (auch in einer Gruppe mit Deckkraft oder Mischmodus) und Ebenen unter einer sichtbaren Ebene laufen über die normale Darstellung.
 - **Pinselgefühl einstellen:** pro Pinsel im Pinsel-Editor (auch die Glättung), für alle Pinsel in der Stift-Kalibrierung. Im Code: `PRESSURE_SMOOTHING`, `VELOCITY_SMOOTHING` und `VELOCITY_FULL` in `PaintView.kt`.
 
 ## Dateiformat `.yfpaint`
 
 Eine ZIP-Datei mit:
 
-- `project.json`: Bildgröße, aktive Ebene, Papierfarbe, Hilfslinien, Lineal und pro Ebene Name, Sichtbarkeit, Deckkraft, Mischmodus
+- `project.json`: Bildgröße, aktive Ebene, Papierfarbe, Hilfslinien, Lineal und pro Ebene Name, Sichtbarkeit, Deckkraft, Mischmodus, Gruppe; die Gruppen mit Name, Sichtbarkeit, Deckkraft, Mischmodus
 - `layer0.png`, `layer1.png`, …: eine PNG pro Ebene, von unten nach oben
 
 Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die Datei geprüft (höchstens 8192 px pro Seite, alle Ebenen in Bildgröße). Eine kaputte Datei lässt das aktuelle Bild unverändert.
@@ -146,7 +148,8 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Glatte Pinsel (Abstand 0) haben keinen Kopf: Form, Härte, Zufall und „Druck → Fluss“ wirken erst mit Abstand über 0 (der Pinsel-Editor schaltet dann von selbst um).
 - Verwischen hat keine Symmetrie. Es lädt die ganze Ebene in jedem Frame neu auf die Grafikkarte, sehr große Pinsel ruckeln deshalb noch etwas.
 - Jeder Auswahl-Schritt im Undo-Verlauf hält seine Maske im Speicher (ein Byte pro Pixel des ganzen Bildes, rund 5 MB bei Bildschirmgröße).
-- Transformieren wirkt nur auf die aktive Ebene, nicht auf mehrere gleichzeitig.
+- Transformieren wirkt nur auf die aktive Ebene, nicht auf mehrere gleichzeitig, auch nicht auf eine ganze Gruppe.
+- Gruppen haben nur eine Stufe, Gruppen in Gruppen gibt es nicht. Eine Gruppe wird immer für sich zusammengesetzt (wie „Normal“ in Photoshop, nicht „Hindurchwirken“). Schnittmasken wirken nicht auf eine Gruppe als Ganzes.
 - Die Zwischenablage ist app-intern, nicht die von Android.
 - Filter rechnen beim Anwenden im Hintergrund (mit „Wird berechnet…“), beim Rückgängig machen späterer Schritte aber im Vordergrund. Bei großen Leinwänden und großen Radien kann Undo dann kurz hängen.
 - Zuschneiden und Größe ändern beginnen einen neuen Undo-Verlauf.
@@ -164,6 +167,6 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Die Handy-Oberfläche ist fürs Hochformat gemacht; im Querformat bleibt für das Bild wenig Höhe. Ob Handy- oder Tablet-Oberfläche, wird beim Start entschieden (ein Foldable wechselt beim Aufklappen nicht).
 - Wird die App beendet, während die Kamera offen ist, geht das Foto nicht ins Bild (es liegt aber in `Bilder/YFPaint`).
 - Ein Absturz verliert die Änderungen der letzten zwei Sekunden.
-- PSD-Export: Ebenenmasken werden in die Pixel eingerechnet, Einstellungsebenen fehlen. Komprimiert wird wie bei Photoshop (RLE): Zeichnungen werden klein, Fotos bleiben groß.
+- PSD-Export: Ebenenmasken werden in die Pixel eingerechnet, Einstellungsebenen fehlen. Gruppen werden aufgelöst: ihre Sichtbarkeit und Deckkraft gehen in ihre Ebenen ein, ihr Mischmodus geht verloren. Komprimiert wird wie bei Photoshop (RLE): Zeichnungen werden klein, Fotos bleiben groß.
 - PSD-Import: nur 8 Bit RGB, keine PSB. Gruppen werden aufgelöst, Masken, Effekte und Einstellungsebenen ignoriert, Textebenen kommen als Pixel.
 - Der Zeitraffer nimmt ein Bild pro Änderung auf (nach kurzer Pause), höchstens 1280 px groß, als JPEG. Lange Bilder sammeln viele Einzelbilder (rund 50–100 KB pro Strich). Er beginnt mit dem Öffnen oder Anlegen in der App, nicht mit dem ursprünglichen Bild.
