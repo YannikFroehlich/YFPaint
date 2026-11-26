@@ -282,6 +282,7 @@ class StrokeRenderer {
         shader = Tips.grain
         blendMode = BlendMode.DST_OUT
     }
+    private val clonePaint = Paint().apply { blendMode = BlendMode.SRC_IN }
     private val bounds = RectF()
     private var smudgePx = IntArray(0) // the layer pixels under one smudge stamp
     private var maskPx = IntArray(0) // the stroke's selection under it
@@ -290,7 +291,7 @@ class StrokeRenderer {
 
     // A finished stroke as it ends up in its layer: its fill and symmetric copies, then stroke opacity, locked
     // transparency and grain applied once to all of it. The smudge brush works on the layer pixels directly,
-    // so it gets none of these.
+    // so it gets none of these. A clone stamp stroke is drawn as a shape that its source pixels then fill.
     fun drawFinished(canvas: Canvas, s: PaintView.Stroke) {
         val b = s.brush
         if (b.smudge > 0f && !s.erase) {
@@ -300,7 +301,8 @@ class StrokeRenderer {
         val faded = b.opacity < 1f && !s.erase
         val atop = s.lockAlpha && !s.erase
         val grain = b.grain > 0f && !s.erase
-        val wrap = faded || atop || grain
+        val clone = s.clone.takeIf { !s.erase }
+        val wrap = faded || atop || grain || clone != null
         if (wrap) {
             strokeBounds(s, bounds)
             layerPaint.alpha = if (faded) (b.opacity * 255).toInt() else 255
@@ -316,6 +318,15 @@ class StrokeRenderer {
             if (s.fill) fillShape(canvas, s)
             if (s.outline) draw(canvas, s)
             if (m != null) canvas.restore()
+        }
+        if (clone != null) {
+            // Where the source has no pixels (off the layer) the shape goes; inside, the pixels take its place.
+            val p = clone.pixels
+            canvas.save()
+            canvas.clipOutRect(clone.left, clone.top, clone.left + p.width, clone.top + p.height)
+            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            canvas.restore()
+            canvas.drawBitmap(p, clone.left.toFloat(), clone.top.toFloat(), clonePaint)
         }
         if (wrap) {
             if (grain) {
