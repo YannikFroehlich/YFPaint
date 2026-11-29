@@ -99,6 +99,16 @@ Die APKs landen in `build/outputs/apk/debug/` und `build/outputs/apk/release/`.
 
 **Signatur:** Debug- und Release-Build werden mit demselben Schlüssel signiert, damit sich jeder Build über jeden anderen installieren lässt, ohne die App (und damit die Galerie) zu löschen. Der Schlüssel liegt unter `%USERPROFILE%\.android\yfpaint-release.jks`, das Passwort in `keystore.properties` im Projektordner (nicht in Git). **Beide Dateien sichern:** Ohne sie lässt sich kein Update mehr über die installierte App spielen. Fehlt `keystore.properties` (anderer Rechner), signiert Gradle Debug-Builds mit dem Standard-Debug-Schlüssel, und der Release-Build bleibt unsigniert.
 
+**Releases:** Bei jedem Push auf `main` baut GitHub Actions die Release-APK mit demselben Schlüssel und legt sie als Release „latest“ ab (`https://github.com/YannikFroehlich/YFPaint/releases/latest/download/YFPaint.apk`, nur mit Zugriff aufs Repo). Die Versionsnummer ist die Anzahl der Commits, jede APK ist also höher als die vorige. Der Schlüssel kommt aus zwei Repository-Secrets (Alias `yfpaint`, PKCS12, ein Passwort für Schlüssel und Store). Einmalig in PowerShell:
+
+```powershell
+keytool -genkeypair -v -keystore "$env:USERPROFILE\.android\yfpaint-release.jks" -storetype PKCS12 -keyalg RSA -keysize 4096 -validity 10000 -alias yfpaint -dname "CN=YF Paint"
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:USERPROFILE\.android\yfpaint-release.jks")) | gh secret set ANDROID_KEYSTORE_BASE64 -R YannikFroehlich/YFPaint
+gh secret set ANDROID_KEYSTORE_PASSWORD -R YannikFroehlich/YFPaint
+```
+
+Ohne die Secrets bricht der Release-Build ab, statt eine unsignierte APK zu veröffentlichen.
+
 Gradle braucht den SDK-Pfad, entweder über die Umgebungsvariable `ANDROID_HOME` oder in `local.properties` (die legt Android Studio beim Öffnen des Projekts selbst an):
 
 ```properties
