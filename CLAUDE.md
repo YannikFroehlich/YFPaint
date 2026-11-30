@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-YFPaint is a drawing app for Android tablets with a stylus. It is built and tested on a Samsung Galaxy Tab S7+ (SM-T970, Android 13) with S Pen. Kotlin, no UI framework: one `Activity`, one custom `View`, and only three AndroidX libraries (`graphics-core` for front-buffered rendering, `input-motionprediction`, and `androidx.core` only for `FileProvider`; graphics-core ships it anyway).
+YFPaint is a drawing app for every Android phone and tablet, with finger or stylus. It is built and tested mainly on a Samsung Galaxy Tab S7+ (SM-T970, Android 13) with S Pen; phones get their own layout. Kotlin, no UI framework: one `Activity`, one custom `View`, and only three AndroidX libraries (`graphics-core` for front-buffered rendering, `input-motionprediction`, and `androidx.core` only for `FileProvider`; graphics-core ships it anyway).
 
 ## Build and run
 
