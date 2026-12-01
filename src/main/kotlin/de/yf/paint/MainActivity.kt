@@ -6,6 +6,7 @@ import android.app.Dialog
 import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -822,6 +823,28 @@ class MainActivity : Activity() {
                 }.onFailure { note("Teilen fehlgeschlagen: ${it.message ?: it.javaClass.simpleName}", long = true) }
             }
         }
+    }
+
+    // Copied pixels also go to Android's clipboard, as a PNG in cache/share/ handed out by the FileProvider (the
+    // clipboard grants read access to the app that pastes). One file, overwritten by each copy.
+    private val clipFile get() = File(File(cacheDir, "share").apply { mkdirs() }, "Zwischenablage.png")
+    private val clipUri get() = FileProvider.getUriForFile(this, "$packageName.share", clipFile)
+    private val clipboard get() = getSystemService(ClipboardManager::class.java)
+
+    private fun copyToSystem(b: Bitmap) {
+        thread {
+            val ok = runCatching { clipFile.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) } }.isSuccess
+            runOnUiThread { if (ok) clipboard.setPrimaryClip(ClipData.newUri(contentResolver, "YFPaint", clipUri)) }
+        }
+    }
+
+    private fun clipHasImage() = clipboard.primaryClipDescription?.hasMimeType("image/*") == true
+
+    // Our own copy goes back where it was copied from; a picture another app copied is imported like a file.
+    private fun pasteClip() {
+        val uri = clipboard.primaryClip?.takeIf { it.description.hasMimeType("image/*") }?.getItemAt(0)?.uri
+        if (uri == null || (uri == clipUri && paintView.hasClipboard)) return paintView.paste()
+        importImage(uri, "Eingefügt")
     }
 
     // Dark mode switched (system setting or the gallery's design menu): same picture and undo history, new toolbars.
@@ -2579,9 +2602,9 @@ class MainActivity : Activity() {
                 Tile(TransformKind.FREE.label, R.drawable.ic_move) { pv.startTransform(TransformKind.FREE) },
                 Tile(TransformKind.DISTORT.label, R.drawable.ic_distort) { pv.startTransform(TransformKind.DISTORT) },
                 Tile(TransformKind.WARP.label, R.drawable.ic_warp) { pv.startTransform(TransformKind.WARP) },
-                Tile("Kopieren", R.drawable.ic_copy) { pv.copySelection() },
-                Tile("Ausschneiden", R.drawable.ic_scissors) { pv.cutSelection() },
-                Tile("Einfügen (neue Ebene)", R.drawable.ic_clipboard) { pv.paste() }.takeIf { pv.hasClipboard },
+                Tile("Kopieren", R.drawable.ic_copy) { pv.copySelection()?.let { copyToSystem(it) } },
+                Tile("Ausschneiden", R.drawable.ic_scissors) { pv.cutSelection()?.let { copyToSystem(it) } },
+                Tile("Einfügen (neue Ebene)", R.drawable.ic_clipboard) { pasteClip() }.takeIf { pv.hasClipboard || clipHasImage() },
             ),
         ))
     }

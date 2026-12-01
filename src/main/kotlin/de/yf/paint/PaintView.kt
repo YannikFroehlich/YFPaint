@@ -1282,19 +1282,17 @@ class PaintView(context: Context) : View(context) {
         push(Fill(l, m, 0, 0, color, false, l.lockAlpha))
     }
 
-    // Selected pixels of the active layer (or the whole layer) to the clipboard.
-    fun copySelection(): Boolean {
+    // Selected pixels of the active layer (or the whole layer) to the clipboard. Returns them (the clipboard keeps
+    // them, never recycled), so MainActivity can put them on Android's clipboard too; null = nothing to copy.
+    fun copySelection(): Bitmap? {
         commitSelection()
         val l = layers[active]
         val m = selMask
-        val r = (if (m != null) Masks.bounds(m) else Masks.contentBounds(l.bitmap)) ?: return false
-        clipboard = Masks.lift(l.bitmap, m, r) to r
-        return true
+        val r = (if (m != null) Masks.bounds(m) else Masks.contentBounds(l.bitmap)) ?: return null
+        return Masks.lift(l.bitmap, m, r).also { clipboard = it to r }
     }
 
-    fun cutSelection() {
-        if (copySelection()) clear()
-    }
+    fun cutSelection() = copySelection()?.also { clear() }
 
     // The clipboard as a new layer above the active one, at the place it was copied from.
     fun paste() {
