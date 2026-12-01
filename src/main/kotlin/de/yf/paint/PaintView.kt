@@ -116,6 +116,9 @@ class PaintView(context: Context) : View(context) {
         // The group this layer is in. Which layers are in which group is part of the layer list's state:
         // Structure ops record it, so only restructure() changes it for layers in the list.
         var group: Group? = null
+        // Text layer: the text as placed. Whether it is still editable text depends on the history (textOf()).
+        // Not copied by copyProps: a new layer from this one gets textOf() where it still is the same text.
+        var text: TextSpec? = null
         // Only on copies made by snapshot(forSave = true): the live bitmap and its generationId when copied, and
         // its PNG if it had not changed since the last save (then bitmap is the live one and must not be read).
         var source: Bitmap? = null
@@ -1389,7 +1392,47 @@ class PaintView(context: Context) : View(context) {
     // come back on undo untouched. A layer that is painted on must never share its bitmap with another.
     private fun withMask(l: Layer, mask: Layer?): Layer {
         val px = l.bitmap.copy(Bitmap.Config.ARGB_8888, true)
-        return Layer(l.name, px, px.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also { it.mask = mask }
+        return Layer(l.name, px, px.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also {
+            it.mask = mask
+            it.text = textOf(l)
+        }
+    }
+
+    // The text of a text layer where it sits now, or null if the layer is no (longer) text: any op on it other than
+    // moving it as a whole (free transform without a selection) makes it pixels; undoing that op makes it text again.
+    fun textOf(l: Layer): TextSpec? {
+        val t = l.text ?: return null
+        val m = Matrix(t.matrix)
+        for (op in layerOps(l)) {
+            if (op !is Transform || op.place.kind != TransformKind.FREE || op.mask != null) return null
+            m.postConcat(op.place.matrix)
+        }
+        return t.copy(matrix = m)
+    }
+
+    // The topmost visible text layer under document point (x, y).
+    fun textAt(x: Float, y: Float): Layer? = layers.asReversed().firstOrNull { l ->
+        val t = textOf(l)?.takeIf { l.visible && l.group?.visible != false } ?: return@firstOrNull false
+        val inv = Matrix()
+        val p = floatArrayOf(x, y)
+        t.matrix.invert(inv) && inv.mapPoints(p).let { p[0] in 0f..t.w.toFloat() && p[1] in 0f..t.h.toFloat() }
+    }
+
+    // Text layer l with new text (rendered as b by the caller, with t's size and margin; t.matrix is ignored): a new
+    // layer in its place at the same spot, so undo brings the old text back.
+    fun editText(l: Layer, t: TextSpec, b: Bitmap) {
+        commitSelection()
+        val old = textOf(l) ?: return
+        val i = layers.indexOf(l).takeIf { it >= 0 } ?: return
+        // The text's top-left (pad, pad) in the new bitmap goes where it was in the old one.
+        val m = Matrix(old.matrix).apply { preTranslate((old.pad - t.pad).toFloat(), (old.pad - t.pad).toFloat()) }
+        val full = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
+        Canvas(full).drawBitmap(b, m, bitmapPaint)
+        val n = Layer(textName(t.text), full, full.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also {
+            it.mask = l.mask
+            it.text = t.copy(matrix = m)
+        }
+        restructure(layers.toMutableList().apply { set(i, n) }, i)
     }
 
     // New mask for the active layer: everything shown, or only the selection. Then the mask is edited.
@@ -1444,6 +1487,7 @@ class PaintView(context: Context) : View(context) {
         val out = layers.map { l ->
             val px = f(l.bitmap).copy(Bitmap.Config.ARGB_8888, true)
             Layer(l.name, px, px.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also { n ->
+                n.text = textOf(l)?.let { it.copy(matrix = Matrix(it.matrix).apply { postConcat(m) }) }
                 l.mask?.let { m ->
                     val mp = f(m.bitmap).copy(Bitmap.Config.ARGB_8888, true)
                     n.mask = Layer(m.name, mp, mp.copy(Bitmap.Config.ARGB_8888, false))
@@ -1457,12 +1501,15 @@ class PaintView(context: Context) : View(context) {
 
     // A picture (imported image, text) as a new layer above the active one with its top-left at (x, y), then in free
     // transform so it can be moved, scaled and rotated right away.
-    fun placeImage(b: Bitmap, x: Float, y: Float, name: String) {
+    // text: b is this text (its matrix is ignored), so the layer stays editable text.
+    fun placeImage(b: Bitmap, x: Float, y: Float, name: String, text: TextSpec? = null) {
         commitSelection()
         val full = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
         Canvas(full).drawBitmap(b, x, y, bitmapPaint)
         editMask = false
-        insertAbove(Layer(name, full, full.copy(Bitmap.Config.ARGB_8888, false)))
+        insertAbove(Layer(name, full, full.copy(Bitmap.Config.ARGB_8888, false)).also {
+            it.text = text?.copy(matrix = Matrix().apply { setTranslate(x, y) })
+        })
         startTransform(TransformKind.FREE, whole = true)
     }
 
@@ -1596,7 +1643,7 @@ class PaintView(context: Context) : View(context) {
         commitSelection()
         val l = layers[active]
         val copy = Layer("${l.name} Kopie", l.bitmap.copy(Bitmap.Config.ARGB_8888, true), l.bitmap.copy(Bitmap.Config.ARGB_8888, false))
-            .copyProps(l)
+            .copyProps(l).also { it.text = textOf(l) }
         l.mask?.let { copy.mask = Layer(it.name, it.bitmap.copy(Bitmap.Config.ARGB_8888, true), it.bitmap.copy(Bitmap.Config.ARGB_8888, false)) }
         insertAbove(copy)
     }
@@ -1817,7 +1864,7 @@ class PaintView(context: Context) : View(context) {
             is Structure -> return "Ebenen geändert"
             is Select -> return op.label
         }
-        return "$what · ${op.layer.name}"
+        return "$what · ${if (op.batch != null) "mehrere Ebenen" else op.layer.name}"
     }
 
     // Jumps to history position n: undoes or redoes as many steps as needed. Each touched layer is rebuilt
@@ -1900,6 +1947,7 @@ class PaintView(context: Context) : View(context) {
         val groups = HashMap<Group, Group>() // copies too, the panel changes the live ones
         val copies = layers.map { l ->
             copy(l).copyProps(l).also { n ->
+                n.text = textOf(l)
                 n.group = l.group?.let { groups.getOrPut(it) { it.copy() } }
                 l.mask?.let { n.mask = copy(it) }
             }

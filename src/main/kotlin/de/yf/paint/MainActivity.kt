@@ -3113,12 +3113,23 @@ class MainActivity : Activity() {
         paintView.onChange()
     }
 
-    // Text at document point (x, y): it becomes a new layer in free transform.
+    // Text at document point (x, y): it becomes a new layer in free transform. On a text layer that is still text,
+    // its text is edited instead, in its place.
     private fun textDialog(x: Float, y: Float) {
+        val editing = paintView.textAt(x, y)
+        val old = editing?.let { paintView.textOf(it) }
+        if (old != null) {
+            textSize = old.size
+            textFont = FONTS.indexOfFirst { it.second == old.family }.coerceAtLeast(0)
+            textBold = old.bold
+        }
         val input = EditText(this).apply {
             hint = "Text"
             minLines = 2
+            old?.let { setText(it.text) }
         }
+        // Editing keeps the text's color unless asked; the color may have changed since it was placed.
+        val recolor = CheckBox(this).apply { text = "Aktuelle Farbe nehmen" }.takeIf { old != null && old.color != paintView.color }
         val sizeLabel = TextView(this)
         fun showSize() { sizeLabel.text = "Größe: ${textSize.roundToInt()} px" }
         showSize()
@@ -3147,12 +3158,14 @@ class MainActivity : Activity() {
             })
             addView(HorizontalScrollView(this@MainActivity).apply { addView(fonts) })
             addView(bold)
-            addView(TextView(this@MainActivity).apply {
-                text = "Danach mit dem Stift verschieben, mit zwei Fingern drehen und skalieren, Auswahl ▸ Fertig."
+            recolor?.let { addView(it) }
+            if (old == null) addView(TextView(this@MainActivity).apply {
+                text = "Danach mit dem Stift verschieben, mit zwei Fingern drehen und skalieren, Auswahl ▸ Fertig. " +
+                    "Später mit dem Text-Werkzeug darauf tippen, um ihn zu ändern."
             })
         }
         AlertDialog.Builder(this)
-            .setTitle("Text")
+            .setTitle(if (old != null) "Text ändern" else "Text")
             .setView(ScrollView(this).apply { addView(padded(box)) })
             .setPositiveButton("OK") { _, _ ->
                 val text = input.text.toString().trimEnd()
@@ -3160,9 +3173,11 @@ class MainActivity : Activity() {
                 textBold = bold.isChecked
                 if (text.isBlank()) return@setPositiveButton
                 try {
-                    val face = Typeface.create(FONTS[textFont].second, if (textBold) Typeface.BOLD else Typeface.NORMAL)
-                    val (b, pad) = textBitmap(text, textSize, paintView.color, face)
-                    paintView.placeImage(b, x - pad, y - pad, "Text: ${text.lines().first().take(16)}")
+                    val family = FONTS[textFont].second
+                    val color = if (old != null && recolor?.isChecked != true) old.color else paintView.color
+                    val (b, pad) = textBitmap(text, textSize, color, Typeface.create(family, if (textBold) Typeface.BOLD else Typeface.NORMAL))
+                    val spec = TextSpec(text, textSize, color, family, textBold, pad, b.width, b.height, Matrix())
+                    if (editing != null) paintView.editText(editing, spec, b) else paintView.placeImage(b, x - pad, y - pad, textName(text), spec)
                     b.recycle()
                 } catch (e: Throwable) {
                     note("Text geht nicht: ${e.message ?: e.javaClass.simpleName}", long = true)

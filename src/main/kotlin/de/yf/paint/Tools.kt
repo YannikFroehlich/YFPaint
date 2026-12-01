@@ -223,6 +223,15 @@ fun floodFill(px: IntArray, w: Int, h: Int, x: Int, y: Int, tolerance: Float): T
     return Triple(Bitmap.createBitmap(out, bw, bh, Bitmap.Config.ARGB_8888).extractAlpha(), left, topY)
 }
 
+// What a text layer was made of, so the text can be edited again: textBitmap's input, its size (w × h, margin pad)
+// and where it sits in the document (matrix, from that bitmap into the document).
+data class TextSpec(
+    val text: String, val size: Float, val color: Int, val family: String, val bold: Boolean,
+    val pad: Int, val w: Int, val h: Int, val matrix: Matrix,
+)
+
+fun textName(text: String) = "Text: ${text.lines().first().take(16)}"
+
 // Text (may have several lines) as a bitmap, with a margin for glyphs that reach past their advance (cursive).
 // pad = that margin; the text's top-left is at (pad, pad).
 fun textBitmap(text: String, size: Float, color: Int, typeface: Typeface): Pair<Bitmap, Int> {
