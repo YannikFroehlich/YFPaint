@@ -57,6 +57,33 @@ class Guide(val type: GuideType, val pts: FloatArray) {
     // The guide line a stroke from (x0, y0) follows when it first moved by (dx, dy): the one closest in angle.
     fun direction(x0: Float, y0: Float, dx: Float, dy: Float) = directions(x0, y0).maxByOrNull { abs(it.x * dx + it.y * dy) }
 
+    // A rectangle on the guide from corner (x0, y0) to the opposite corner (x1, y1): its sides follow two of the
+    // guide's line families (in perspective: run towards their vanishing points), as four corners. The two families
+    // are the ones that split the diagonal most evenly. null = no pair fits (drag along a guide line).
+    fun quad(x0: Float, y0: Float, x1: Float, y1: Float): FloatArray? {
+        val da = directions(x0, y0)
+        val dc = directions(x1, y1)
+        if (da.size != dc.size) return null // a corner sits on a vanishing point
+        // Where the line through (px, py) along u meets the line through (qx, qy) along v, as the distance along u.
+        fun meet(px: Float, py: Float, u: PointF, qx: Float, qy: Float, v: PointF): Float? {
+            val cross = u.x * v.y - u.y * v.x
+            if (abs(cross) < 1e-3f) return null
+            return ((qx - px) * v.y - (qy - py) * v.x) / cross
+        }
+        var best: FloatArray? = null
+        var bestScore = 0.05f
+        for (i in da.indices) for (j in da.indices) {
+            if (i >= j) continue
+            val s = meet(x0, y0, da[i], x1, y1, dc[j]) ?: continue
+            val t = meet(x0, y0, da[j], x1, y1, dc[i]) ?: continue
+            val score = minOf(abs(s), abs(t)) / maxOf(abs(s), abs(t), 1e-3f)
+            if (score <= bestScore) continue
+            bestScore = score
+            best = floatArrayOf(x0, y0, x0 + da[i].x * s, y0 + da[i].y * s, x1, y1, x0 + da[j].x * t, y0 + da[j].y * t)
+        }
+        return best
+    }
+
     fun draw(canvas: Canvas, paint: Paint, w: Int, h: Int) {
         val len = 3 * hypot(w.toFloat(), h.toFloat())
         if (type == GuideType.ISO) {

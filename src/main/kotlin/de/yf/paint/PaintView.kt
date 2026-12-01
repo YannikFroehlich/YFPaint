@@ -227,6 +227,14 @@ class PaintView(context: Context) : View(context) {
     // Next touch picks a color instead of drawing.
     var picking = false
     var tool = Tool.BRUSH
+        set(v) {
+            if (v != field) polyPts = null
+            field = v
+            invalidate()
+        }
+    // Polygon tool: the corners placed so far (document coordinates), kept between touches; the last one follows the
+    // pen while it is down. null = no polygon started.
+    private var polyPts: ArrayList<Point>? = null
     var fillTolerance = 0.1f
     // Fill, wand, color range: true = the picture as seen (all visible layers), false = the active layer only.
     var fillAll = false
@@ -608,6 +616,9 @@ class PaintView(context: Context) : View(context) {
         selectionOutline()?.let { outline(canvas, it, zoom) }
         // Lasso fill in progress: its line, so it shows also where the fill doesn't (erasing an empty spot).
         current?.takeIf { !it.outline }?.let { outline(canvas, polyPath(it.points), zoom) }
+        polyPts?.takeIf { mode == Mode.DRAW }?.let { pts ->
+            outline(canvas, Path().apply { pts.forEachIndexed { k, p -> if (k == 0) moveTo(p.x, p.y) else lineTo(p.x, p.y) } }, zoom)
+        }
         floating?.let { f ->
             outline(canvas, f.place.outline(), zoom)
             val h = f.place.handles
@@ -823,6 +834,7 @@ class PaintView(context: Context) : View(context) {
                                     fill = shapeFill && t != Tool.LINE, mask = selMask,
                                 ).apply { points.addAll(shapePoints(t, startX, startY, startX, startY, 1f)) }
                             }
+                            t == Tool.POLYGON -> polygonDown(e.getX(i), e.getY(i), l, erase)
                             // Only brush opacity and grain matter for a lasso fill; no smudge, which would stamp.
                             t == Tool.LASSO -> current = Stroke(
                                 l, color, size, strokeBrush().copy(smudge = 0f), erase, lockAlpha = l.lockAlpha, curves = curves,
@@ -876,10 +888,19 @@ class PaintView(context: Context) : View(context) {
                         tool.shape -> {
                             toDoc(e.getX(i), e.getY(i))
                             alongRuler()
+                            // With snapping on a guide: a line runs along the guide line nearest its direction, a
+                            // rectangle or ellipse sits in a rectangle whose sides follow the guide.
+                            val g = guide?.takeIf { snap && rulerLine == null }
+                            val q = if (tool != Tool.LINE) g?.quad(startX, startY, pt[0], pt[1]) else null
+                            if (tool == Tool.LINE && g != null) snapAlong(g, startX, startY)
                             current?.points?.apply {
                                 clear()
-                                addAll(shapePoints(tool, startX, startY, pt[0], pt[1], 1f))
+                                addAll(if (q != null) quadPoints(tool, q, 1f) else shapePoints(tool, startX, startY, pt[0], pt[1], 1f))
                             }
+                        }
+                        tool == Tool.POLYGON -> {
+                            toDoc(e.getX(i), e.getY(i))
+                            polyPts?.let { it[it.lastIndex] = polyCorner(it) }
                         }
                         else -> {
                             if (shaped) return true // the shape stays as recognized until the pen lifts
@@ -1867,6 +1888,7 @@ class PaintView(context: Context) : View(context) {
         floating?.lifted?.recycle()
         floating = null
         selPts = null
+        polyPts = null
         release()
         history.clear()
         redoStack.clear()
@@ -2221,6 +2243,43 @@ class PaintView(context: Context) : View(context) {
         }
         smoothP += (p - smoothP) * PRESSURE_SMOOTHING
         current?.points?.add(Point(dx, dy, smoothP, tilt, smoothV))
+    }
+
+    // Moves pt onto the guide line through (x0, y0) closest to the direction from there to pt.
+    private fun snapAlong(g: Guide, x0: Float, y0: Float) {
+        val dx = pt[0] - x0
+        val dy = pt[1] - y0
+        val d = g.direction(x0, y0, dx, dy) ?: return
+        val t = dx * d.x + dy * d.y
+        pt[0] = x0 + d.x * t
+        pt[1] = y0 + d.y * t
+    }
+
+    // Polygon corner at pt; with snapping on a guide, the edge from the corner before follows the guide.
+    private fun polyCorner(pts: List<Point>): Point {
+        val g = guide?.takeIf { snap }
+        if (g != null && pts.size >= 2) pts[pts.size - 2].let { snapAlong(g, it.x, it.y) }
+        return Point(pt[0], pt[1], 1f)
+    }
+
+    // Polygon tool: each touch places a corner (the pen can still drag it). Touching the first corner closes the
+    // polygon (filled if shapes are filled), touching the last one again ends it open; either draws it as one stroke.
+    private fun polygonDown(sx: Float, sy: Float, l: Layer, erase: Boolean) {
+        val pts = polyPts ?: arrayListOf<Point>().also { polyPts = it }
+        fun near(p: Point) = floatArrayOf(p.x, p.y).also { docToScreen.mapPoints(it) }.let { hypot(it[0] - sx, it[1] - sy) < GRAB_PX }
+        val closed = pts.size >= 3 && near(pts[0])
+        if (closed || (pts.size >= 2 && near(pts.last()))) {
+            polyPts = null
+            pointerId = -1
+            val c = FloatArray(pts.size * 2).also { for ((k, p) in pts.withIndex()) { it[2 * k] = p.x; it[2 * k + 1] = p.y } }
+            finishStroke(Stroke(
+                l, color, size, strokeBrush(), erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
+                fill = shapeFill && closed, mask = selMask,
+            ).apply { points.addAll(polyPoints(c, closed, 1f)) })
+            return
+        }
+        pts.add(Point(pt[0], pt[1], 1f))
+        pts[pts.lastIndex] = polyCorner(pts)
     }
 
     // Moves pt onto the ruler edge of the stroke in progress, if it runs along one.
