@@ -27,7 +27,7 @@ Checking a change on the tablet from the command line:
 - `adb shell input stylus tap X Y` and `adb shell input stylus swipe X1 Y1 X2 Y2 MS` draw with the pen. Plain `input tap` is a finger, which only navigates once a pen was seen (`fingerDrag` AUTO), but works for buttons and menus.
 - adb can't do multi-touch: two- and three-finger gestures (pinch, ruler, undo taps, size/opacity drag) need the user to try them.
 - `adb exec-out screencap -p > shot.png` for a screenshot (2800 × 1752); `adb shell screenrecord --time-limit 5 /sdcard/x.mp4`, then `adb pull`, to check an animation frame by frame. In Git Bash, prefix commands with device paths with `MSYS_NO_PATHCONV=1`.
-- `adb shell run-as de.yf.paint ls files/pictures` lists the gallery (debug build only).
+- `adb shell run-as de.yfserver.paint ls files/pictures` lists the gallery (debug build only).
 
 ## Project layout
 
