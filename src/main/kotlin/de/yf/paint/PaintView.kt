@@ -116,6 +116,9 @@ class PaintView(context: Context) : View(context) {
         // The group this layer is in. Which layers are in which group is part of the layer list's state:
         // Structure ops record it, so only restructure() changes it for layers in the list.
         var group: Group? = null
+        // Text layer: the text as placed. Whether it is still editable text depends on the history (textOf()).
+        // Not copied by copyProps: a new layer from this one gets textOf() where it still is the same text.
+        var text: TextSpec? = null
         // Only on copies made by snapshot(forSave = true): the live bitmap and its generationId when copied, and
         // its PNG if it had not changed since the last save (then bitmap is the live one and must not be read).
         var source: Bitmap? = null
@@ -161,7 +164,11 @@ class PaintView(context: Context) : View(context) {
 
     // History entries. Undo replays all ops of a layer, so every op must render the same way every time.
     // mask (where present): the selection when the op was made; the op only changes pixels inside it.
-    sealed class Op(val layer: Layer)
+    // batch: ops that were one action on several layers (a transform of a group) share it; undo and redo take them
+    // back and bring them back together.
+    sealed class Op(val layer: Layer) {
+        var batch: Any? = null
+    }
     // seed: stamp randomness, identical on every replay. lockAlpha, curves, sym: as they were when the stroke was drawn.
     // fill: also fill the area inside the points (filled shapes). outline = false: only the fill (lasso fill).
     class Stroke(
@@ -208,7 +215,11 @@ class PaintView(context: Context) : View(context) {
     class Select(layer: Layer, val before: Bitmap?, val after: Bitmap?, val label: String) : Op(layer)
 
     // Pixels lifted off their layer, floating until committed.
-    private class Floating(val layer: Layer, val mask: Bitmap?, val lifted: Bitmap, val place: Placement)
+    // lifted: each layer that moves with its pixels (one, or a whole group or all layers), all in the same place.
+    private class Floating(val lifted: List<Pair<Layer, Bitmap>>, val mask: Bitmap?, val place: Placement) {
+        fun of(l: Layer) = lifted.firstOrNull { it.first === l }?.second
+        fun recycle() = lifted.forEach { it.second.recycle() }
+    }
 
     // Front-buffered layer for the stroke in progress; null = draw it here (slower, but always exact).
     var wet: WetLayer? = null
@@ -227,6 +238,14 @@ class PaintView(context: Context) : View(context) {
     // Next touch picks a color instead of drawing.
     var picking = false
     var tool = Tool.BRUSH
+        set(v) {
+            if (v != field) polyPts = null
+            field = v
+            invalidate()
+        }
+    // Polygon tool: the corners placed so far (document coordinates), kept between touches; the last one follows the
+    // pen while it is down. null = no polygon started.
+    private var polyPts: ArrayList<Point>? = null
     var fillTolerance = 0.1f
     // Fill, wand, color range: true = the picture as seen (all visible layers), false = the active layer only.
     var fillAll = false
@@ -608,6 +627,9 @@ class PaintView(context: Context) : View(context) {
         selectionOutline()?.let { outline(canvas, it, zoom) }
         // Lasso fill in progress: its line, so it shows also where the fill doesn't (erasing an empty spot).
         current?.takeIf { !it.outline }?.let { outline(canvas, polyPath(it.points), zoom) }
+        polyPts?.takeIf { mode == Mode.DRAW }?.let { pts ->
+            outline(canvas, Path().apply { pts.forEachIndexed { k, p -> if (k == 0) moveTo(p.x, p.y) else lineTo(p.x, p.y) } }, zoom)
+        }
         floating?.let { f ->
             outline(canvas, f.place.outline(), zoom)
             val h = f.place.handles
@@ -823,6 +845,7 @@ class PaintView(context: Context) : View(context) {
                                     fill = shapeFill && t != Tool.LINE, mask = selMask,
                                 ).apply { points.addAll(shapePoints(t, startX, startY, startX, startY, 1f)) }
                             }
+                            t == Tool.POLYGON -> polygonDown(e.getX(i), e.getY(i), l, erase)
                             // Only brush opacity and grain matter for a lasso fill; no smudge, which would stamp.
                             t == Tool.LASSO -> current = Stroke(
                                 l, color, size, strokeBrush().copy(smudge = 0f), erase, lockAlpha = l.lockAlpha, curves = curves,
@@ -876,10 +899,19 @@ class PaintView(context: Context) : View(context) {
                         tool.shape -> {
                             toDoc(e.getX(i), e.getY(i))
                             alongRuler()
+                            // With snapping on a guide: a line runs along the guide line nearest its direction, a
+                            // rectangle or ellipse sits in a rectangle whose sides follow the guide.
+                            val g = guide?.takeIf { snap && rulerLine == null }
+                            val q = if (tool != Tool.LINE) g?.quad(startX, startY, pt[0], pt[1]) else null
+                            if (tool == Tool.LINE && g != null) snapAlong(g, startX, startY)
                             current?.points?.apply {
                                 clear()
-                                addAll(shapePoints(tool, startX, startY, pt[0], pt[1], 1f))
+                                addAll(if (q != null) quadPoints(tool, q, 1f) else shapePoints(tool, startX, startY, pt[0], pt[1], 1f))
                             }
+                        }
+                        tool == Tool.POLYGON -> {
+                            toDoc(e.getX(i), e.getY(i))
+                            polyPts?.let { it[it.lastIndex] = polyCorner(it) }
                         }
                         else -> {
                             if (shaped) return true // the shape stays as recognized until the pen lifts
@@ -1282,19 +1314,17 @@ class PaintView(context: Context) : View(context) {
         push(Fill(l, m, 0, 0, color, false, l.lockAlpha))
     }
 
-    // Selected pixels of the active layer (or the whole layer) to the clipboard.
-    fun copySelection(): Boolean {
+    // Selected pixels of the active layer (or the whole layer) to the clipboard. Returns them (the clipboard keeps
+    // them, never recycled), so MainActivity can put them on Android's clipboard too; null = nothing to copy.
+    fun copySelection(): Bitmap? {
         commitSelection()
         val l = layers[active]
         val m = selMask
-        val r = (if (m != null) Masks.bounds(m) else Masks.contentBounds(l.bitmap)) ?: return false
-        clipboard = Masks.lift(l.bitmap, m, r) to r
-        return true
+        val r = (if (m != null) Masks.bounds(m) else Masks.contentBounds(l.bitmap)) ?: return null
+        return Masks.lift(l.bitmap, m, r).also { clipboard = it to r }
     }
 
-    fun cutSelection() {
-        if (copySelection()) clear()
-    }
+    fun cutSelection() = copySelection()?.also { clear() }
 
     // The clipboard as a new layer above the active one, at the place it was copied from.
     fun paste() {
@@ -1362,7 +1392,47 @@ class PaintView(context: Context) : View(context) {
     // come back on undo untouched. A layer that is painted on must never share its bitmap with another.
     private fun withMask(l: Layer, mask: Layer?): Layer {
         val px = l.bitmap.copy(Bitmap.Config.ARGB_8888, true)
-        return Layer(l.name, px, px.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also { it.mask = mask }
+        return Layer(l.name, px, px.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also {
+            it.mask = mask
+            it.text = textOf(l)
+        }
+    }
+
+    // The text of a text layer where it sits now, or null if the layer is no (longer) text: any op on it other than
+    // moving it as a whole (free transform without a selection) makes it pixels; undoing that op makes it text again.
+    fun textOf(l: Layer): TextSpec? {
+        val t = l.text ?: return null
+        val m = Matrix(t.matrix)
+        for (op in layerOps(l)) {
+            if (op !is Transform || op.place.kind != TransformKind.FREE || op.mask != null) return null
+            m.postConcat(op.place.matrix)
+        }
+        return t.copy(matrix = m)
+    }
+
+    // The topmost visible text layer under document point (x, y).
+    fun textAt(x: Float, y: Float): Layer? = layers.asReversed().firstOrNull { l ->
+        val t = textOf(l)?.takeIf { l.visible && l.group?.visible != false } ?: return@firstOrNull false
+        val inv = Matrix()
+        val p = floatArrayOf(x, y)
+        t.matrix.invert(inv) && inv.mapPoints(p).let { p[0] in 0f..t.w.toFloat() && p[1] in 0f..t.h.toFloat() }
+    }
+
+    // Text layer l with new text (rendered as b by the caller, with t's size and margin; t.matrix is ignored): a new
+    // layer in its place at the same spot, so undo brings the old text back.
+    fun editText(l: Layer, t: TextSpec, b: Bitmap) {
+        commitSelection()
+        val old = textOf(l) ?: return
+        val i = layers.indexOf(l).takeIf { it >= 0 } ?: return
+        // The text's top-left (pad, pad) in the new bitmap goes where it was in the old one.
+        val m = Matrix(old.matrix).apply { preTranslate((old.pad - t.pad).toFloat(), (old.pad - t.pad).toFloat()) }
+        val full = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
+        Canvas(full).drawBitmap(b, m, bitmapPaint)
+        val n = Layer(textName(t.text), full, full.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also {
+            it.mask = l.mask
+            it.text = t.copy(matrix = m)
+        }
+        restructure(layers.toMutableList().apply { set(i, n) }, i)
     }
 
     // New mask for the active layer: everything shown, or only the selection. Then the mask is edited.
@@ -1417,6 +1487,7 @@ class PaintView(context: Context) : View(context) {
         val out = layers.map { l ->
             val px = f(l.bitmap).copy(Bitmap.Config.ARGB_8888, true)
             Layer(l.name, px, px.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also { n ->
+                n.text = textOf(l)?.let { it.copy(matrix = Matrix(it.matrix).apply { postConcat(m) }) }
                 l.mask?.let { m ->
                     val mp = f(m.bitmap).copy(Bitmap.Config.ARGB_8888, true)
                     n.mask = Layer(m.name, mp, mp.copy(Bitmap.Config.ARGB_8888, false))
@@ -1430,12 +1501,15 @@ class PaintView(context: Context) : View(context) {
 
     // A picture (imported image, text) as a new layer above the active one with its top-left at (x, y), then in free
     // transform so it can be moved, scaled and rotated right away.
-    fun placeImage(b: Bitmap, x: Float, y: Float, name: String) {
+    // text: b is this text (its matrix is ignored), so the layer stays editable text.
+    fun placeImage(b: Bitmap, x: Float, y: Float, name: String, text: TextSpec? = null) {
         commitSelection()
         val full = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
         Canvas(full).drawBitmap(b, x, y, bitmapPaint)
         editMask = false
-        insertAbove(Layer(name, full, full.copy(Bitmap.Config.ARGB_8888, false)))
+        insertAbove(Layer(name, full, full.copy(Bitmap.Config.ARGB_8888, false)).also {
+            it.text = text?.copy(matrix = Matrix().apply { setTranslate(x, y) })
+        })
         startTransform(TransformKind.FREE, whole = true)
     }
 
@@ -1456,15 +1530,25 @@ class PaintView(context: Context) : View(context) {
 
     // --- Transform ---
 
-    // Lifts the selected pixels of the active layer (or all of it) so they can be moved, distorted or warped.
-    // whole: the whole layer even if there is a selection.
+    // Which layers a transform lifts: the active one, its whole group, or all layers (adjustment layers have no pixels).
+    var transformScope = TransformScope.LAYER
+
+    // Lifts the selected pixels of the active layer (or all of it) so they can be moved, distorted or warped; with
+    // transformScope those of its group or of all layers, which then move as one.
+    // whole: only the active layer, all of it even if there is a selection.
     fun startTransform(kind: TransformKind, whole: Boolean = false) {
         commitSelection()
         cancelSelect()
-        val l = layers[active]
+        val a = layers[active]
+        val ls = when {
+            whole -> listOf(a)
+            transformScope == TransformScope.GROUP && a.group != null -> layers.filter { it.group === a.group }
+            transformScope == TransformScope.ALL -> layers.toList()
+            else -> listOf(a)
+        }.filter { it.adjust == null }
         val m = if (whole) null else selMask
-        val r = (if (m != null) Masks.bounds(m) else Masks.contentBounds(l.bitmap)) ?: return
-        floating = Floating(l, m, Masks.lift(l.bitmap, m, r), Placement(kind, r))
+        val r = (if (m != null) Masks.bounds(m) else ls.mapNotNull { Masks.contentBounds(it.bitmap) }.reduceOrNull { u, b -> u.apply { union(b) } }) ?: return
+        floating = Floating(ls.map { it to Masks.lift(it.bitmap, m, r) }, m, Placement(kind, r))
         mode = Mode.TRANSFORM
         invalidate()
     }
@@ -1474,16 +1558,18 @@ class PaintView(context: Context) : View(context) {
         invalidate()
     }
 
-    // Puts floating pixels down where they are; the selection moves along.
+    // Puts floating pixels down where they are; the selection moves along. Several layers: one Transform each,
+    // undone together.
     fun commitSelection() {
         val f = floating ?: return
         floating = null
         mode = Mode.DRAW
         if (f.place.changed) {
-            push(Transform(f.layer, f.mask, f.place.copy()))
+            val batch = if (f.lifted.size > 1) Any() else null
+            for ((l, _) in f.lifted) push(Transform(l, f.mask, f.place.copy()).also { it.batch = batch })
             f.mask?.let { selMask = transformMask(it, f.place) }
         }
-        f.lifted.recycle()
+        f.recycle()
         invalidate()
     }
 
@@ -1557,7 +1643,7 @@ class PaintView(context: Context) : View(context) {
         commitSelection()
         val l = layers[active]
         val copy = Layer("${l.name} Kopie", l.bitmap.copy(Bitmap.Config.ARGB_8888, true), l.bitmap.copy(Bitmap.Config.ARGB_8888, false))
-            .copyProps(l)
+            .copyProps(l).also { it.text = textOf(l) }
         l.mask?.let { copy.mask = Layer(it.name, it.bitmap.copy(Bitmap.Config.ARGB_8888, true), it.bitmap.copy(Bitmap.Config.ARGB_8888, false)) }
         insertAbove(copy)
     }
@@ -1704,14 +1790,18 @@ class PaintView(context: Context) : View(context) {
         if (f != null) {
             floating = null
             mode = Mode.DRAW
-            f.lifted.recycle()
+            f.recycle()
             invalidate()
             return
         }
         if (history.isEmpty()) return
-        val op = history.removeAt(history.lastIndex)
-        redoStack.add(op)
-        if (undoState(op)) rebuild(op.layer)
+        val batch = history.last().batch
+        var op: Op
+        do {
+            op = history.removeAt(history.lastIndex)
+            redoStack.add(op)
+            if (undoState(op)) rebuild(op.layer)
+        } while (batch != null && history.lastOrNull()?.batch === batch)
         if (op !is Select) onEdit()
         onNote("Rückgängig: " + stepLabel(history.size))
     }
@@ -1719,13 +1809,17 @@ class PaintView(context: Context) : View(context) {
     fun redo() {
         commitSelection()
         if (redoStack.isEmpty()) return
-        val op = redoStack.removeAt(redoStack.lastIndex)
-        history.add(op)
-        if (redoState(op)) {
-            render(op.layer.canvas, op)
-            checkpoint(op.layer)
-            invalidate()
-        }
+        val batch = redoStack.last().batch
+        var op: Op
+        do {
+            op = redoStack.removeAt(redoStack.lastIndex)
+            history.add(op)
+            if (redoState(op)) {
+                render(op.layer.canvas, op)
+                checkpoint(op.layer)
+                invalidate()
+            }
+        } while (batch != null && redoStack.lastOrNull()?.batch === batch)
         if (op !is Select) onEdit()
         onNote("Wiederholen: " + stepLabel(history.size - 1))
     }
@@ -1770,11 +1864,12 @@ class PaintView(context: Context) : View(context) {
             is Structure -> return "Ebenen geändert"
             is Select -> return op.label
         }
-        return "$what · ${op.layer.name}"
+        return "$what · ${if (op.batch != null) "mehrere Ebenen" else op.layer.name}"
     }
 
     // Jumps to history position n: undoes or redoes as many steps as needed. Each touched layer is rebuilt
     // once at the end instead of once per step.
+    // ponytail: counts ops, so it can stop inside a batch (part of a group transform); snap n to batch edges if that confuses.
     fun goTo(n: Int) {
         commitSelection()
         val touched = LinkedHashSet<Layer>()
@@ -1852,6 +1947,7 @@ class PaintView(context: Context) : View(context) {
         val groups = HashMap<Group, Group>() // copies too, the panel changes the live ones
         val copies = layers.map { l ->
             copy(l).copyProps(l).also { n ->
+                n.text = textOf(l)
                 n.group = l.group?.let { groups.getOrPut(it) { it.copy() } }
                 l.mask?.let { n.mask = copy(it) }
             }
@@ -1866,9 +1962,10 @@ class PaintView(context: Context) : View(context) {
 
     // Replaces the picture. Undo history and selection start empty; loaded pixels are each layer's base.
     fun load(p: Project) {
-        floating?.lifted?.recycle()
+        floating?.recycle()
         floating = null
         selPts = null
+        polyPts = null
         release()
         history.clear()
         redoStack.clear()
@@ -1929,7 +2026,7 @@ class PaintView(context: Context) : View(context) {
             if (!l.visible || clipTo?.visible == false) continue
             val m = l.mask
             val liveOp = cur?.takeIf { live && (it.layer === l || (m != null && it.layer === m)) }
-            val fl = floating?.takeIf { live && it.layer === l }
+            val fl = floating?.takeIf { live && it.of(l) != null }
             layerPaint.alpha = (l.opacity * 255).toInt()
             layerPaint.blendMode = l.blend
             if (liveOp == null && fl == null && clipTo == null && m == null) {
@@ -1949,7 +2046,7 @@ class PaintView(context: Context) : View(context) {
                     canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
                     canvas.restore()
                 }
-                fl.place.draw(canvas, fl.lifted, bitmapPaint)
+                fl.place.draw(canvas, fl.of(l)!!, bitmapPaint)
             }
             if (liveOp != null && liveOp.layer === l) render(canvas, liveOp)
             if (m != null) {
@@ -2223,6 +2320,43 @@ class PaintView(context: Context) : View(context) {
         }
         smoothP += (p - smoothP) * PRESSURE_SMOOTHING
         current?.points?.add(Point(dx, dy, smoothP, tilt, smoothV))
+    }
+
+    // Moves pt onto the guide line through (x0, y0) closest to the direction from there to pt.
+    private fun snapAlong(g: Guide, x0: Float, y0: Float) {
+        val dx = pt[0] - x0
+        val dy = pt[1] - y0
+        val d = g.direction(x0, y0, dx, dy) ?: return
+        val t = dx * d.x + dy * d.y
+        pt[0] = x0 + d.x * t
+        pt[1] = y0 + d.y * t
+    }
+
+    // Polygon corner at pt; with snapping on a guide, the edge from the corner before follows the guide.
+    private fun polyCorner(pts: List<Point>): Point {
+        val g = guide?.takeIf { snap }
+        if (g != null && pts.size >= 2) pts[pts.size - 2].let { snapAlong(g, it.x, it.y) }
+        return Point(pt[0], pt[1], 1f)
+    }
+
+    // Polygon tool: each touch places a corner (the pen can still drag it). Touching the first corner closes the
+    // polygon (filled if shapes are filled), touching the last one again ends it open; either draws it as one stroke.
+    private fun polygonDown(sx: Float, sy: Float, l: Layer, erase: Boolean) {
+        val pts = polyPts ?: arrayListOf<Point>().also { polyPts = it }
+        fun near(p: Point) = floatArrayOf(p.x, p.y).also { docToScreen.mapPoints(it) }.let { hypot(it[0] - sx, it[1] - sy) < GRAB_PX }
+        val closed = pts.size >= 3 && near(pts[0])
+        if (closed || (pts.size >= 2 && near(pts.last()))) {
+            polyPts = null
+            pointerId = -1
+            val c = FloatArray(pts.size * 2).also { for ((k, p) in pts.withIndex()) { it[2 * k] = p.x; it[2 * k + 1] = p.y } }
+            finishStroke(Stroke(
+                l, color, size, strokeBrush(), erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
+                fill = shapeFill && closed, mask = selMask,
+            ).apply { points.addAll(polyPoints(c, closed, 1f)) })
+            return
+        }
+        pts.add(Point(pt[0], pt[1], 1f))
+        pts[pts.lastIndex] = polyCorner(pts)
     }
 
     // Moves pt onto the ruler edge of the stroke in progress, if it runs along one.

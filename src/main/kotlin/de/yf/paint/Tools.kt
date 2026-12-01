@@ -26,7 +26,7 @@ import kotlin.math.sqrt
 enum class Tool(val label: String) {
     BRUSH("Pinsel"), FILL("Füllen"),
     LINEAR("Verlauf linear"), RADIAL("Verlauf radial"), SWEEP("Verlauf kreisförmig"),
-    LINE("Linie"), RECT("Rechteck"), ELLIPSE("Ellipse"), LASSO("Lasso-Füllen"), LIQUIFY("Verflüssigen"), TEXT("Text");
+    LINE("Linie"), RECT("Rechteck"), ELLIPSE("Ellipse"), POLYGON("Polygon"), LASSO("Lasso-Füllen"), LIQUIFY("Verflüssigen"), TEXT("Text");
 
     val gradient get() = this == LINEAR || this == RADIAL || this == SWEEP
     val shape get() = this == LINE || this == RECT || this == ELLIPSE
@@ -93,6 +93,37 @@ fun shapePoints(tool: Tool, x0: Float, y0: Float, x1: Float, y1: Float, p: Float
         else -> line(x0, y0, x1, y1, true)
     }
     return out
+}
+
+// Points along the straight edges between corners (x, y pairs), back to the first one if closed.
+fun polyPoints(c: FloatArray, closed: Boolean, p: Float): List<PaintView.Point> {
+    val n = c.size / 2
+    val out = ArrayList<PaintView.Point>()
+    for (k in 0 until if (closed) n else n - 1) {
+        val e = (k + 1) % n
+        // Each edge without its start, which the edge before already has.
+        out.addAll(shapePoints(Tool.LINE, c[2 * k], c[2 * k + 1], c[2 * e], c[2 * e + 1], p).let { if (k > 0) it.drop(1) else it })
+    }
+    if (n == 1) out.add(PaintView.Point(c[0], c[1], p))
+    return out
+}
+
+// A rectangle or ellipse fitted into a four-corner outline q (from Guide.quad): the outline itself, or the ellipse
+// the quad's perspective makes of a circle in a square.
+fun quadPoints(tool: Tool, q: FloatArray, p: Float): List<PaintView.Point> {
+    if (tool != Tool.ELLIPSE) return polyPoints(q, true, p)
+    val m = Matrix().apply { setPolyToPoly(floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f), 0, q, 0, 4) }
+    var len = 0f
+    for (k in 0..3) len += hypot(q[(2 * k + 2) % 8] - q[2 * k], q[(2 * k + 3) % 8] - q[2 * k + 1])
+    val n = maxOf(16, (len * PI / 8).toInt())
+    val c = FloatArray(2 * (n + 1))
+    for (i in 0..n) {
+        val a = 2 * PI * i / n
+        c[2 * i] = 0.5f + 0.5f * cos(a).toFloat()
+        c[2 * i + 1] = 0.5f + 0.5f * sin(a).toFloat()
+    }
+    m.mapPoints(c)
+    return List(n + 1) { PaintView.Point(c[2 * it], c[2 * it + 1], p) }
 }
 
 // Hold-to-shape: a freehand stroke that is nearly a straight line, an ellipse or a rectangle becomes that shape,
@@ -191,6 +222,15 @@ fun floodFill(px: IntArray, w: Int, h: Int, x: Int, y: Int, tolerance: Float): T
     }
     return Triple(Bitmap.createBitmap(out, bw, bh, Bitmap.Config.ARGB_8888).extractAlpha(), left, topY)
 }
+
+// What a text layer was made of, so the text can be edited again: textBitmap's input, its size (w × h, margin pad)
+// and where it sits in the document (matrix, from that bitmap into the document).
+data class TextSpec(
+    val text: String, val size: Float, val color: Int, val family: String, val bold: Boolean,
+    val pad: Int, val w: Int, val h: Int, val matrix: Matrix,
+)
+
+fun textName(text: String) = "Text: ${text.lines().first().take(16)}"
 
 // Text (may have several lines) as a bitmap, with a margin for glyphs that reach past their advance (cursive).
 // pad = that margin; the text's top-left is at (pad, pad).

@@ -6,6 +6,7 @@ import android.app.Dialog
 import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -824,6 +825,28 @@ class MainActivity : Activity() {
         }
     }
 
+    // Copied pixels also go to Android's clipboard, as a PNG in cache/share/ handed out by the FileProvider (the
+    // clipboard grants read access to the app that pastes). One file, overwritten by each copy.
+    private val clipFile get() = File(File(cacheDir, "share").apply { mkdirs() }, "Zwischenablage.png")
+    private val clipUri get() = FileProvider.getUriForFile(this, "$packageName.share", clipFile)
+    private val clipboard get() = getSystemService(ClipboardManager::class.java)
+
+    private fun copyToSystem(b: Bitmap) {
+        thread {
+            val ok = runCatching { clipFile.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) } }.isSuccess
+            runOnUiThread { if (ok) clipboard.setPrimaryClip(ClipData.newUri(contentResolver, "YFPaint", clipUri)) }
+        }
+    }
+
+    private fun clipHasImage() = clipboard.primaryClipDescription?.hasMimeType("image/*") == true
+
+    // Our own copy goes back where it was copied from; a picture another app copied is imported like a file.
+    private fun pasteClip() {
+        val uri = clipboard.primaryClip?.takeIf { it.description.hasMimeType("image/*") }?.getItemAt(0)?.uri
+        if (uri == null || (uri == clipUri && paintView.hasClipboard)) return paintView.paste()
+        importImage(uri, "Eingefügt")
+    }
+
     // Dark mode switched (system setting or the gallery's design menu): same picture and undo history, new toolbars.
     // A dark mode switch builds the UI again. The old look lies over the new one as a picture and fades out, so the
     // colors blend instead of jumping. The picture is a PixelCopy of the window as shown (a software draw of the views
@@ -1149,7 +1172,7 @@ class MainActivity : Activity() {
             gridMenu(toolButton, listOf(
                 "Malen" to listOf(Tool.BRUSH, Tool.FILL, Tool.LIQUIFY, Tool.TEXT).map(::tile),
                 "Verläufe" to listOf(Tool.LINEAR, Tool.RADIAL, Tool.SWEEP).map(::tile),
-                "Formen" to listOf(Tool.LINE, Tool.RECT, Tool.ELLIPSE, Tool.LASSO).map(::tile),
+                "Formen" to listOf(Tool.LINE, Tool.RECT, Tool.ELLIPSE, Tool.POLYGON, Tool.LASSO).map(::tile),
             ), footer = listOf(Tile("Optionen…", R.drawable.ic_settings) { toolOptions() }))
         }
         symButton.setOnClickListener {
@@ -1570,6 +1593,7 @@ class MainActivity : Activity() {
         Tool.LINE -> R.drawable.ic_line
         Tool.RECT -> R.drawable.ic_rect
         Tool.ELLIPSE -> R.drawable.ic_ellipse
+        Tool.POLYGON -> R.drawable.ic_polygon
         Tool.LASSO -> R.drawable.ic_lasso_fill
         Tool.LIQUIFY -> R.drawable.ic_liquify
         Tool.TEXT -> R.drawable.ic_text
@@ -2575,13 +2599,20 @@ class MainActivity : Activity() {
                 Tile("Ausschneiden", R.drawable.ic_scissors) { pv.selectionToLayer(cut = true) },
                 Tile("Alle Ebenen kopieren", R.drawable.ic_layers) { pv.selectionToLayer(merged = true) },
             )).takeIf { sel },
+            // Which layers transform, distort and warp lift (copy and cut stay with the active layer).
+            ("Transformieren für" to listOfNotNull(
+                Tile(TransformScope.LAYER.label, R.drawable.ic_image,selected = pv.transformScope == TransformScope.LAYER) { pv.transformScope = TransformScope.LAYER },
+                Tile(TransformScope.GROUP.label, R.drawable.ic_folder, selected = pv.transformScope == TransformScope.GROUP) { pv.transformScope = TransformScope.GROUP }
+                    .takeIf { pv.layers[pv.active].group != null },
+                Tile(TransformScope.ALL.label, R.drawable.ic_layers, selected = pv.transformScope == TransformScope.ALL) { pv.transformScope = TransformScope.ALL },
+            )).takeIf { pv.layers.size > 1 },
             ("Bearbeiten" + what) to listOfNotNull(
                 Tile(TransformKind.FREE.label, R.drawable.ic_move) { pv.startTransform(TransformKind.FREE) },
                 Tile(TransformKind.DISTORT.label, R.drawable.ic_distort) { pv.startTransform(TransformKind.DISTORT) },
                 Tile(TransformKind.WARP.label, R.drawable.ic_warp) { pv.startTransform(TransformKind.WARP) },
-                Tile("Kopieren", R.drawable.ic_copy) { pv.copySelection() },
-                Tile("Ausschneiden", R.drawable.ic_scissors) { pv.cutSelection() },
-                Tile("Einfügen (neue Ebene)", R.drawable.ic_clipboard) { pv.paste() }.takeIf { pv.hasClipboard },
+                Tile("Kopieren", R.drawable.ic_copy) { pv.copySelection()?.let { copyToSystem(it) } },
+                Tile("Ausschneiden", R.drawable.ic_scissors) { pv.cutSelection()?.let { copyToSystem(it) } },
+                Tile("Einfügen (neue Ebene)", R.drawable.ic_clipboard) { pasteClip() }.takeIf { pv.hasClipboard || clipHasImage() },
             ),
         ))
     }
@@ -3082,12 +3113,23 @@ class MainActivity : Activity() {
         paintView.onChange()
     }
 
-    // Text at document point (x, y): it becomes a new layer in free transform.
+    // Text at document point (x, y): it becomes a new layer in free transform. On a text layer that is still text,
+    // its text is edited instead, in its place.
     private fun textDialog(x: Float, y: Float) {
+        val editing = paintView.textAt(x, y)
+        val old = editing?.let { paintView.textOf(it) }
+        if (old != null) {
+            textSize = old.size
+            textFont = FONTS.indexOfFirst { it.second == old.family }.coerceAtLeast(0)
+            textBold = old.bold
+        }
         val input = EditText(this).apply {
             hint = "Text"
             minLines = 2
+            old?.let { setText(it.text) }
         }
+        // Editing keeps the text's color unless asked; the color may have changed since it was placed.
+        val recolor = CheckBox(this).apply { text = "Aktuelle Farbe nehmen" }.takeIf { old != null && old.color != paintView.color }
         val sizeLabel = TextView(this)
         fun showSize() { sizeLabel.text = "Größe: ${textSize.roundToInt()} px" }
         showSize()
@@ -3116,12 +3158,14 @@ class MainActivity : Activity() {
             })
             addView(HorizontalScrollView(this@MainActivity).apply { addView(fonts) })
             addView(bold)
-            addView(TextView(this@MainActivity).apply {
-                text = "Danach mit dem Stift verschieben, mit zwei Fingern drehen und skalieren, Auswahl ▸ Fertig."
+            recolor?.let { addView(it) }
+            if (old == null) addView(TextView(this@MainActivity).apply {
+                text = "Danach mit dem Stift verschieben, mit zwei Fingern drehen und skalieren, Auswahl ▸ Fertig. " +
+                    "Später mit dem Text-Werkzeug darauf tippen, um ihn zu ändern."
             })
         }
         AlertDialog.Builder(this)
-            .setTitle("Text")
+            .setTitle(if (old != null) "Text ändern" else "Text")
             .setView(ScrollView(this).apply { addView(padded(box)) })
             .setPositiveButton("OK") { _, _ ->
                 val text = input.text.toString().trimEnd()
@@ -3129,9 +3173,11 @@ class MainActivity : Activity() {
                 textBold = bold.isChecked
                 if (text.isBlank()) return@setPositiveButton
                 try {
-                    val face = Typeface.create(FONTS[textFont].second, if (textBold) Typeface.BOLD else Typeface.NORMAL)
-                    val (b, pad) = textBitmap(text, textSize, paintView.color, face)
-                    paintView.placeImage(b, x - pad, y - pad, "Text: ${text.lines().first().take(16)}")
+                    val family = FONTS[textFont].second
+                    val color = if (old != null && recolor?.isChecked != true) old.color else paintView.color
+                    val (b, pad) = textBitmap(text, textSize, color, Typeface.create(family, if (textBold) Typeface.BOLD else Typeface.NORMAL))
+                    val spec = TextSpec(text, textSize, color, family, textBold, pad, b.width, b.height, Matrix())
+                    if (editing != null) paintView.editText(editing, spec, b) else paintView.placeImage(b, x - pad, y - pad, textName(text), spec)
                     b.recycle()
                 } catch (e: Throwable) {
                     note("Text geht nicht: ${e.message ?: e.javaClass.simpleName}", long = true)
