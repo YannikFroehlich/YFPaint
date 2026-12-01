@@ -161,7 +161,11 @@ class PaintView(context: Context) : View(context) {
 
     // History entries. Undo replays all ops of a layer, so every op must render the same way every time.
     // mask (where present): the selection when the op was made; the op only changes pixels inside it.
-    sealed class Op(val layer: Layer)
+    // batch: ops that were one action on several layers (a transform of a group) share it; undo and redo take them
+    // back and bring them back together.
+    sealed class Op(val layer: Layer) {
+        var batch: Any? = null
+    }
     // seed: stamp randomness, identical on every replay. lockAlpha, curves, sym: as they were when the stroke was drawn.
     // fill: also fill the area inside the points (filled shapes). outline = false: only the fill (lasso fill).
     class Stroke(
@@ -208,7 +212,11 @@ class PaintView(context: Context) : View(context) {
     class Select(layer: Layer, val before: Bitmap?, val after: Bitmap?, val label: String) : Op(layer)
 
     // Pixels lifted off their layer, floating until committed.
-    private class Floating(val layer: Layer, val mask: Bitmap?, val lifted: Bitmap, val place: Placement)
+    // lifted: each layer that moves with its pixels (one, or a whole group or all layers), all in the same place.
+    private class Floating(val lifted: List<Pair<Layer, Bitmap>>, val mask: Bitmap?, val place: Placement) {
+        fun of(l: Layer) = lifted.firstOrNull { it.first === l }?.second
+        fun recycle() = lifted.forEach { it.second.recycle() }
+    }
 
     // Front-buffered layer for the stroke in progress; null = draw it here (slower, but always exact).
     var wet: WetLayer? = null
@@ -1475,15 +1483,25 @@ class PaintView(context: Context) : View(context) {
 
     // --- Transform ---
 
-    // Lifts the selected pixels of the active layer (or all of it) so they can be moved, distorted or warped.
-    // whole: the whole layer even if there is a selection.
+    // Which layers a transform lifts: the active one, its whole group, or all layers (adjustment layers have no pixels).
+    var transformScope = TransformScope.LAYER
+
+    // Lifts the selected pixels of the active layer (or all of it) so they can be moved, distorted or warped; with
+    // transformScope those of its group or of all layers, which then move as one.
+    // whole: only the active layer, all of it even if there is a selection.
     fun startTransform(kind: TransformKind, whole: Boolean = false) {
         commitSelection()
         cancelSelect()
-        val l = layers[active]
+        val a = layers[active]
+        val ls = when {
+            whole -> listOf(a)
+            transformScope == TransformScope.GROUP && a.group != null -> layers.filter { it.group === a.group }
+            transformScope == TransformScope.ALL -> layers.toList()
+            else -> listOf(a)
+        }.filter { it.adjust == null }
         val m = if (whole) null else selMask
-        val r = (if (m != null) Masks.bounds(m) else Masks.contentBounds(l.bitmap)) ?: return
-        floating = Floating(l, m, Masks.lift(l.bitmap, m, r), Placement(kind, r))
+        val r = (if (m != null) Masks.bounds(m) else ls.mapNotNull { Masks.contentBounds(it.bitmap) }.reduceOrNull { u, b -> u.apply { union(b) } }) ?: return
+        floating = Floating(ls.map { it to Masks.lift(it.bitmap, m, r) }, m, Placement(kind, r))
         mode = Mode.TRANSFORM
         invalidate()
     }
@@ -1493,16 +1511,18 @@ class PaintView(context: Context) : View(context) {
         invalidate()
     }
 
-    // Puts floating pixels down where they are; the selection moves along.
+    // Puts floating pixels down where they are; the selection moves along. Several layers: one Transform each,
+    // undone together.
     fun commitSelection() {
         val f = floating ?: return
         floating = null
         mode = Mode.DRAW
         if (f.place.changed) {
-            push(Transform(f.layer, f.mask, f.place.copy()))
+            val batch = if (f.lifted.size > 1) Any() else null
+            for ((l, _) in f.lifted) push(Transform(l, f.mask, f.place.copy()).also { it.batch = batch })
             f.mask?.let { selMask = transformMask(it, f.place) }
         }
-        f.lifted.recycle()
+        f.recycle()
         invalidate()
     }
 
@@ -1723,14 +1743,18 @@ class PaintView(context: Context) : View(context) {
         if (f != null) {
             floating = null
             mode = Mode.DRAW
-            f.lifted.recycle()
+            f.recycle()
             invalidate()
             return
         }
         if (history.isEmpty()) return
-        val op = history.removeAt(history.lastIndex)
-        redoStack.add(op)
-        if (undoState(op)) rebuild(op.layer)
+        val batch = history.last().batch
+        var op: Op
+        do {
+            op = history.removeAt(history.lastIndex)
+            redoStack.add(op)
+            if (undoState(op)) rebuild(op.layer)
+        } while (batch != null && history.lastOrNull()?.batch === batch)
         if (op !is Select) onEdit()
         onNote("Rückgängig: " + stepLabel(history.size))
     }
@@ -1738,13 +1762,17 @@ class PaintView(context: Context) : View(context) {
     fun redo() {
         commitSelection()
         if (redoStack.isEmpty()) return
-        val op = redoStack.removeAt(redoStack.lastIndex)
-        history.add(op)
-        if (redoState(op)) {
-            render(op.layer.canvas, op)
-            checkpoint(op.layer)
-            invalidate()
-        }
+        val batch = redoStack.last().batch
+        var op: Op
+        do {
+            op = redoStack.removeAt(redoStack.lastIndex)
+            history.add(op)
+            if (redoState(op)) {
+                render(op.layer.canvas, op)
+                checkpoint(op.layer)
+                invalidate()
+            }
+        } while (batch != null && redoStack.lastOrNull()?.batch === batch)
         if (op !is Select) onEdit()
         onNote("Wiederholen: " + stepLabel(history.size - 1))
     }
@@ -1794,6 +1822,7 @@ class PaintView(context: Context) : View(context) {
 
     // Jumps to history position n: undoes or redoes as many steps as needed. Each touched layer is rebuilt
     // once at the end instead of once per step.
+    // ponytail: counts ops, so it can stop inside a batch (part of a group transform); snap n to batch edges if that confuses.
     fun goTo(n: Int) {
         commitSelection()
         val touched = LinkedHashSet<Layer>()
@@ -1885,7 +1914,7 @@ class PaintView(context: Context) : View(context) {
 
     // Replaces the picture. Undo history and selection start empty; loaded pixels are each layer's base.
     fun load(p: Project) {
-        floating?.lifted?.recycle()
+        floating?.recycle()
         floating = null
         selPts = null
         polyPts = null
@@ -1949,7 +1978,7 @@ class PaintView(context: Context) : View(context) {
             if (!l.visible || clipTo?.visible == false) continue
             val m = l.mask
             val liveOp = cur?.takeIf { live && (it.layer === l || (m != null && it.layer === m)) }
-            val fl = floating?.takeIf { live && it.layer === l }
+            val fl = floating?.takeIf { live && it.of(l) != null }
             layerPaint.alpha = (l.opacity * 255).toInt()
             layerPaint.blendMode = l.blend
             if (liveOp == null && fl == null && clipTo == null && m == null) {
@@ -1969,7 +1998,7 @@ class PaintView(context: Context) : View(context) {
                     canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
                     canvas.restore()
                 }
-                fl.place.draw(canvas, fl.lifted, bitmapPaint)
+                fl.place.draw(canvas, fl.of(l)!!, bitmapPaint)
             }
             if (liveOp != null && liveOp.layer === l) render(canvas, liveOp)
             if (m != null) {

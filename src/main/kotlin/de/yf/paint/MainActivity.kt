@@ -2599,6 +2599,13 @@ class MainActivity : Activity() {
                 Tile("Ausschneiden", R.drawable.ic_scissors) { pv.selectionToLayer(cut = true) },
                 Tile("Alle Ebenen kopieren", R.drawable.ic_layers) { pv.selectionToLayer(merged = true) },
             )).takeIf { sel },
+            // Which layers transform, distort and warp lift (copy and cut stay with the active layer).
+            ("Transformieren für" to listOfNotNull(
+                Tile(TransformScope.LAYER.label, R.drawable.ic_image,selected = pv.transformScope == TransformScope.LAYER) { pv.transformScope = TransformScope.LAYER },
+                Tile(TransformScope.GROUP.label, R.drawable.ic_folder, selected = pv.transformScope == TransformScope.GROUP) { pv.transformScope = TransformScope.GROUP }
+                    .takeIf { pv.layers[pv.active].group != null },
+                Tile(TransformScope.ALL.label, R.drawable.ic_layers, selected = pv.transformScope == TransformScope.ALL) { pv.transformScope = TransformScope.ALL },
+            )).takeIf { pv.layers.size > 1 },
             ("Bearbeiten" + what) to listOfNotNull(
                 Tile(TransformKind.FREE.label, R.drawable.ic_move) { pv.startTransform(TransformKind.FREE) },
                 Tile(TransformKind.DISTORT.label, R.drawable.ic_distort) { pv.startTransform(TransformKind.DISTORT) },

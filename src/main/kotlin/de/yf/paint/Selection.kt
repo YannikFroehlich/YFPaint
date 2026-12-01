@@ -25,6 +25,8 @@ enum class SelCombine(val label: String, val short: String) {
 
 enum class TransformKind(val label: String) { FREE("Transformieren"), DISTORT("Verzerren"), WARP("Verformen") }
 
+enum class TransformScope(val label: String) { LAYER("Ebene"), GROUP("Gruppe"), ALL("Alle Ebenen") }
+
 // A selection is a document-size ALPHA_8 mask: 255 = selected, 0 = not, in between = soft edge.
 // Masks are never changed once made; every edit makes a new one, so ops can keep a reference.
 object Masks {
