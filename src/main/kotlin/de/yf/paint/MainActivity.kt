@@ -1145,9 +1145,10 @@ class MainActivity : Activity() {
             fun tile(t: Tool) = Tile(t.label, if (t == Tool.BRUSH) R.drawable.ic_brush else toolIcon(t), selected = pv.tool == t) {
                 pv.tool = t
                 pv.cancelSelect()
+                if (t == Tool.CLONE) note("Klonstempel: antippen setzt die Quelle, Stift ruhig halten eine neue", long = true)
             }
             gridMenu(toolButton, listOf(
-                "Malen" to listOf(Tool.BRUSH, Tool.FILL, Tool.LIQUIFY, Tool.TEXT).map(::tile),
+                "Malen" to listOf(Tool.BRUSH, Tool.FILL, Tool.CLONE, Tool.LIQUIFY, Tool.TEXT).map(::tile),
                 "Verläufe" to listOf(Tool.LINEAR, Tool.RADIAL, Tool.SWEEP).map(::tile),
                 "Formen" to listOf(Tool.LINE, Tool.RECT, Tool.ELLIPSE, Tool.LASSO).map(::tile),
             ), footer = listOf(Tile("Optionen…", R.drawable.ic_settings) { toolOptions() }))
@@ -1572,6 +1573,7 @@ class MainActivity : Activity() {
         Tool.ELLIPSE -> R.drawable.ic_ellipse
         Tool.LASSO -> R.drawable.ic_lasso_fill
         Tool.LIQUIFY -> R.drawable.ic_liquify
+        Tool.CLONE -> R.drawable.ic_clone
         Tool.TEXT -> R.drawable.ic_text
     }
 
