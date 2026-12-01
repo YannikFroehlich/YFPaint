@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-YF Paint is a drawing app for Android tablets with a stylus. It is built and tested on a Samsung Galaxy Tab S7+ (SM-T970, Android 13) with S Pen. Kotlin, no UI framework: one `Activity`, one custom `View`, and only three AndroidX libraries (`graphics-core` for front-buffered rendering, `input-motionprediction`, and `androidx.core` only for `FileProvider`; graphics-core ships it anyway).
+YFPaint is a drawing app for every Android phone and tablet, with finger or stylus. It is built and tested mainly on a Samsung Galaxy Tab S7+ (SM-T970, Android 13) with S Pen; phones get their own layout. Kotlin, no UI framework: one `Activity`, one custom `View`, and only three AndroidX libraries (`graphics-core` for front-buffered rendering, `input-motionprediction`, and `androidx.core` only for `FileProvider`; graphics-core ships it anyway).
 
 ## Build and run
 
@@ -27,7 +27,7 @@ Checking a change on the tablet from the command line:
 - `adb shell input stylus tap X Y` and `adb shell input stylus swipe X1 Y1 X2 Y2 MS` draw with the pen. Plain `input tap` is a finger, which only navigates once a pen was seen (`fingerDrag` AUTO), but works for buttons and menus.
 - adb can't do multi-touch: two- and three-finger gestures (pinch, ruler, undo taps, size/opacity drag) need the user to try them.
 - `adb exec-out screencap -p > shot.png` for a screenshot (2800 × 1752); `adb shell screenrecord --time-limit 5 /sdcard/x.mp4`, then `adb pull`, to check an animation frame by frame. In Git Bash, prefix commands with device paths with `MSYS_NO_PATHCONV=1`.
-- `adb shell run-as de.yf.paint ls files/pictures` lists the gallery (debug build only).
+- `adb shell run-as de.yfserver.paint ls files/pictures` lists the gallery (debug build only).
 
 ## Project layout
 
@@ -76,7 +76,7 @@ UI strings and the README are German; code comments are English. Sources and doc
 
 **Transform.** `startTransform(kind)` lifts the masked pixels (or the layer's content bounds) into `floating`; a `Placement` says where they go (FREE: matrix, DISTORT: 4 corners via `setPolyToPoly`, WARP: 4×4 `drawBitmapMesh`). `commitSelection()` pushes a `Transform` op (which lifts and redraws again on replay) and moves the selection mask the same way; undo while floating cancels. Most actions (`active =`, `undo`, `export`, `snapshot`, ...) commit floating pixels first.
 
-**Placing pictures.** Text (`textBitmap`, via `Tool.TEXT` → `onText` → dialog in `MainActivity`) and imported images (`decodeImage`, gallery or camera) go through `placeImage`: a new layer whose `base` holds the pixels (a `Structure` op), then `startTransform(FREE, whole = true)`. Text is pixels from then on. An image another app shares to YF Paint (`ACTION_SEND image/*`) is imported the same way: `MainActivity` is `singleTask`, so it reaches the running instance through `onNewIntent` (a second instance would autosave over the same file); `sharedUri` waits in `importShared()` until the restore and the first layout are done, and a recreated activity or one reopened from recents ignores its old share. **Sharing out** (`sharePicture`): `export()` as PNG into `cacheDir/share/`, handed out by `FileProvider` (authority `<applicationId>.share`, `res/xml/share_paths.xml`), `ClipData` set so the read grant survives the chooser.
+**Placing pictures.** Text (`textBitmap`, via `Tool.TEXT` → `onText` → dialog in `MainActivity`) and imported images (`decodeImage`, gallery or camera) go through `placeImage`: a new layer whose `base` holds the pixels (a `Structure` op), then `startTransform(FREE, whole = true)`. Text is pixels from then on. An image another app shares to YFPaint (`ACTION_SEND image/*`) is imported the same way: `MainActivity` is `singleTask`, so it reaches the running instance through `onNewIntent` (a second instance would autosave over the same file); `sharedUri` waits in `importShared()` until the restore and the first layout are done, and a recreated activity or one reopened from recents ignores its old share. **Sharing out** (`sharePicture`): `export()` as PNG into `cacheDir/share/`, handed out by `FileProvider` (authority `<applicationId>.share`, `res/xml/share_paths.xml`), `ClipData` set so the read grant survives the chooser.
 
 **Guides (`Guides.kt`).** `PaintView.guide` (1/2/3-point perspective or isometric; `pts` = vanishing points or grid origin in document coordinates) is drawn outside the doc clip so points beyond the canvas stay visible. `Mode.GUIDE` lets the pen drag the points. With `snap`, a brush stroke waits until it moved `SNAP_DECIDE_PX` on screen, picks the guide line closest to that direction (`Guide.direction`), then `add()` projects every point onto it. The guide is saved in the project, not in the history; crop and resize move its points along (`remap`). `ColorWheel` (same file) is the color dialog's hue/saturation disc.
 

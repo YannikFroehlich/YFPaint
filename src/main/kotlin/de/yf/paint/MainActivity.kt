@@ -106,7 +106,7 @@ private val BACKUP_NAME = Regex("""\d+(\.yfpaint|\.png|\.name|-frames/\d+\.jpg|-
 // VERSION_EVERY_MS while painting. The newest MAX_AUTO_VERSIONS automatic ones are kept, named ones until deleted.
 private const val VERSION_EVERY_MS = 10 * 60_000L
 private const val MAX_AUTO_VERSIONS = 20
-// Largest single file a restore writes; anything bigger is not from YF Paint.
+// Largest single file a restore writes; anything bigger is not from YFPaint.
 private const val MAX_BACKUP_ENTRY = 1L shl 30
 
 private fun pictures(n: Int) = if (n == 1) "1 Bild" else "$n Bilder"
@@ -661,7 +661,7 @@ class MainActivity : Activity() {
     // One thread, saves run in order: an older snapshot can never overwrite a newer one.
     private val autosaveQueue = Executors.newSingleThreadExecutor()
     private var restored = false
-    private var sharedUri: Uri? = null // shared to YF Paint, waiting for importShared()
+    private var sharedUri: Uri? = null // shared to YFPaint, waiting for importShared()
     private val prefs by lazy { getSharedPreferences("tools", MODE_PRIVATE) }
     // snapshot() commits a floating selection, so while one floats the save waits instead of interrupting it.
     private val autosaveSoon = object : Runnable {
@@ -786,7 +786,7 @@ class MainActivity : Activity() {
     private fun sharedImage(i: Intent?): Uri? =
         if (i?.action == Intent.ACTION_SEND) i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) else null
 
-    // A picture another app shared to YF Paint ("Teilen"): a new layer in the open picture, like "Bild importieren",
+    // A picture another app shared to YFPaint ("Teilen"): a new layer in the open picture, like "Bild importieren",
     // once the picture is restored (which calls this again) and laid out.
     private fun importShared() {
         val uri = sharedUri ?: return
@@ -1198,7 +1198,7 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.CENTER
             foreground = highlight(10f)
             springy()
-            contentDescription = "YF Paint: Galerie"
+            contentDescription = "YFPaint: Galerie"
             tooltipText = "Galerie"
             setOnClickListener { gallery() }
         }
@@ -3505,7 +3505,7 @@ class MainActivity : Activity() {
             count.text = "${pictures(ids.size)} · alles automatisch gespeichert"
         }
         fill(null)
-        val wordmark = SpannableString("YF Paint").apply { setSpan(StyleSpan(Typeface.BOLD), 0, 2, 0) }
+        val wordmark = SpannableString("YFPaint").apply { setSpan(StyleSpan(Typeface.BOLD), 0, 2, 0) }
         // fitsSystemWindows replaces a view's padding with the insets, so it sits on a wrapper around the padded column.
         dialog.setContentView(FrameLayout(this).apply { fitsSystemWindows = true }.also { it.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3515,7 +3515,7 @@ class MainActivity : Activity() {
                 addView(ImageView(this@MainActivity).apply {
                     setImageResource(R.drawable.logo)
                     scaleType = ImageView.ScaleType.FIT_CENTER
-                    contentDescription = "YF Paint"
+                    contentDescription = "YFPaint"
                 }, LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()))
                 // Phone: no room for the wordmark, and "Öffnen" is an icon.
                 addView(uiText("", 22f, TEXT).apply {
