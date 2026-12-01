@@ -15,7 +15,8 @@ android {
     namespace = "de.yf.paint"
     compileSdk = 36
     defaultConfig {
-        applicationId = "de.yf.paint"
+        // Package name registered for Android developer verification (de.yf.paint was taken). Namespace stays.
+        applicationId = "de.yfserver.paint"
         minSdk = 30
         targetSdk = 36
         versionCode = commits
