@@ -762,27 +762,37 @@ class PaintView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        // Samsung One UI sends custom MotionEvent actions (211-214) when the S Pen side button is held while touching.
+        val rawAction = e.actionMasked
+        val samsungPenBtn = rawAction in 211..214
+        val action = when (rawAction) {
+            211 -> MotionEvent.ACTION_DOWN
+            212 -> MotionEvent.ACTION_UP
+            213 -> MotionEvent.ACTION_MOVE
+            214 -> MotionEvent.ACTION_CANCEL
+            else -> rawAction
+        }
         // record() throws on an event stream it considers inconsistent; a missed prediction is harmless.
         runCatching { predictor.record(e) }
-        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+        if (action == MotionEvent.ACTION_DOWN) {
             viewAnim?.cancel()
             flashAnim?.cancel()
         }
         trackTap(e)
         // A pinch cancels a one-finger action that its first finger just started.
         if (twoFingers(e) && !activePen) release()
-        when (e.actionMasked) {
+        when (action) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = e.actionIndex
                 val tool = e.getToolType(i)
-                if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) stylusSeen = true
+                if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER || samsungPenBtn) stylusSeen = true
                 removeCallbacks(longPress)
                 if (picking && pointerId == -1 && e.pointerCount == 1) {
                     toDoc(e.getX(i), e.getY(i))
                     pickAt(pt[0], pt[1])
                     return true
                 }
-                val oneFinger = tool == MotionEvent.TOOL_TYPE_FINGER && e.pointerCount == 1
+                val oneFinger = tool == MotionEvent.TOOL_TYPE_FINGER && e.pointerCount == 1 && !samsungPenBtn
                 if (oneFinger && !fingerDraws && fingerPick && mode == Mode.DRAW) {
                     toDoc(e.getX(i), e.getY(i))
                     lastX = pt[0]
@@ -794,14 +804,19 @@ class PaintView(context: Context) : View(context) {
                 panX = e.getX(i)
                 panY = e.getY(i)
                 // Palm rejection: fingers that don't draw only navigate. AUTO: one finger draws until a pen was used.
-                if (pointerId != -1 || (tool == MotionEvent.TOOL_TYPE_FINGER && (!fingerDraws || navIds != null))) return true
+                if (pointerId != -1 || (!samsungPenBtn && tool == MotionEvent.TOOL_TYPE_FINGER && (!fingerDraws || navIds != null))) return true
                 requestUnbufferedDispatch(e)
                 pointerId = e.getPointerId(i)
-                activePen = tool != MotionEvent.TOOL_TYPE_FINGER
+                activePen = samsungPenBtn || tool != MotionEvent.TOOL_TYPE_FINGER
                 toDoc(e.getX(i), e.getY(i))
                 when (mode) {
                     Mode.DRAW -> {
-                        val sideButton = e.buttonState and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_SECONDARY) != 0
+                        val sideButton = samsungPenBtn || e.buttonState and (
+                            MotionEvent.BUTTON_STYLUS_PRIMARY or
+                            MotionEvent.BUTTON_STYLUS_SECONDARY or
+                            MotionEvent.BUTTON_SECONDARY or
+                            MotionEvent.BUTTON_TERTIARY
+                        ) != 0
                         if (sideButton && penButton == PenButton.PICK) {
                             pickAt(pt[0], pt[1])
                             pointerId = -1
