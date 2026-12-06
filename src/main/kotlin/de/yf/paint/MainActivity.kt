@@ -1991,72 +1991,328 @@ class MainActivity : Activity() {
 
     // Canvas size (presets or custom) and paper color. Replaces the current picture.
     private fun newPictureDialog() {
+        val dialog = Dialog(this, R.style.YF_Dialog)
+        val screenW = paintView.width.coerceAtLeast(16)
+        val screenH = paintView.height.coerceAtLeast(16)
+        data class CanvasPreset(val title: String, val w: Int, val h: Int, val kind: String)
         val presets = listOf(
-            "Bildschirm (${paintView.width} × ${paintView.height})" to (paintView.width to paintView.height),
-            "Quadrat (2048 × 2048)" to (2048 to 2048),
-            "A4 hoch, 300 dpi (2480 × 3508)" to (2480 to 3508),
-            "A4 quer, 300 dpi (3508 × 2480)" to (3508 to 2480),
-            "Full HD (1920 × 1080)" to (1920 to 1080),
-            "4K (3840 × 2160)" to (3840 to 2160),
+            CanvasPreset("Bildschirm", screenW, screenH, "screen"),
+            CanvasPreset("Quadrat", 2048, 2048, "square"),
+            CanvasPreset("A4 hoch", 2480, 3508, "paper"),
+            CanvasPreset("A4 quer", 3508, 2480, "paper"),
+            CanvasPreset("Full HD", 1920, 1080, "HD"),
+            CanvasPreset("4K", 3840, 2160, "4K"),
         )
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        box.addView(TextView(this).apply {
-            text = "Das aktuelle Bild bleibt in der Galerie."
-        })
-        val group = RadioGroup(this)
-        presets.forEachIndexed { i, (label, _) -> group.addView(RadioButton(this).apply { id = i + 1; text = label }) }
-        val customId = presets.size + 1
-        group.addView(RadioButton(this).apply { id = customId; text = "Eigene Größe" })
-        group.check(1)
-        box.addView(group)
-        fun number(hint: String) = EditText(this).apply {
-            this.hint = hint
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setOnFocusChangeListener { _, focused -> if (focused) group.check(customId) }
-        }
-        val wIn = number("Breite")
-        val hIn = number("Höhe")
-        box.addView(LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(wIn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(TextView(this@MainActivity).apply { text = " × " })
-            addView(hIn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        })
+        val paperPresets = listOf(
+            "Weiß" to 0xFFFFFFFF.toInt(),
+            "Creme" to 0xFFFAF6EE.toInt(),
+            "Hellgrau" to 0xFFE8E6E1.toInt(),
+            "Kraftpapier" to 0xFFD6C5A9.toInt(),
+            "Grau" to 0xFF4A4D52.toInt(),
+            "Anthrazit" to 0xFF1E2024.toInt(),
+            "Schwarz" to 0xFF000000.toInt(),
+        )
         var paper = paintView.paper
-        val paperButton = Button(this).apply { text = "Papierfarbe" }
-        fun showPaper() {
-            paperButton.setBackgroundColor(paper)
-            paperButton.setTextColor(if (Color.luminance(paper) > 0.5f) Color.BLACK else Color.WHITE)
-        }
-        showPaper()
-        paperButton.setOnClickListener { pickColor(paperButton, paper) { paper = it; showPaper() } }
-        box.addView(paperButton)
+        var syncingInputs = false
+        var selectedPreset = 0
 
-        AlertDialog.Builder(this)
-            .setTitle("Neues Bild")
-            .setView(ScrollView(this).apply { addView(padded(box)) })
-            .setPositiveButton("Erstellen") { _, _ ->
-                val (w, h) = if (group.checkedRadioButtonId == customId) {
-                    (wIn.text.toString().toIntOrNull() ?: 0) to (hIn.text.toString().toIntOrNull() ?: 0)
+        fun gap(top: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (top * dp).toInt() }
+        fun section(label: String) = uiText(label.uppercase(), 11f, MUTED, medium = true).apply { letterSpacing = 0.08f }
+        fun gcd(a: Int, b: Int): Int = if (b == 0) a else gcd(b, a % b)
+
+        // Proportional mini-canvas preview that updates with the chosen paper color and selection state.
+        class PresetPreview(val preset: CanvasPreset) : View(this@MainActivity) {
+            var chosen = false
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+            private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textAlign = Paint.Align.CENTER
+                typeface = MEDIUM
+            }
+            override fun onDraw(c: Canvas) {
+                val pad = 4 * dp
+                val maxW = (width - 2 * pad).coerceAtLeast(1f)
+                val maxH = (height - 2 * pad).coerceAtLeast(1f)
+                val ratio = preset.w.toFloat() / preset.h.toFloat()
+                val rw: Float
+                val rh: Float
+                if (maxW / maxH > ratio) {
+                    rh = maxH
+                    rw = (rh * ratio).coerceAtLeast(12 * dp)
                 } else {
-                    presets[group.checkedRadioButtonId - 1].second
+                    rw = maxW
+                    rh = (rw / ratio).coerceAtLeast(12 * dp)
                 }
-                if (w !in 16..MAX_SIDE || h !in 16..MAX_SIDE || w.toLong() * h > MAX_PIXELS) {
-                    note("Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", long = true)
-                    return@setPositiveButton
+                val l = (width - rw) / 2f
+                val t = (height - rh) / 2f
+                val r = l + rw
+                val b = t + rh
+                val rad = 3 * dp
+                if (preset.kind == "screen") {
+                    strokePaint.strokeWidth = 1.2f * dp
+                    strokePaint.color = if (chosen) ACCENT else MUTED
+                    strokePaint.alpha = if (chosen) 180 else 110
+                    val bezel = 2.5f * dp
+                    c.drawRoundRect(l - bezel, t - bezel, r + bezel, b + bezel, rad + bezel * 0.5f, rad + bezel * 0.5f, strokePaint)
+                    strokePaint.alpha = 255
                 }
-                try {
-                    saveAutosave(leaving = true)
-                    paintView.newPicture(w, h, paper)
-                    setCurrent(newId())
-                    paintView.onEdit()
-                    changedSinceVersion = false // no version of the empty canvas
-                } catch (e: OutOfMemoryError) {
-                    note("Nicht genug Speicher für $w × $h", long = true)
+                fillPaint.color = paper
+                c.drawRoundRect(l, t, r, b, rad, rad, fillPaint)
+                strokePaint.strokeWidth = (if (chosen) 2f else 1.2f) * dp
+                strokePaint.color = if (chosen) ACCENT else BORDER
+                c.drawRoundRect(l, t, r, b, rad, rad, strokePaint)
+                val ink = if (Color.luminance(paper) > 0.5f) 0x88202226.toInt() else 0xAAFFFFFF.toInt()
+                if (preset.kind == "paper") {
+                    val fold = 6 * dp
+                    strokePaint.strokeWidth = 1.1f * dp
+                    strokePaint.color = ink
+                    c.drawLine(r - fold, t, r - fold, t + fold, strokePaint)
+                    c.drawLine(r - fold, t + fold, r, t + fold, strokePaint)
+                } else if (preset.kind == "HD" || preset.kind == "4K") {
+                    badgePaint.textSize = 9.5f * dp
+                    badgePaint.color = ink
+                    val fm = badgePaint.fontMetrics
+                    c.drawText(preset.kind, width / 2f, height / 2f - (fm.ascent + fm.descent) / 2f, badgePaint)
                 }
             }
-            .setNegativeButton("Abbrechen", null)
-            .show()
+        }
+
+        val previews = ArrayList<PresetPreview>()
+        val presetCards = ArrayList<LinearLayout>()
+        val sizeInfo = uiText("", 12f, MUTED)
+
+        fun sizeInput(hintText: String) = EditText(this).apply {
+            hint = hintText
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine()
+            textSize = 14f
+            setTextColor(TEXT)
+            setHintTextColor(MUTED)
+            gravity = Gravity.CENTER
+            background = rounded(RAISED, 10f, BORDER)
+            setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+        }
+        val wIn = sizeInput("Breite")
+        val hIn = sizeInput("Höhe")
+
+        fun updatePresetCards() {
+            presetCards.forEachIndexed { i, card ->
+                val active = i == selectedPreset
+                previews[i].chosen = active
+                previews[i].invalidate()
+                card.background = if (active) rounded((ACCENT and 0xFFFFFF) or 0x1A000000, 12f).apply {
+                    setStroke((2 * dp).toInt().coerceAtLeast(1), ACCENT)
+                } else rounded(RAISED, 12f, BORDER)
+            }
+        }
+
+        fun updateSizeInfo() {
+            val w = wIn.text.toString().toIntOrNull() ?: 0
+            val h = hIn.text.toString().toIntOrNull() ?: 0
+            selectedPreset = presets.indexOfFirst { it.w == w && it.h == h }
+            updatePresetCards()
+            if (w in 16..MAX_SIDE && h in 16..MAX_SIDE && w.toLong() * h <= MAX_PIXELS) {
+                val mp = w.toLong() * h / 1_000_000.0
+                val mpText = if (mp < 0.1) "< 0,1 MP" else "%.1f MP".format(java.util.Locale.GERMANY, mp)
+                val g = gcd(w, h)
+                val ratioText = if (w / g <= 32 && h / g <= 32) " · ${w / g}:${h / g}" else ""
+                sizeInfo.setTextColor(MUTED)
+                sizeInfo.text = "$mpText$ratioText"
+            } else {
+                sizeInfo.setTextColor(DANGER)
+                sizeInfo.text = "Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel"
+            }
+        }
+
+        fun applyPreset(i: Int) {
+            val p = presets[i]
+            syncingInputs = true
+            wIn.setText(p.w.toString())
+            hIn.setText(p.h.toString())
+            syncingInputs = false
+            updateSizeInfo()
+        }
+
+        val inputWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (!syncingInputs) updateSizeInfo()
+            }
+        }
+        wIn.addTextChangedListener(inputWatcher)
+        hIn.addTextChangedListener(inputWatcher)
+
+        val cols = if (compact) 2 else 3
+        val presetGrid = GridLayout(this).apply { columnCount = cols }
+        val cardGap = (8 * dp).toInt()
+        presets.forEachIndexed { i, p ->
+            val preview = PresetPreview(p).also { previews += it }
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding((8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt())
+                foreground = highlight(12f)
+                springy(0.96f)
+                contentDescription = "${p.title} (${p.w} × ${p.h})"
+                addView(preview, LinearLayout.LayoutParams((52 * dp).toInt(), (36 * dp).toInt()))
+                addView(uiText(p.title, 13f, TEXT, medium = true).apply {
+                    setSingleLine()
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, (6 * dp).toInt(), 0, 0)
+                })
+                addView(uiText("${p.w} × ${p.h}", 11f, MUTED).apply { setSingleLine() })
+                setOnClickListener { applyPreset(i) }
+            }
+            presetCards += card
+            presetGrid.addView(card, GridLayout.LayoutParams(
+                GridLayout.spec(i / cols),
+                GridLayout.spec(i % cols, 1f),
+            ).apply {
+                width = 0
+                setMargins(if (i % cols == 0) 0 else cardGap / 2, if (i < cols) 0 else cardGap, if (i % cols == cols - 1) 0 else cardGap / 2, 0)
+            })
+        }
+
+        val paperSwatches = ArrayList<Pair<Int, View>>()
+        val customSwatchDot = View(this)
+        val customColorHex = uiText("", 12f, TEXT, medium = true)
+        lateinit var syncPaper: () -> Unit
+        syncPaper = {
+            paperSwatches.forEach { (c, v) -> setSwatch(v, c, c == paper) }
+            customSwatchDot.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(paper)
+                setStroke(dp.toInt().coerceAtLeast(1), BORDER)
+            }
+            customColorHex.text = "#%06X".format(paper and 0xFFFFFF)
+            previews.forEach { it.invalidate() }
+        }
+
+        val swatchRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            val sz = ((if (compact) 30 else 32) * dp).toInt()
+            val sp = ((if (compact) 8 else 10) * dp).toInt()
+            paperPresets.forEachIndexed { i, (label, c) ->
+                val sw = View(this@MainActivity).apply {
+                    springy()
+                    contentDescription = "Papierfarbe $label"
+                    setOnClickListener { paper = c; syncPaper() }
+                }
+                paperSwatches += c to sw
+                addView(sw, LinearLayout.LayoutParams(sz, sz).apply { if (i > 0) marginStart = sp })
+            }
+        }
+        val customColorBtn = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.TRANSPARENT, 10f, BORDER)
+            foreground = highlight(10f)
+            springy(0.95f)
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+            contentDescription = "Eigene Papierfarbe wählen"
+            addView(customSwatchDot, LinearLayout.LayoutParams((18 * dp).toInt(), (18 * dp).toInt()))
+            addView(customColorHex, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = (8 * dp).toInt() })
+            addView(ImageView(this@MainActivity).apply {
+                setImageDrawable(menuIcon(R.drawable.ic_pipette, ICON))
+            }, LinearLayout.LayoutParams((16 * dp).toInt(), (16 * dp).toInt()).apply { marginStart = (8 * dp).toInt() })
+            setOnClickListener { pickColor(it, paper) { paper = it; syncPaper() } }
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(section("Vorlagen"), gap(16))
+            addView(presetGrid, gap(8))
+
+            addView(section("Eigene Größe"), gap(18))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(ImageView(this@MainActivity).apply {
+                    setImageDrawable(menuIcon(R.drawable.ic_resize, MUTED))
+                }, LinearLayout.LayoutParams((18 * dp).toInt(), (18 * dp).toInt()).apply { marginEnd = (10 * dp).toInt() })
+                addView(wIn, LinearLayout.LayoutParams(0, (40 * dp).toInt(), 1f))
+                addView(uiText("×", 15f, MUTED, medium = true).apply {
+                    setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+                })
+                addView(hIn, LinearLayout.LayoutParams(0, (40 * dp).toInt(), 1f))
+                addView(iconButton(R.drawable.ic_swap, "Breite und Höhe tauschen", 40) {
+                    val w = wIn.text.toString()
+                    val h = hIn.text.toString()
+                    syncingInputs = true
+                    wIn.setText(h)
+                    hIn.setText(w)
+                    syncingInputs = false
+                    updateSizeInfo()
+                }.apply {
+                    background = rounded(Color.TRANSPARENT, 10f, BORDER)
+                    layoutParams = (layoutParams as LinearLayout.LayoutParams).apply { marginStart = (8 * dp).toInt(); marginEnd = 0 }
+                })
+            }, gap(8))
+            addView(sizeInfo, gap(6))
+
+            addView(section("Papierfarbe"), gap(18))
+            if (compact) {
+                addView(swatchRow, gap(10))
+                addView(LinearLayout(this@MainActivity).apply {
+                    addView(customColorBtn)
+                }, gap(10))
+            } else {
+                addView(LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(swatchRow, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(customColorBtn)
+                }, gap(10))
+            }
+            setPadding(0, 0, 0, (6 * dp).toInt())
+        }
+
+        applyPreset(0)
+        syncPaper()
+
+        showCard(dialog, LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = (20 * dp).toInt()
+            setPadding(p, p, p, (16 * dp).toInt())
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(FrameLayout(this@MainActivity).apply {
+                    background = rounded(RAISED, 10f, BORDER)
+                    addView(ImageView(this@MainActivity).apply {
+                        setImageDrawable(menuIcon(R.drawable.ic_file_plus, ACCENT))
+                    }, FrameLayout.LayoutParams((20 * dp).toInt(), (20 * dp).toInt(), Gravity.CENTER))
+                }, LinearLayout.LayoutParams((38 * dp).toInt(), (38 * dp).toInt()).apply { marginEnd = (12 * dp).toInt() })
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(uiText("Neues Bild", 18f, TEXT, medium = true))
+                    addView(uiText("Das aktuelle Bild bleibt in der Galerie.", 12f, MUTED))
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            })
+            addView(ScrollView(this@MainActivity).apply {
+                isVerticalScrollBarEnabled = false
+                addView(box)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.END
+                addView(pill("Abbrechen", 0, primary = false) { dialog.dismiss() })
+                addView(pill("Erstellen", R.drawable.ic_plus, primary = true) {
+                    val w = wIn.text.toString().toIntOrNull() ?: 0
+                    val h = hIn.text.toString().toIntOrNull() ?: 0
+                    if (w !in 16..MAX_SIDE || h !in 16..MAX_SIDE || w.toLong() * h > MAX_PIXELS) {
+                        note("Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", long = true)
+                        return@pill
+                    }
+                    try {
+                        saveAutosave(leaving = true)
+                        paintView.newPicture(w, h, paper)
+                        setCurrent(newId())
+                        paintView.onEdit()
+                        changedSinceVersion = false // no version of the empty canvas
+                        dialog.dismiss()
+                    } catch (e: OutOfMemoryError) {
+                        note("Nicht genug Speicher für $w × $h", long = true)
+                    }
+                })
+            }, gap(14))
+        }, 560)
     }
 
     private val customBrushes = ArrayList<Brush>()
