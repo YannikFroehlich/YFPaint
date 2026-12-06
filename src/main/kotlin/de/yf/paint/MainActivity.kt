@@ -623,6 +623,7 @@ class MainActivity : Activity() {
     // Gallery: every picture is pictures/<id>.yfpaint with a thumbnail <id>.png and timelapse frames in <id>-frames/.
     // The current one is autosaved; its id is in the prefs.
     private val picturesDir by lazy { File(filesDir, "pictures").apply { mkdirs() } }
+    private val trashDir by lazy { File(filesDir, "trash").apply { mkdirs() } }
     private var currentId = ""
     // An empty canvas that is no gallery picture yet (first start, open picture deleted): not saved or listed until edited.
     private var blank = false
@@ -776,6 +777,7 @@ class MainActivity : Activity() {
                 importShared()
             }
         }
+        autosaveQueue.execute { runCatching { purgeExpiredTrash(trashDir) } }
         // Recreated, or reopened from recents with the share that started it: that picture came in already.
         if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) sharedUri = sharedImage(intent)
     }
@@ -3518,46 +3520,146 @@ class MainActivity : Activity() {
     }
 
     // Main menu: all pictures, newest change first, full screen. Tap = open (the open one: back to it),
-    // ⋯ or long press = rename, versions, duplicate, delete. Back closes it.
+    // ⋯ or long press = rename, versions, duplicate, delete (moves to trash for TRASH_RETENTION_DAYS). Back closes it
+    // (or leaves the trash view back to the gallery).
     private fun gallery() {
-        val dialog = Dialog(this, R.style.YF_Gallery)
+        var showingTrash = false
+        var trashCount = 0
+        lateinit var setTrashMode: (Boolean) -> Unit
+        val dialog = object : Dialog(this, R.style.YF_Gallery) {
+            @Suppress("DEPRECATION")
+            override fun onBackPressed() {
+                if (showingTrash) setTrashMode(false) else super.onBackPressed()
+            }
+        }
+        val backCallback = if (Build.VERSION.SDK_INT >= 33) android.window.OnBackInvokedCallback { setTrashMode(false) } else null
+        var backRegistered = false
+        fun syncBackCallback() {
+            if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
+                if (showingTrash && !backRegistered) {
+                    dialog.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback
+                    )
+                    backRegistered = true
+                } else if (!showingTrash && backRegistered) {
+                    dialog.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
+                    backRegistered = false
+                }
+            }
+        }
+        dialog.setOnDismissListener {
+            if (Build.VERSION.SDK_INT >= 33 && backCallback != null && backRegistered) {
+                runCatching { dialog.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback) }
+                backRegistered = false
+            }
+        }
         val metrics = resources.displayMetrics
-        val cols = if (metrics.widthPixels / dp >= 900) 3 else 2
+        val wideHeader = metrics.widthPixels / dp >= 900
+        val cols = if (wideHeader) 3 else 2
         val side = ((if (compact) 16 else 40) * dp).toInt()
         val gap = ((if (compact) 16 else 24) * dp).toInt()
         val cellW = (metrics.widthPixels - 2 * side - (cols - 1) * gap) / cols
         // All cards are children of one grid (half the gap as margin on each side), so its layout transition lets
         // them come, go and move up into a gap.
         val grid = GridLayout(this).apply { columnCount = cols }
-        val count = uiText("", 13f, MUTED).apply { setPadding((14 * dp).toInt(), 0, 0, 0) }
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(grid)
+        }
+        val title = uiText("Galerie", 28f, TEXT, medium = true).apply { letterSpacing = -0.02f }
+        val count = uiText("", 13f, MUTED).apply {
+            if (!wideHeader) setPadding(0, (2 * dp).toInt(), 0, 0) else setPadding((14 * dp).toInt(), 0, 0, 0)
+        }
         val cards = HashMap<String, View>()
         lateinit var fill: (String?) -> Unit
-        // The pictures, the open one first, then the newest. Cards of pictures that stay are kept; renamed: that card
-        // is made again in place, without animation.
+        val trashBtn = pill("Papierkorb", R.drawable.ic_trash, primary = false) { setTrashMode(true) }
+        val galleryBtn = pill("Galerie", R.drawable.ic_image, primary = false) { setTrashMode(false) }.apply { visibility = View.GONE }
+        val emptyBtn = pill(if (!wideHeader) "Papierkorb leeren" else "Leeren", R.drawable.ic_trash, primary = false) {
+            AlertDialog.Builder(this@MainActivity)
+                .setMessage("Alle ${pictures(trashCount)} im Papierkorb endgültig löschen? Das lässt sich nicht rückgängig machen.")
+                .setPositiveButton("Leeren") { _, _ ->
+                    autosaveQueue.execute {
+                        emptyTrash(trashDir)
+                        runOnUiThread {
+                            if (dialog.isShowing) fill(null)
+                            note("Papierkorb geleert")
+                        }
+                    }
+                }
+                .setNegativeButton("Abbrechen", null)
+                .show()
+        }.apply {
+            setTextColor(DANGER)
+            compoundDrawableTintList = ColorStateList.valueOf(DANGER)
+            background = rounded(Color.TRANSPARENT, 10f, DANGER)
+            visibility = View.GONE
+            if (!wideHeader) layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, (40 * dp).toInt()).apply { topMargin = (10 * dp).toInt() }
+        }
+        setTrashMode = { trash ->
+            if (showingTrash != trash) {
+                showingTrash = trash
+                syncBackCallback()
+                val transition = grid.layoutTransition
+                grid.layoutTransition = null
+                cards.clear()
+                grid.removeAllViews()
+                scroll.scrollTo(0, 0)
+                fill(null)
+                grid.post { grid.layoutTransition = transition ?: Motion.smoothLayout() }
+            }
+        }
+        // The pictures, the open one first, then the newest (or trashed pictures, newest deleted first).
+        // Cards of pictures that stay are kept; renamed: that card is made again in place, without animation.
         fill = { renamed ->
-            val saved = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
-                .sortedByDescending { it.lastModified() }.map { it.nameWithoutExtension }
-            // A new picture may not be saved yet.
-            val ids = if (blank) saved else (listOf(currentId) + saved).distinct()
-            fun newCard(id: String) = pictureCard(id, cellW * 10 / 16, dialog, fill).also { cards[id] = it }
+            val trashed = listTrash(trashDir)
+            trashCount = trashed.size
+            trashBtn.text = if (trashCount > 0) "Papierkorb ($trashCount)" else "Papierkorb"
+            trashBtn.visibility = if (showingTrash) View.GONE else View.VISIBLE
+            galleryBtn.visibility = if (showingTrash) View.VISIBLE else View.GONE
+            emptyBtn.visibility = if (showingTrash && trashCount > 0) View.VISIBLE else View.GONE
+            title.text = if (showingTrash) "Papierkorb" else "Galerie"
             fun params() = GridLayout.LayoutParams().apply {
                 width = cellW
                 setMargins(gap / 2, 0, gap / 2, (28 * dp).toInt())
             }
-            renamed?.let { cards.remove(it) }?.let { old ->
-                val transition = grid.layoutTransition
-                grid.layoutTransition = null
-                val i = grid.indexOfChild(old)
-                grid.removeViewAt(i)
-                grid.addView(newCard(renamed), i, params())
-                grid.layoutTransition = transition
+            if (!showingTrash) {
+                val saved = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
+                    .sortedByDescending { it.lastModified() }.map { it.nameWithoutExtension }
+                // A new picture may not be saved yet.
+                val ids = if (blank) saved else (listOf(currentId) + saved).distinct()
+                fun newCard(id: String) = pictureCard(id, cellW * 10 / 16, dialog, fill).also { cards[id] = it }
+                renamed?.let { cards.remove(it) }?.let { old ->
+                    val transition = grid.layoutTransition
+                    grid.layoutTransition = null
+                    val i = grid.indexOfChild(old)
+                    grid.removeViewAt(i)
+                    grid.addView(newCard(renamed), i, params())
+                    grid.layoutTransition = transition
+                }
+                cards.keys.filter { it !in ids }.forEach { grid.removeView(cards.remove(it)) }
+                val order = ids.mapIndexed { k, id -> cards[id] ?: newCard(id).also { grid.addView(it, minOf(k, grid.childCount), params()) } }
+                if ((0 until grid.childCount).map { grid.getChildAt(it) } != order) order.forEach { grid.bringChildToFront(it) }
+                count.text = if (ids.isEmpty()) "Keine Bilder" else "${pictures(ids.size)} · alles automatisch gespeichert"
+            } else {
+                val ids = trashed.map { it.id }
+                val byId = trashed.associateBy { it.id }
+                fun newCard(id: String) = trashedCard(byId.getValue(id), cellW * 10 / 16, fill).also { cards[id] = it }
+                cards.keys.filter { it !in ids }.forEach { grid.removeView(cards.remove(it)) }
+                val order = ids.mapIndexed { k, id -> cards[id] ?: newCard(id).also { grid.addView(it, minOf(k, grid.childCount), params()) } }
+                if ((0 until grid.childCount).map { grid.getChildAt(it) } != order) order.forEach { grid.bringChildToFront(it) }
+                count.text = if (trashed.isEmpty()) {
+                    "Papierkorb ist leer · gelöschte Bilder bleiben $TRASH_RETENTION_DAYS Tage"
+                } else {
+                    "${pictures(trashed.size)} · nach $TRASH_RETENTION_DAYS Tagen automatisch gelöscht"
+                }
             }
-            cards.keys.filter { it !in ids }.forEach { grid.removeView(cards.remove(it)) }
-            val order = ids.mapIndexed { k, id -> cards[id] ?: newCard(id).also { grid.addView(it, minOf(k, grid.childCount), params()) } }
-            if ((0 until grid.childCount).map { grid.getChildAt(it) } != order) order.forEach { grid.bringChildToFront(it) }
-            count.text = if (ids.isEmpty()) "Keine Bilder" else "${pictures(ids.size)} · alles automatisch gespeichert"
         }
         fill(null)
+        autosaveQueue.execute {
+            if (runCatching { purgeExpiredTrash(trashDir) }.getOrDefault(0) > 0) {
+                runOnUiThread { if (dialog.isShowing) fill(null) }
+            }
+        }
         val wordmark = SpannableString("YFPaint").apply { setSpan(StyleSpan(Typeface.BOLD), 0, 2, 0) }
         // fitsSystemWindows replaces a view's padding with the insets, so it sits on a wrapper around the padded column.
         dialog.setContentView(FrameLayout(this).apply { fitsSystemWindows = true }.also { it.addView(LinearLayout(this).apply {
@@ -3595,16 +3697,34 @@ class MainActivity : Activity() {
                 })
                 addView(pill("Neues Bild", R.drawable.ic_plus, primary = true) { dialog.dismiss(); newPictureDialog() })
             })
-            // Title and count share a baseline (LinearLayout aligns baselines by default).
-            addView(LinearLayout(this@MainActivity).apply {
-                setPadding(0, (28 * dp).toInt(), 0, (20 * dp).toInt())
-                addView(uiText("Galerie", 28f, TEXT, medium = true).apply { letterSpacing = -0.02f })
-                addView(count)
-            })
-            addView(ScrollView(this@MainActivity).apply {
-                isVerticalScrollBarEnabled = false
-                addView(grid)
-            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply {
+            if (!wideHeader) {
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, ((if (compact) 20 else 28) * dp).toInt(), 0, (16 * dp).toInt())
+                    addView(LinearLayout(this@MainActivity).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(title, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                        addView(trashBtn)
+                        addView(galleryBtn)
+                    })
+                    addView(count)
+                    addView(emptyBtn)
+                })
+            } else {
+                addView(LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, (28 * dp).toInt(), 0, (20 * dp).toInt())
+                    // Title and count share a baseline (LinearLayout aligns baselines by default).
+                    addView(LinearLayout(this@MainActivity).apply {
+                        addView(title)
+                        addView(count)
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(trashBtn)
+                    addView(galleryBtn)
+                    addView(emptyBtn)
+                })
+            }
+            addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply {
                 // The cards' half-gap margins reach into the side padding.
                 marginStart = -gap / 2
                 marginEnd = -gap / 2
@@ -3759,23 +3879,89 @@ class MainActivity : Activity() {
             }
         },
         Tile("Löschen", R.drawable.ic_trash, danger = true) {
+            if (id == currentId) {
+                saveAutosave()
+                if (!blankCanvas()) return@Tile
+            }
+            autosaveQueue.execute {
+                val moved = movePictureToTrash(picturesDir, trashDir, id)
+                runOnUiThread {
+                    refill(null)
+                    if (moved) note("In den Papierkorb verschoben")
+                }
+            }
+        },
+    )))
+
+    // One trashed picture: thumbnail, name and days remaining before automatic permanent deletion.
+    private fun trashedCard(item: TrashedPicture, thumbH: Int, refill: (String?) -> Unit): View {
+        val name = trashNameOf(trashDir, item.id)
+        val daysText = if (item.daysLeft <= 1) "Noch 1 Tag" else "Noch ${item.daysLeft} Tage"
+        val image = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageBitmap(BitmapFactory.decodeFile(trashThumbFile(trashDir, item.id).path))
+        }
+        val thumb = FrameLayout(this).apply {
+            background = rounded(Color.WHITE, 14f, BORDER)
+            clipToOutline = true
+            foreground = highlight(14f)
+            addView(image, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            contentDescription = "Optionen für gelöschtes Bild ${name ?: "ohne Namen"}"
+            setOnClickListener { trashPictureMenu(it, item.id, refill) }
+            setOnLongClickListener { trashPictureMenu(it, item.id, refill); true }
+            springy(0.97f)
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(thumb, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (10 * dp).toInt(), 0, 0)
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(uiText(name ?: "Ohne Namen", 14f, if (name != null) TEXT else MUTED, medium = true).apply {
+                        setSingleLine()
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    addView(uiText(daysText, 12f, MUTED))
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(iconButton(R.drawable.ic_more, "Optionen für ${name ?: "Bild"}", 36) { trashPictureMenu(it, item.id, refill) }.apply {
+                    imageTintList = ColorStateList.valueOf(MUTED)
+                })
+            })
+        }
+    }
+
+    private fun trashPictureMenu(anchor: View, id: String, refill: (String?) -> Unit) = gridMenu(anchor, listOf("Papierkorb" to listOf(
+        Tile("Wieder\u00ADherstellen", R.drawable.ic_archive_restore) {
+            autosaveQueue.execute {
+                val restoredId = restorePictureFromTrash(picturesDir, trashDir, id)
+                runOnUiThread {
+                    if (restoredId != null) {
+                        refill(null)
+                        note("Bild wiederhergestellt")
+                    } else {
+                        note("Wiederherstellen fehlgeschlagen")
+                    }
+                }
+            }
+        },
+        Tile("Endgültig löschen", R.drawable.ic_trash, danger = true) {
             AlertDialog.Builder(this@MainActivity)
                 .setMessage("Dieses Bild endgültig löschen? Das lässt sich nicht rückgängig machen.")
                 .setPositiveButton("Löschen") { _, _ ->
-                    if (id == currentId && !blankCanvas()) return@setPositiveButton
                     autosaveQueue.execute {
-                        pictureFile(id).delete()
-                        thumbFile(id).delete()
-                        nameFile(id).delete()
-                        framesDir(id).deleteRecursively()
-                        versionsDir(id).deleteRecursively()
-                        runOnUiThread { refill(null) }
+                        deleteTrashedPicture(trashDir, id)
+                        runOnUiThread {
+                            refill(null)
+                            note("Bild endgültig gelöscht")
+                        }
                     }
                 }
                 .setNegativeButton("Abbrechen", null)
                 .show()
         },
-    )))
+    )), columns = 2)
 
     // The open picture is being deleted: an empty canvas takes its place, without saving the picture again.
     private fun blankCanvas(): Boolean {
