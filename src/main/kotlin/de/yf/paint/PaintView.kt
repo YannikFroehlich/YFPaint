@@ -22,6 +22,7 @@ import android.graphics.RenderNode
 import android.graphics.Shader
 import android.graphics.RectF
 import android.os.Build
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -82,6 +83,12 @@ private const val RULER_REACH_PX = 50f
 // While turned, the ruler sticks to multiples of RULER_STEP_DEG (in the picture) within RULER_SNAP_DEG.
 private const val RULER_STEP_DEG = 15f
 private const val RULER_SNAP_DEG = 2f
+// Stylus side button flags reported by standard Android and Samsung One UI S Pen.
+private const val SIDE_BUTTON_MASK =
+    MotionEvent.BUTTON_STYLUS_PRIMARY or
+    MotionEvent.BUTTON_STYLUS_SECONDARY or
+    MotionEvent.BUTTON_SECONDARY or
+    MotionEvent.BUTTON_TERTIARY
 
 // What dragging one finger does. AUTO: draws until a pen was used, then nothing (palm rejection).
 enum class FingerDrag(val label: String) { AUTO("Automatisch"), DRAW("Zeichnen"), PAN("Verschieben"), NONE("Nichts") }
@@ -257,6 +264,26 @@ class PaintView(context: Context) : View(context) {
     var fingerRotate = true // two fingers also rotate the view (always rotate floating pixels)
     var tapGestures = true  // two-finger tap = undo, three = redo
     var penButton = PenButton.ERASE
+    private var sideButtonHeld = false
+    // True while the eraser is selected OR temporarily held via the stylus side button.
+    val erasingActive get() = eraser || (sideButtonHeld && penButton == PenButton.ERASE)
+    private val clearSideButton = Runnable {
+        if (pointerId == -1 && !hovering) setSideButtonHeld(false)
+    }
+
+    private fun setSideButtonHeld(held: Boolean) {
+        if (sideButtonHeld == held) return
+        val wasErasing = erasingActive
+        sideButtonHeld = held
+        if (erasingActive != wasErasing) {
+            onChange()
+            invalidate()
+        }
+    }
+
+    private fun isStylusEvent(e: MotionEvent): Boolean =
+        e.isFromSource(InputDevice.SOURCE_STYLUS) ||
+            (e.pointerCount > 0 && (e.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS || e.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER))
     var symType: SymType? = null
         set(v) {
             field = v
@@ -658,7 +685,7 @@ class PaintView(context: Context) : View(context) {
             val r = erasing.brush.width(erasing.size, p, erasing.curves) / 2
             outline(canvas, Path().apply { addCircle(p.x, p.y, r, Path.Direction.CW) }, zoom)
         } else if (hovering && mode == Mode.DRAW && !picking && (tool == Tool.BRUSH || tool.shape)) {
-            if (eraser) {
+            if (erasingActive) {
                 outline(canvas, Path().apply { addCircle(hoverX, hoverY, size / 2, Path.Direction.CW) }, zoom)
             } else {
                 linePaint.color = color
@@ -822,18 +849,17 @@ class PaintView(context: Context) : View(context) {
                 toDoc(e.getX(i), e.getY(i))
                 when (mode) {
                     Mode.DRAW -> {
-                        val sideButton = samsungPenBtn || e.buttonState and (
-                            MotionEvent.BUTTON_STYLUS_PRIMARY or
-                            MotionEvent.BUTTON_STYLUS_SECONDARY or
-                            MotionEvent.BUTTON_SECONDARY or
-                            MotionEvent.BUTTON_TERTIARY
-                        ) != 0
+                        val sideButton = samsungPenBtn || e.buttonState and SIDE_BUTTON_MASK != 0
+                        if (activePen) {
+                            removeCallbacks(clearSideButton)
+                            setSideButtonHeld(sideButton)
+                        }
                         if (sideButton && penButton == PenButton.PICK) {
                             pickAt(pt[0], pt[1])
                             pointerId = -1
                             return true
                         }
-                        val erase = eraser || (sideButton && penButton == PenButton.ERASE) || tool == MotionEvent.TOOL_TYPE_ERASER
+                        val erase = erasingActive || tool == MotionEvent.TOOL_TYPE_ERASER
                         val layer = layers[active].also { it.visible = true; it.group?.visible = true }
                         // Editing the mask: everything below paints on the mask layer instead.
                         val l = if (editMask) layer.mask ?: layer else layer
@@ -1019,11 +1045,19 @@ class PaintView(context: Context) : View(context) {
                     if (mode == Mode.GUIDE && dragHandle >= 0) onEdit() // the guide is saved with the picture
                 }
                 release()
+                if (sideButtonHeld) {
+                    removeCallbacks(clearSideButton)
+                    post(clearSideButton)
+                }
             }
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPress)
                 panId = -1
                 release()
+                if (sideButtonHeld) {
+                    removeCallbacks(clearSideButton)
+                    post(clearSideButton)
+                }
             }
         }
         invalidate()
@@ -1198,12 +1232,47 @@ class PaintView(context: Context) : View(context) {
     }
 
     override fun onHoverEvent(e: MotionEvent): Boolean {
-        hovering = e.actionMasked != MotionEvent.ACTION_HOVER_EXIT
+        val exit = e.actionMasked == MotionEvent.ACTION_HOVER_EXIT
+        hovering = !exit
         toDoc(e.x, e.y)
         hoverX = pt[0]
         hoverY = pt[1]
+        if (isStylusEvent(e)) {
+            removeCallbacks(clearSideButton)
+            val held = (e.buttonState and SIDE_BUTTON_MASK) != 0 || e.actionMasked in 211..214
+            if (exit) {
+                // Touching down while holding the button sends HOVER_EXIT right before ACTION_DOWN (or Samsung 211),
+                // so wait one frame before clearing when the button was still held.
+                if (!held) setSideButtonHeld(false) else post(clearSideButton)
+            } else {
+                setSideButtonHeld(held)
+            }
+        }
         invalidate()
         return true
+    }
+
+    override fun onGenericMotionEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                if (isStylusEvent(e)) {
+                    removeCallbacks(clearSideButton)
+                    setSideButtonHeld((e.buttonState and SIDE_BUTTON_MASK) != 0)
+                    invalidate()
+                    return true
+                }
+            }
+        }
+        return super.onGenericMotionEvent(e)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) {
+            hovering = false
+            removeCallbacks(clearSideButton)
+            setSideButtonHeld(false)
+        }
     }
 
     // --- Selection ---

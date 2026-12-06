@@ -1053,13 +1053,13 @@ class MainActivity : Activity() {
             val pct = (pv.opacity * 100).roundToInt()
             opacityDial.level = pv.opacity
             // The slice in the current color, so it doesn't look like the size dot; the eraser has none.
-            opacityDial.ink = if (pv.eraser) TEXT else pv.color or 0xFF000000.toInt()
+            opacityDial.ink = if (pv.erasingActive) TEXT else pv.color or 0xFF000000.toInt()
             opacityLabel.text = "$pct %"
             opacityDial.contentDescription = "Deckkraft $pct %, nach oben oder unten ziehen, antippen für 100 %"
             refreshRecent()
             (colorChip.background as GradientDrawable).setColor(chipHeld ?: pv.color)
             for (k in 0 until swatchBar.childCount) {
-                setSwatch(swatchBar.getChildAt(k), palette[k], !pv.eraser && palette[k] == pv.color)
+                setSwatch(swatchBar.getChildAt(k), palette[k], !pv.erasingActive && palette[k] == pv.color)
             }
             if (!compact) brushChip.text = pv.brush.name
             brushChip.contentDescription = "Pinsel: ${pv.brush.name}"
@@ -1092,8 +1092,8 @@ class MainActivity : Activity() {
             if (selecting && (selectBar.visibility != View.VISIBLE || barCombine != pv.selCombine)) fillSelectBar()
             selectBar.reveal(selecting)
             val tools = listOf(
-                brushChip to if (!selecting && pv.tool == Tool.BRUSH && !pv.eraser && !pv.picking) 2 else 0,
-                eraserButton to if (!selecting && pv.eraser) 2 else 0,
+                brushChip to if (!selecting && pv.tool == Tool.BRUSH && !pv.erasingActive && !pv.picking) 2 else 0,
+                eraserButton to if (!selecting && pv.erasingActive) 2 else 0,
                 pipetteButton to if (!selecting && pv.picking) 2 else 0,
                 toolButton to if (!selecting && pv.tool != Tool.BRUSH) 2 else 0,
                 selectButton to selectState,
@@ -1123,7 +1123,7 @@ class MainActivity : Activity() {
             }
             if (axis != 0) {
                 hud.text = if (axis == 1) "Größe ${pv.size.roundToInt()} px" else "Deckkraft ${(pv.opacity * 100).roundToInt()} %"
-                brushPreview.show(pv.size, pv.viewLinear, pv.brush, if (pv.eraser) null else pv.color, pv.opacity * pv.brush.opacity)
+                brushPreview.show(pv.size, pv.viewLinear, pv.brush, if (pv.erasingActive) null else pv.color, pv.opacity * pv.brush.opacity)
             }
             hud.reveal(axis != 0)
             brushPreview.reveal(axis != 0)
@@ -3243,13 +3243,13 @@ class MainActivity : Activity() {
             while (recentBar.childCount > shown.size) recentBar.removeViewAt(shown.size)
             recentDivider.visibility = if (shown.isEmpty()) View.GONE else View.VISIBLE
         }
-        shown.forEachIndexed { i, c -> setSwatch(recentBar.getChildAt(i), c, !paintView.eraser && c == paintView.color) }
+        shown.forEachIndexed { i, c -> setSwatch(recentBar.getChildAt(i), c, !paintView.erasingActive && c == paintView.color) }
     }
 
     // Every brush, and the eraser, keeps its own size and opacity: when the current one changes, the values it had
     // last come back (a brush without any keeps the current ones).
     private fun followBrush() {
-        val key = if (paintView.eraser) ERASER_SIZE_KEY else paintView.brush.name
+        val key = if (paintView.erasingActive) ERASER_SIZE_KEY else paintView.brush.name
         if (key == sizeKey) return
         brushSizes[sizeKey] = paintView.size
         brushOpacities[sizeKey] = paintView.opacity
