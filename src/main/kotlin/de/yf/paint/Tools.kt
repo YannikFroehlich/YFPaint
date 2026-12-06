@@ -198,8 +198,9 @@ fun taper(pts: MutableList<PaintView.Point>, b: Brush, size: Float, drawing: Boo
     return first
 }
 
-// Live editable geometry of a recognized hold-to-shape stroke (LINE, RECT or ELLIPSE).
-// LINE uses endpoints (x0, y0)..(x1, y1); RECT and ELLIPSE use center (cx, cy), half-extents (rx, ry) and rotation (rad).
+// Live editable geometry of a recognized hold-to-shape stroke (LINE, RECT, ELLIPSE or POLYGON triangle).
+// LINE uses endpoints (x0, y0)..(x1, y1); RECT and ELLIPSE use center (cx, cy), half-extents (rx, ry) and rotation (rad);
+// POLYGON uses vertex coordinates `verts` (x, y pairs).
 class EditableShape(
     val tool: Tool,
     var cx: Float,
@@ -212,6 +213,7 @@ class EditableShape(
     var y0: Float = 0f,
     var x1: Float = 0f,
     var y1: Float = 0f,
+    val verts: FloatArray = FloatArray(0),
 ) {
     private fun localToDoc(lx: Float, ly: Float): Pair<Float, Float> {
         val c = cos(angle)
@@ -229,6 +231,7 @@ class EditableShape(
 
     // 4 rotated bounding-box corners (TL, TR, BR, BL) in document coordinates.
     fun corners(): FloatArray {
+        if (tool == Tool.POLYGON) return verts.copyOf()
         val (x0, y0) = localToDoc(-rx, -ry)
         val (x1, y1) = localToDoc(rx, -ry)
         val (x2, y2) = localToDoc(rx, ry)
@@ -237,9 +240,11 @@ class EditableShape(
     }
 
     // Anchor handle positions (x, y pairs) in document coordinates.
-    // LINE: 0=start, 1=end. RECT/ELLIPSE: 0..3=corners (TL, TR, BR, BL), 4..7=edge midpoints (T, R, B, L), 8=rotate knob.
+    // LINE: 0=start, 1=end. POLYGON: vertices 0..n-1.
+    // RECT/ELLIPSE: 0..3=corners (TL, TR, BR, BL), 4..7=edge midpoints (T, R, B, L), 8=rotate knob.
     fun handles(rotDist: Float): FloatArray {
         if (tool == Tool.LINE) return floatArrayOf(x0, y0, x1, y1)
+        if (tool == Tool.POLYGON) return verts.copyOf()
         val (tlx, tly) = localToDoc(-rx, -ry)
         val (trx, try_) = localToDoc(rx, -ry)
         val (brx, bry) = localToDoc(rx, ry)
@@ -257,10 +262,10 @@ class EditableShape(
     }
 
     fun moveBy(dx: Float, dy: Float) {
-        if (tool == Tool.LINE) {
-            x0 += dx; y0 += dy; x1 += dx; y1 += dy
-        } else {
-            cx += dx; cy += dy
+        when (tool) {
+            Tool.LINE -> { x0 += dx; y0 += dy; x1 += dx; y1 += dy }
+            Tool.POLYGON -> for (k in verts.indices step 2) { verts[k] += dx; verts[k + 1] += dy }
+            else -> { cx += dx; cy += dy }
         }
     }
 
@@ -268,6 +273,13 @@ class EditableShape(
     fun dragHandle(index: Int, x: Float, y: Float) {
         if (tool == Tool.LINE) {
             if (index == 0) { x0 = x; y0 = y } else if (index == 1) { x1 = x; y1 = y }
+            return
+        }
+        if (tool == Tool.POLYGON) {
+            if (index * 2 + 1 < verts.size && index >= 0) {
+                verts[2 * index] = x
+                verts[2 * index + 1] = y
+            }
             return
         }
         if (index == 8) {
@@ -305,14 +317,22 @@ class EditableShape(
         ry = (bottom - top) / 2f
     }
 
-    // True when document point (x, y) lies inside the shape (or within `pad` of a line segment).
+    // True when document point (x, y) lies inside the shape (or within `pad` of its outline).
     fun contains(x: Float, y: Float, pad: Float): Boolean {
-        if (tool == Tool.LINE) {
-            val dx = x1 - x0
-            val dy = y1 - y0
-            val len2 = dx * dx + dy * dy
-            val t = if (len2 < 1e-4f) 0f else (((x - x0) * dx + (y - y0) * dy) / len2).coerceIn(0f, 1f)
-            return hypot(x - (x0 + t * dx), y - (y0 + t * dy)) <= pad
+        if (tool == Tool.LINE) return distToSegment(x, y, x0, y0, x1, y1) <= pad
+        if (tool == Tool.POLYGON) {
+            val n = verts.size / 2
+            if (n < 3) return false
+            // Point-in-polygon (ray casting) OR within `pad` of any edge.
+            var inside = false
+            for (k in 0 until n) {
+                val e = (k + 1) % n
+                val ax = verts[2 * k]; val ay = verts[2 * k + 1]
+                val bx = verts[2 * e]; val by = verts[2 * e + 1]
+                if (distToSegment(x, y, ax, ay, bx, by) <= pad) return true
+                if ((ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax) inside = !inside
+            }
+            return inside
         }
         val (lx, ly) = docToLocal(x, y)
         return abs(lx) <= rx + pad && abs(ly) <= ry + pad
@@ -321,6 +341,7 @@ class EditableShape(
     fun points(): List<PaintView.Point> = when (tool) {
         Tool.LINE -> shapePoints(Tool.LINE, x0, y0, x1, y1, pressure)
         Tool.RECT -> polyPoints(corners(), true, pressure)
+        Tool.POLYGON -> polyPoints(verts, true, pressure)
         Tool.ELLIPSE -> {
             val c = cos(angle)
             val s = sin(angle)
@@ -336,42 +357,283 @@ class EditableShape(
     }
 }
 
-// Hold-to-shape: a freehand stroke that is nearly a straight line, an ellipse or a rectangle becomes an editable shape
-// at the stroke's average pressure. null = keep the freehand stroke.
+private fun distToSegment(px: Float, py: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
+    val dx = bx - ax
+    val dy = by - ay
+    val len2 = dx * dx + dy * dy
+    val t = if (len2 < 1e-4f) 0f else (((px - ax) * dx + (py - ay) * dy) / len2).coerceIn(0f, 1f)
+    return hypot(px - (ax + t * dx), py - (ay + t * dy))
+}
+
+// Resamples a polyline to `count` points spaced evenly by arc length so pausing at the end doesn't bias recognition.
+private fun resampleUniform(pts: List<PaintView.Point>, count: Int): List<Pair<Float, Float>> {
+    val cum = FloatArray(pts.size)
+    for (i in 1..pts.lastIndex) cum[i] = cum[i - 1] + hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+    val total = cum.last()
+    if (total < 1e-3f) return emptyList()
+    val out = ArrayList<Pair<Float, Float>>(count)
+    var seg = 0
+    for (k in 0 until count) {
+        val target = total * k / (count - 1)
+        while (seg < pts.lastIndex - 1 && cum[seg + 1] < target) seg++
+        val segLen = cum[seg + 1] - cum[seg]
+        val t = if (segLen < 1e-5f) 0f else ((target - cum[seg]) / segLen).coerceIn(0f, 1f)
+        out.add((pts[seg].x + (pts[seg + 1].x - pts[seg].x) * t) to (pts[seg].y + (pts[seg + 1].y - pts[seg].y) * t))
+    }
+    return out
+}
+
+private fun resamplePairs(pts: List<Pair<Float, Float>>, count: Int): List<Pair<Float, Float>> {
+    val cum = FloatArray(pts.size)
+    for (i in 1..pts.lastIndex) cum[i] = cum[i - 1] + hypot(pts[i].first - pts[i - 1].first, pts[i].second - pts[i - 1].second)
+    val total = cum.last()
+    if (total < 1e-3f) return emptyList()
+    val out = ArrayList<Pair<Float, Float>>(count)
+    var seg = 0
+    for (k in 0 until count) {
+        val target = total * k / (count - 1)
+        while (seg < pts.lastIndex - 1 && cum[seg + 1] < target) seg++
+        val segLen = cum[seg + 1] - cum[seg]
+        val t = if (segLen < 1e-5f) 0f else ((target - cum[seg]) / segLen).coerceIn(0f, 1f)
+        out.add((pts[seg].first + (pts[seg + 1].first - pts[seg].first) * t) to (pts[seg].second + (pts[seg + 1].second - pts[seg].second) * t))
+    }
+    return out
+}
+
+// Hold-to-shape: recognizes straight lines (with gentle horizontal/vertical snap), oriented rectangles, squares,
+// oriented ellipses, circles and triangles, handling hand wobble and closing overshoot. null = keep freehand stroke.
 fun recognizeShapeSpec(pts: List<PaintView.Point>): EditableShape? {
     if (pts.size < 5) return null
     val p = pts.map { it.p }.average().toFloat()
-    val a = pts.first()
-    val b = pts.last()
-    var l = a.x
-    var t = a.y
-    var r = a.x
-    var bm = a.y
-    for (q in pts) {
-        l = minOf(l, q.x); r = maxOf(r, q.x); t = minOf(t, q.y); bm = maxOf(bm, q.y)
+    var pathLen = 0f
+    for (i in 1..pts.lastIndex) pathLen += hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+    if (pathLen < 14f) return null
+
+    val uniform = resampleUniform(pts, 96)
+    if (uniform.size < 5) return null
+    val a = uniform.first()
+    val b = uniform.last()
+    val chord = hypot(b.first - a.first, b.second - a.second)
+
+    // 1. Straight line: doesn't double back or curve far from segment a..b.
+    if (chord >= 14f && pathLen <= chord * 1.18f) {
+        var sumDev = 0f
+        var maxDev = 0f
+        for ((x, y) in uniform) {
+            val d = distToSegment(x, y, a.first, a.second, b.first, b.second)
+            sumDev += d
+            if (d > maxDev) maxDev = d
+        }
+        val avgDev = sumDev / uniform.size
+        if (avgDev <= maxOf(4.5f, 0.038f * chord) && maxDev <= maxOf(11f, 0.09f * chord)) {
+            var x1 = b.first
+            var y1 = b.second
+            val ang = atan2(y1 - a.second, x1 - a.first)
+            val snapRad = Math.toRadians(3.0).toFloat()
+            val nearH = abs(ang) < snapRad || abs(abs(ang) - PI.toFloat()) < snapRad
+            val nearV = abs(abs(ang) - (PI / 2.0).toFloat()) < snapRad
+            if (nearH) y1 = a.second else if (nearV) x1 = a.first
+            return EditableShape(Tool.LINE, (a.first + x1) / 2f, (a.second + y1) / 2f, 0f, 0f, 0f, p, a.first, a.second, x1, y1)
+        }
     }
-    val diag = hypot(r - l, bm - t)
-    if (diag < 10) return null
-    val closed = hypot(b.x - a.x, b.y - a.y) < 0.25f * diag
-    if (!closed) {
-        val len = hypot(b.x - a.x, b.y - a.y)
-        if (len < 10) return null
-        val worst = pts.maxOf { abs((b.x - a.x) * (a.y - it.y) - (a.x - it.x) * (b.y - a.y)) / len }
-        return if (worst <= maxOf(6f, 0.06f * len)) {
-            EditableShape(Tool.LINE, (a.x + b.x) / 2f, (a.y + b.y) / 2f, 0f, 0f, 0f, p, a.x, a.y, b.x, b.y)
-        } else null
+
+    // 2. Closed-loop check (tolerates both small gaps and overshooting past the start point).
+    var minX = a.first; var maxX = a.first; var minY = a.second; var maxY = a.second
+    for ((x, y) in uniform) {
+        minX = minOf(minX, x); maxX = maxOf(maxX, x)
+        minY = minOf(minY, y); maxY = maxOf(maxY, y)
     }
-    val cx = (l + r) / 2
-    val cy = (t + bm) / 2
-    val rx = maxOf((r - l) / 2, 1f)
-    val ry = maxOf((bm - t) / 2, 1f)
-    // Average distance to each candidate outline, relative to the shape size.
-    val ellipseErr = pts.map { q -> abs(sqrt(((q.x - cx) / rx).let { it * it } + ((q.y - cy) / ry).let { it * it }) - 1) }.average()
-    val rectErr = pts.map { q -> minOf(abs(q.x - l) / rx, abs(q.x - r) / rx, abs(q.y - t) / ry, abs(q.y - bm) / ry) }.average()
-    return when {
-        ellipseErr <= rectErr && ellipseErr < 0.12 -> EditableShape(Tool.ELLIPSE, cx, cy, rx, ry, 0f, p)
-        rectErr < ellipseErr && rectErr < 0.08 -> EditableShape(Tool.RECT, cx, cy, rx, ry, 0f, p)
-        else -> null
+    val diag = hypot(maxX - minX, maxY - minY)
+    if (diag < 16f || pathLen < 1.8f * diag || pathLen > 5.0f * diag) return null
+
+    val n = uniform.size
+    val loop: List<Pair<Float, Float>> = if (chord < 0.34f * diag) {
+        uniform
+    } else {
+        // Look for an overshoot crossing where the end comes close to an early part (or start to a late part).
+        var bestD = Float.MAX_VALUE
+        var bestS = 0
+        var bestE = n - 1
+        val maxStart = (n * 0.35f).toInt()
+        val minEnd = (n * 0.65f).toInt()
+        val minSpan = (n * 0.55f).toInt()
+        for (s in 0..maxStart) {
+            val ps = uniform[s]
+            for (e in maxOf(minEnd, s + minSpan) until n) {
+                val pe = uniform[e]
+                val d = hypot(pe.first - ps.first, pe.second - ps.second)
+                if (d < bestD) { bestD = d; bestS = s; bestE = e }
+            }
+        }
+        if (bestD >= 0.24f * diag) return null
+        resamplePairs(uniform.subList(bestS, bestE + 1), 96).ifEmpty { return null }
+    }
+
+    // 3. Oriented Rectangle and Oriented Ellipse via angle sweep + refinement.
+    data class Fit(val angle: Float, val cx: Float, val cy: Float, val rx: Float, val ry: Float, val rectErr: Float, val ellipseErr: Float, val rectSides: Int)
+    fun evalAngle(theta: Float): Fit {
+        val c = cos(theta)
+        val s = sin(theta)
+        var minU = Float.MAX_VALUE; var maxU = -Float.MAX_VALUE
+        var minV = Float.MAX_VALUE; var maxV = -Float.MAX_VALUE
+        for ((x, y) in loop) {
+            val u = x * c + y * s
+            val v = -x * s + y * c
+            if (u < minU) minU = u; if (u > maxU) maxU = u
+            if (v < minV) minV = v; if (v > maxV) maxV = v
+        }
+        val cu = (minU + maxU) / 2f
+        val cv = (minV + maxV) / 2f
+        val ru = maxOf((maxU - minU) / 2f, 1f)
+        val rv = maxOf((maxV - minV) / 2f, 1f)
+        var sumR = 0f
+        var sumE = 0f
+        var hitL = 0; var hitR = 0; var hitT = 0; var hitB = 0
+        for ((x, y) in loop) {
+            val nx = (x * c + y * s - cu) / ru
+            val ny = (-x * s + y * c - cv) / rv
+            val ax = abs(nx)
+            val ay = abs(ny)
+            sumR += abs(maxOf(ax, ay) - 1f)
+            sumE += abs(hypot(nx, ny) - 1f)
+            if (abs(nx + 1f) < 0.24f) hitL++
+            if (abs(nx - 1f) < 0.24f) hitR++
+            if (abs(ny + 1f) < 0.24f) hitT++
+            if (abs(ny - 1f) < 0.24f) hitB++
+        }
+        val minSide = (loop.size * 0.06f).toInt().coerceAtLeast(3)
+        val sides = (if (hitL >= minSide) 1 else 0) + (if (hitR >= minSide) 1 else 0) +
+            (if (hitT >= minSide) 1 else 0) + (if (hitB >= minSide) 1 else 0)
+        // Center back in document coordinates.
+        val cx = cu * c - cv * s
+        val cy = cu * s + cv * c
+        return Fit(theta, cx, cy, ru, rv, sumR / loop.size, sumE / loop.size, sides)
+    }
+
+    var bestRect = evalAngle(0f)
+    var bestEll = bestRect
+    for (deg in 2 until 90 step 2) {
+        val f = evalAngle(Math.toRadians(deg.toDouble()).toFloat())
+        if (f.rectSides == 4 && (bestRect.rectSides < 4 || f.rectErr < bestRect.rectErr)) bestRect = f
+        if (f.ellipseErr < bestEll.ellipseErr) bestEll = f
+    }
+    // Fine 0.5-degree refinement around the best rectangle and ellipse angles.
+    for (step in -3..3) {
+        if (step == 0) continue
+        val d = Math.toRadians(step * 0.5).toFloat()
+        val fr = evalAngle(bestRect.angle + d)
+        if (fr.rectSides == 4 && (bestRect.rectSides < 4 || fr.rectErr < bestRect.rectErr)) bestRect = fr
+        val fe = evalAngle(bestEll.angle + d)
+        if (fe.ellipseErr < bestEll.ellipseErr) bestEll = fe
+    }
+
+    // Normalize orientation to (-45 deg, +45 deg] and snap nearly axis-aligned shapes cleanly to 0 deg.
+    fun normalizeFit(f: Fit): Fit {
+        var ang = f.angle
+        var rx = f.rx
+        var ry = f.ry
+        val q = (PI / 4.0).toFloat()
+        if (ang > q) {
+            ang -= (PI / 2.0).toFloat()
+            val tmp = rx; rx = ry; ry = tmp
+        } else if (ang <= -q) {
+            ang += (PI / 2.0).toFloat()
+            val tmp = rx; rx = ry; ry = tmp
+        }
+        val axisSnap = Math.toRadians(7.0).toFloat()
+        return if (abs(ang) < axisSnap) evalAngle(0f) else f.copy(angle = ang, rx = rx, ry = ry)
+    }
+    bestRect = normalizeFit(bestRect)
+    bestEll = normalizeFit(bestEll)
+
+    // Enclosed polygon area (shoelace formula) helps distinguish slightly rounded rectangles from ellipses.
+    var area2 = 0f
+    for (i in loop.indices) {
+        val j = (i + 1) % loop.size
+        area2 += loop[i].first * loop[j].second - loop[j].first * loop[i].second
+    }
+    val polyArea = abs(area2) / 2f
+
+    // 4. Triangle fit: 3 dominant vertices maximizing triangle area, with 1-pass greedy refinement.
+    var mx = 0f; var my = 0f
+    for ((x, y) in loop) { mx += x; my += y }
+    mx /= loop.size; my /= loop.size
+    fun farthestFrom(px: Float, py: Float) = loop.maxBy { (x, y) -> hypot(x - px, y - py) }
+    fun triArea(a0: Pair<Float, Float>, b0: Pair<Float, Float>, c0: Pair<Float, Float>) =
+        abs((b0.first - a0.first) * (c0.second - a0.second) - (b0.second - a0.second) * (c0.first - a0.first)) / 2f
+    var v0 = farthestFrom(mx, my)
+    var v1 = farthestFrom(v0.first, v0.second)
+    var v2 = loop.maxBy { triArea(v0, v1, it) }
+    v0 = loop.maxBy { triArea(it, v1, v2) }
+    v1 = loop.maxBy { triArea(v0, it, v2) }
+    v2 = loop.maxBy { triArea(v0, v1, it) }
+    val tArea = triArea(v0, v1, v2)
+    val tPerim = hypot(v1.first - v0.first, v1.second - v0.second) +
+        hypot(v2.first - v1.first, v2.second - v1.second) +
+        hypot(v0.first - v2.first, v0.second - v2.second)
+    val inR = if (tPerim > 1e-3f) 2f * tArea / tPerim else 0f
+    var triErr = Float.MAX_VALUE
+    var triEdges = 0
+    if (inR >= 6f) {
+        var sumT = 0f
+        var c0 = 0; var c1 = 0; var c2 = 0
+        for ((x, y) in loop) {
+            val d0 = distToSegment(x, y, v0.first, v0.second, v1.first, v1.second)
+            val d1 = distToSegment(x, y, v1.first, v1.second, v2.first, v2.second)
+            val d2 = distToSegment(x, y, v2.first, v2.second, v0.first, v0.second)
+            val d = minOf(d0, d1, d2)
+            sumT += d
+            when {
+                d == d0 -> c0++
+                d == d1 -> c1++
+                else -> c2++
+            }
+        }
+        val minEdge = (loop.size * 0.10f).toInt().coerceAtLeast(4)
+        triEdges = (if (c0 >= minEdge) 1 else 0) + (if (c1 >= minEdge) 1 else 0) + (if (c2 >= minEdge) 1 else 0)
+        triErr = (sumT / loop.size) / inR
+    }
+
+    // 5. Pick the best matching shape.
+    val rectOk = bestRect.rectSides == 4 && bestRect.rectErr < 0.165f
+    val ellOk = bestEll.ellipseErr < 0.175f
+    val triOk = triEdges == 3 && triErr < 0.145f
+
+    if (triOk && (!rectOk || triErr < bestRect.rectErr - 0.01f) && (!ellOk || triErr < bestEll.ellipseErr - 0.01f)) {
+        val verts = floatArrayOf(v0.first, v0.second, v1.first, v1.second, v2.first, v2.second)
+        return EditableShape(Tool.POLYGON, mx, my, 0f, 0f, 0f, p, verts = verts)
+    }
+
+    val pickRect = when {
+        rectOk && !ellOk -> true
+        !rectOk && ellOk -> false
+        rectOk && ellOk -> {
+            if (abs(bestRect.rectErr - bestEll.ellipseErr) < 0.025f) {
+                // Area ratio tie-breaker: ideal ellipse = pi/4 (~0.785), ideal rectangle = 1.00.
+                val fillRatio = polyArea / (4f * bestRect.rx * bestRect.ry).coerceAtLeast(1f)
+                fillRatio > 0.86f
+            } else bestRect.rectErr < bestEll.ellipseErr
+        }
+        else -> return null
+    }
+
+    return if (pickRect) {
+        var rx = bestRect.rx
+        var ry = bestRect.ry
+        // Snap nearly-square rectangles to a clean square.
+        if (minOf(rx, ry) / maxOf(rx, ry) >= 0.89f) {
+            val r = (rx + ry) / 2f; rx = r; ry = r
+        }
+        EditableShape(Tool.RECT, bestRect.cx, bestRect.cy, rx, ry, bestRect.angle, p)
+    } else {
+        var rx = bestEll.rx
+        var ry = bestEll.ry
+        var ang = bestEll.angle
+        // Snap nearly-circular ellipses to a perfect circle.
+        if (minOf(rx, ry) / maxOf(rx, ry) >= 0.87f) {
+            val r = (rx + ry) / 2f; rx = r; ry = r; ang = 0f
+        }
+        EditableShape(Tool.ELLIPSE, bestEll.cx, bestEll.cy, rx, ry, ang, p)
     }
 }
 

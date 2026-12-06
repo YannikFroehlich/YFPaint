@@ -3,9 +3,13 @@ package de.yf.paint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 class ShapeEditTest {
     @Test
@@ -49,16 +53,75 @@ class ShapeEditTest {
     }
 
     @Test
-    fun recognizeShapeSpecDetectsRectAndProducesClosedPoints() {
-        val raw = shapePoints(Tool.RECT, 40f, 60f, 240f, 180f, 0.7f)
-        val spec = recognizeShapeSpec(raw)
+    fun recognizesTiltedAndWobblyRectangles() {
+        val rad = Math.toRadians(28.0).toFloat()
+        val rect = EditableShape(Tool.RECT, 300f, 300f, 120f, 70f, rad, 0.7f)
+        val noisy = rect.points().mapIndexed { i, q ->
+            val wobble = sin(i * 0.35f) * 3.5f
+            PaintView.Point(q.x + wobble, q.y - wobble * 0.7f, q.p)
+        }
+        val spec = recognizeShapeSpec(noisy)
         assertNotNull(spec)
         assertEquals(Tool.RECT, spec!!.tool)
-        assertEquals(140f, spec.cx, 0.5f)
-        assertEquals(120f, spec.cy, 0.5f)
-        val pts = spec.points()
-        assertTrue(pts.size > 20)
-        assertEquals(pts.first().x, pts.last().x, 0.5f)
-        assertEquals(pts.first().y, pts.last().y, 0.5f)
+        assertEquals(rad, spec.angle, Math.toRadians(4.0).toFloat())
+    }
+
+    @Test
+    fun recognizesOvershotCircleAndSnapsToPerfectCircle() {
+        // Draw 440 degrees of a slightly wobbly circle (overshooting start by 80 degrees).
+        val pts = List(160) { i ->
+            val a = Math.toRadians(i * 440.0 / 159.0)
+            val r = 100f + sin(a * 3).toFloat() * 4f
+            PaintView.Point(250f + r * cos(a).toFloat() * 1.04f, 250f + r * sin(a).toFloat() * 0.96f, 0.6f)
+        }
+        val spec = recognizeShapeSpec(pts)
+        assertNotNull(spec)
+        assertEquals(Tool.ELLIPSE, spec!!.tool)
+        assertEquals("snaps to perfect circle", spec.rx, spec.ry, 0.01f)
+    }
+
+    @Test
+    fun recognizesTriangleWithEditableVertices() {
+        val verts = floatArrayOf(200f, 80f, 340f, 300f, 80f, 290f)
+        val raw = polyPoints(verts, true, 0.75f).mapIndexed { i, q ->
+            PaintView.Point(q.x + sin(i * 0.25f) * 2.5f, q.y + cos(i * 0.2f) * 2.5f, q.p)
+        }
+        val spec = recognizeShapeSpec(raw)
+        assertNotNull(spec)
+        assertEquals(Tool.POLYGON, spec!!.tool)
+        assertEquals(6, spec.handles(40f).size)
+        assertTrue(spec.contains(200f, 220f, 0f))
+        assertFalse(spec.contains(40f, 40f, 5f))
+    }
+
+    @Test
+    fun recognizesNearlyHorizontalLineAndRejectsSquiggle() {
+        // Nearly horizontal line (within 2 degrees) snaps cleanly to flat.
+        val linePts = List(50) { i ->
+            val t = i / 49f
+            PaintView.Point(50f + 300f * t, 120f + 6f * t + sin(t * 10f) * 2f, 0.5f)
+        }
+        val line = recognizeShapeSpec(linePts)
+        assertNotNull(line)
+        assertEquals(Tool.LINE, line!!.tool)
+        assertEquals(line.y0, line.y1, 0.01f)
+
+        // S-curve squiggle should not be recognized as a shape.
+        val squiggle = List(80) { i ->
+            val t = i / 79f
+            PaintView.Point(50f + 300f * t, 200f + sin(t * 2f * PI.toFloat()) * 80f, 0.5f)
+        }
+        assertNull(recognizeShapeSpec(squiggle))
+    }
+
+    @Test
+    fun nearlyAxisAlignedRectSnapsStraightAndNearlySquareSnapsSquare() {
+        val slightTilt = Math.toRadians(4.0).toFloat()
+        val rect = EditableShape(Tool.RECT, 200f, 200f, 100f, 94f, slightTilt, 0.8f)
+        val spec = recognizeShapeSpec(rect.points())
+        assertNotNull(spec)
+        assertEquals(Tool.RECT, spec!!.tool)
+        assertEquals(0f, abs(spec.angle), 0.001f)
+        assertEquals(spec.rx, spec.ry, 0.01f)
     }
 }

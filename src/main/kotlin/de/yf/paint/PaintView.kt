@@ -69,8 +69,8 @@ private const val ADJUST_SWITCH_SLOPS = 12
 private const val CHECKPOINT_EVERY = 25
 // ponytail: checkpoints are full-size bitmap copies (~18 MB each); fewer per layer = less memory, slower deep undo.
 private const val MAX_CHECKPOINTS = 3
-// Holding the pen still this long at the end of a stroke turns it into a line, ellipse or rectangle.
-private const val SHAPE_HOLD_MS = 600L
+// Holding the pen still this long at the end of a stroke turns it into a line, ellipse, rectangle or triangle.
+private const val SHAPE_HOLD_MS = 450L
 // A flood fill still running after this long says so in a note.
 private const val FILL_NOTE_MS = 300L
 // Screen distance within which the pen grabs a transform handle or closes a polygon.
@@ -705,27 +705,40 @@ class PaintView(context: Context) : View(context) {
         }
         shapeEdit?.let { sh ->
             val h = sh.handles(SHAPE_ROT_HANDLE_PX / zoom)
-            if (sh.tool == Tool.LINE) {
-                outline(canvas, Path().apply { moveTo(sh.x0, sh.y0); lineTo(sh.x1, sh.y1) }, zoom)
-                handlePaint.color = Color.WHITE
-                for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 10f / zoom, handlePaint)
-                handlePaint.color = 0xFF2060FF.toInt()
-                for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 7f / zoom, handlePaint)
-            } else {
-                val c = sh.corners()
-                outline(canvas, Path().apply {
-                    moveTo(c[0], c[1]); lineTo(c[2], c[3]); lineTo(c[4], c[5]); lineTo(c[6], c[7]); close()
-                    moveTo(h[8], h[9]); lineTo(h[16], h[17])
-                }, zoom)
-                for (idx in 0..8) {
-                    val hx = h[2 * idx]
-                    val hy = h[2 * idx + 1]
-                    val outerR = (if (idx == 8) 10.5f else if (idx < 4) 9.5f else 7.5f) / zoom
-                    val innerR = (if (idx == 8) 7.5f else if (idx < 4) 6.5f else 5f) / zoom
+            when (sh.tool) {
+                Tool.LINE -> {
+                    outline(canvas, Path().apply { moveTo(sh.x0, sh.y0); lineTo(sh.x1, sh.y1) }, zoom)
                     handlePaint.color = Color.WHITE
-                    canvas.drawCircle(hx, hy, outerR, handlePaint)
-                    handlePaint.color = if (idx == 8) 0xFFFF8800.toInt() else 0xFF2060FF.toInt()
-                    canvas.drawCircle(hx, hy, innerR, handlePaint)
+                    for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 10f / zoom, handlePaint)
+                    handlePaint.color = 0xFF2060FF.toInt()
+                    for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 7f / zoom, handlePaint)
+                }
+                Tool.POLYGON -> {
+                    outline(canvas, Path().apply {
+                        for (k in h.indices step 2) if (k == 0) moveTo(h[k], h[k + 1]) else lineTo(h[k], h[k + 1])
+                        close()
+                    }, zoom)
+                    handlePaint.color = Color.WHITE
+                    for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 10f / zoom, handlePaint)
+                    handlePaint.color = 0xFF2060FF.toInt()
+                    for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 7f / zoom, handlePaint)
+                }
+                else -> {
+                    val c = sh.corners()
+                    outline(canvas, Path().apply {
+                        moveTo(c[0], c[1]); lineTo(c[2], c[3]); lineTo(c[4], c[5]); lineTo(c[6], c[7]); close()
+                        moveTo(h[8], h[9]); lineTo(h[16], h[17])
+                    }, zoom)
+                    for (idx in 0..8) {
+                        val hx = h[2 * idx]
+                        val hy = h[2 * idx + 1]
+                        val outerR = (if (idx == 8) 10.5f else if (idx < 4) 9.5f else 7.5f) / zoom
+                        val innerR = (if (idx == 8) 7.5f else if (idx < 4) 6.5f else 5f) / zoom
+                        handlePaint.color = Color.WHITE
+                        canvas.drawCircle(hx, hy, outerR, handlePaint)
+                        handlePaint.color = if (idx == 8) 0xFFFF8800.toInt() else 0xFF2060FF.toInt()
+                        canvas.drawCircle(hx, hy, innerR, handlePaint)
+                    }
                 }
             }
         }
