@@ -188,7 +188,9 @@ private val BRUSH_PARAMS = listOf(
         Param("Winkel-Zufall", 0f, 1f, { it.angleJitter }, applies = TIPPED) { b, v -> b.copy(angleJitter = v) },
     ),
     "Strich" to listOf(
-        Param("Glättung", 0f, 1f, { it.smoothing }, "Die Linie folgt dem Stift ruhiger und zieht etwas nach") { b, v -> b.copy(smoothing = v) },
+        Param("Glättung", 0f, 1f, { it.smoothing }, "Gleicht Zittern und Wackler aus") { b, v -> b.copy(smoothing = v) },
+        Param("Dünner Anfang", 0f, 1f, { it.taperIn }, "Der Strich beginnt spitz und wird bis zur eingestellten Größe dicker", applies = { it.smudge == 0f }) { b, v -> b.copy(taperIn = v) },
+        Param("Dünnes Ende", 0f, 1f, { it.taperOut }, "Der Strich läuft zum Stift hin spitz aus", applies = { it.smudge == 0f }) { b, v -> b.copy(taperOut = v) },
         Param("Abstand", 0f, 1f, { it.spacing }, "0 = glatte Linie ohne Kopf, am schnellsten") { b, v -> b.copy(spacing = v) },
         Param("Streuung", 0f, 2f, { it.scatter }, applies = STAMPED) { b, v -> b.copy(scatter = v) },
         Param("Größe-Zufall", 0f, 1f, { it.sizeJitter }, applies = STAMPED) { b, v -> b.copy(sizeJitter = v) },
@@ -622,6 +624,8 @@ class MainActivity : Activity() {
     // The current one is autosaved; its id is in the prefs.
     private val picturesDir by lazy { File(filesDir, "pictures").apply { mkdirs() } }
     private var currentId = ""
+    // An empty canvas that is no gallery picture yet (first start, open picture deleted): not saved or listed until edited.
+    private var blank = false
     private fun pictureFile(id: String) = File(picturesDir, "$id.yfpaint")
     private fun thumbFile(id: String) = File(picturesDir, "$id.png")
     // A picture's name, if it has one: a small text file next to it, so renaming never rewrites the picture.
@@ -636,6 +640,7 @@ class MainActivity : Activity() {
     private fun newId() = System.currentTimeMillis().toString()
     private fun setCurrent(id: String) {
         currentId = id
+        blank = false
         prefs.edit().putString("current", id).apply()
         changedSinceVersion = false
         lastVersionTime = System.currentTimeMillis()
@@ -758,6 +763,7 @@ class MainActivity : Activity() {
         }
         showTitle()
         val startFile = pictureFile(currentId)
+        blank = !startFile.exists()
         thread {
             val result = runCatching { if (startFile.exists()) startFile.inputStream().use { readProject(it) } else null }
             runOnUiThread {
@@ -1122,6 +1128,7 @@ class MainActivity : Activity() {
             refresh()
         }
         paintView.onEdit = {
+            blank = false
             changedSinceVersion = true
             paintView.removeCallbacks(autosaveSoon)
             paintView.postDelayed(autosaveSoon, AUTOSAVE_DELAY_MS)
@@ -3262,7 +3269,8 @@ class MainActivity : Activity() {
     // leaving: the picture is left (another one opens, the app goes to the background), so a change since the
     // last version becomes a version. versionName: a save point the user asked for; it is always made and kept.
     private fun saveAutosave(leaving: Boolean = false, versionName: String? = null) {
-        if (!restored || paintView.layers.isEmpty()) return
+        if (versionName != null) blank = false
+        if (!restored || blank || paintView.layers.isEmpty()) return
         val project = paintView.snapshot(forSave = true)
         val thumb = paintView.preview(THUMB_SIDE)
         val id = currentId
@@ -3497,6 +3505,7 @@ class MainActivity : Activity() {
                 result.onSuccess { p ->
                     if (p != null && id == currentId) {
                         paintView.load(p)
+                        blank = false
                         saveAutosave()
                         changedSinceVersion = false
                     }
@@ -3526,10 +3535,10 @@ class MainActivity : Activity() {
         // The pictures, the open one first, then the newest. Cards of pictures that stay are kept; renamed: that card
         // is made again in place, without animation.
         fill = { renamed ->
-            val ids = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
-                .sortedByDescending { if (it.nameWithoutExtension == currentId) Long.MAX_VALUE else it.lastModified() }
-                .map { it.nameWithoutExtension }
-                .ifEmpty { listOf(currentId) }
+            val saved = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
+                .sortedByDescending { it.lastModified() }.map { it.nameWithoutExtension }
+            // A new picture may not be saved yet.
+            val ids = if (blank) saved else (listOf(currentId) + saved).distinct()
             fun newCard(id: String) = pictureCard(id, cellW * 10 / 16, dialog, fill).also { cards[id] = it }
             fun params() = GridLayout.LayoutParams().apply {
                 width = cellW
@@ -3546,7 +3555,7 @@ class MainActivity : Activity() {
             cards.keys.filter { it !in ids }.forEach { grid.removeView(cards.remove(it)) }
             val order = ids.mapIndexed { k, id -> cards[id] ?: newCard(id).also { grid.addView(it, minOf(k, grid.childCount), params()) } }
             if ((0 until grid.childCount).map { grid.getChildAt(it) } != order) order.forEach { grid.bringChildToFront(it) }
-            count.text = "${pictures(ids.size)} · alles automatisch gespeichert"
+            count.text = if (ids.isEmpty()) "Keine Bilder" else "${pictures(ids.size)} · alles automatisch gespeichert"
         }
         fill(null)
         val wordmark = SpannableString("YFPaint").apply { setSpan(StyleSpan(Typeface.BOLD), 0, 2, 0) }
@@ -3750,26 +3759,38 @@ class MainActivity : Activity() {
             }
         },
         Tile("Löschen", R.drawable.ic_trash, danger = true) {
-            if (id == currentId) {
-                note("Das geöffnete Bild lässt sich nicht löschen. Erst ein anderes öffnen.", long = true)
-            } else {
-                AlertDialog.Builder(this@MainActivity)
-                    .setMessage("Dieses Bild endgültig löschen? Das lässt sich nicht rückgängig machen.")
-                    .setPositiveButton("Löschen") { _, _ ->
-                        autosaveQueue.execute {
-                            pictureFile(id).delete()
-                            thumbFile(id).delete()
-                            nameFile(id).delete()
-                            framesDir(id).deleteRecursively()
-                            versionsDir(id).deleteRecursively()
-                            runOnUiThread { refill(null) }
-                        }
+            AlertDialog.Builder(this@MainActivity)
+                .setMessage("Dieses Bild endgültig löschen? Das lässt sich nicht rückgängig machen.")
+                .setPositiveButton("Löschen") { _, _ ->
+                    if (id == currentId && !blankCanvas()) return@setPositiveButton
+                    autosaveQueue.execute {
+                        pictureFile(id).delete()
+                        thumbFile(id).delete()
+                        nameFile(id).delete()
+                        framesDir(id).deleteRecursively()
+                        versionsDir(id).deleteRecursively()
+                        runOnUiThread { refill(null) }
                     }
-                    .setNegativeButton("Abbrechen", null)
-                    .show()
-            }
+                }
+                .setNegativeButton("Abbrechen", null)
+                .show()
         },
     )))
+
+    // The open picture is being deleted: an empty canvas takes its place, without saving the picture again.
+    private fun blankCanvas(): Boolean {
+        try {
+            paintView.newPicture(paintView.width, paintView.height, Color.WHITE)
+        } catch (e: OutOfMemoryError) {
+            note("Nicht genug Speicher")
+            return false
+        }
+        paintView.removeCallbacks(autosaveSoon)
+        paintView.removeCallbacks(captureFrame)
+        setCurrent(newId())
+        blank = true
+        return true
+    }
 
     // The name is written on the save queue, after any pending save of that picture.
     private fun renamePicture(id: String, after: () -> Unit) {
@@ -3784,6 +3805,11 @@ class MainActivity : Activity() {
             .setView(padded(input))
             .setPositiveButton("OK") { _, _ ->
                 val name = input.text.toString()
+                // A named canvas is a picture.
+                if (id == currentId && blank) {
+                    blank = false
+                    saveAutosave()
+                }
                 autosaveQueue.execute {
                     runCatching { setName(id, name) }
                     runOnUiThread {
