@@ -126,6 +126,78 @@ fun quadPoints(tool: Tool, q: FloatArray, p: Float): List<PaintView.Point> {
     return List(n + 1) { PaintView.Point(c[2 * it], c[2 * it + 1], p) }
 }
 
+// Smoothing (Brush.smoothing): how many pen samples before and after a point count for it, 11.5 at full strength.
+// Calibration knob: a factor closer to 1 smooths more.
+private fun smoothRadius(smoothing: Float) = (smoothing.coerceIn(0f, 1f) * 0.92f).let { it / (1 - it) }
+
+// So many points at the end of a stroke in progress can still move when the next sample comes.
+fun unsettled(smoothing: Float) = ceil(smoothRadius(smoothing)).toInt()
+
+// Brings the smoothed points `out` up to date after one sample was added to `raw` (both have one entry per sample).
+// Each point is the average of the samples around it, as many after it as before it, so the line doesn't trail behind
+// the pen. Past both ends the samples go on mirrored through the end sample: the line starts and ends exactly at the
+// pen and is smooth up to there.
+fun smoothLast(raw: List<PaintView.Point>, out: MutableList<PaintView.Point>, smoothing: Float) {
+    val last = raw.lastIndex
+    val r = minOf(smoothRadius(smoothing), last.toFloat())
+    val n = r.toInt()
+    val part = r - n // the outermost samples count in part
+    val from = maxOf(0, last - unsettled(smoothing))
+    out.subList(from, out.size).clear()
+    for (i in from..last) {
+        var x = 0f
+        var y = 0f
+        fun add(k: Int, w: Float) {
+            val end = raw[k.coerceIn(0, last)]
+            val q = raw[if (k < 0) -k else if (k > last) 2 * last - k else k]
+            // Inside the stroke both are sample k itself.
+            x += (2 * end.x - q.x) * w
+            y += (2 * end.y - q.y) * w
+        }
+        for (k in i - n..i + n) add(k, 1f)
+        if (part > 0f) {
+            add(i - n - 1, part)
+            add(i + n + 1, part)
+        }
+        val w = 1 + 2 * r
+        out.add(raw[i].let { PaintView.Point(x / w, y / w, it.p, it.tilt, it.v) })
+    }
+}
+
+// Brush.taperIn and taperOut are fractions of this many brush widths.
+private const val TAPER_WIDTHS = 30f
+// Thinnest width factor. Not 0, which Paint draws as a hairline.
+private const val MIN_TAPER = 0.03f
+
+// Width factor (Point.k) at distance d from a stroke's end that gets thin, taper = Brush.taperIn or taperOut. Rises
+// fast at the tip and levels off, so the stroke swells like a lens.
+private fun taperAt(d: Float, taper: Float, size: Float): Float {
+    val length = taper * TAPER_WIDTHS * size
+    return if (d >= length) 1f else sin(d / length * PI.toFloat() / 2).coerceAtLeast(MIN_TAPER)
+}
+
+// Makes both ends of a line thin, as the brush asks for. A line too short for that gets shorter ends and stays
+// thinner in between; a tap stays a full dot. Not for smudge: it is already drawn into its layer while the pen moves.
+// drawing = the pen is still down: the line looks as if it ended here, so lifting the pen changes nothing, and it is no
+// tap yet. Returns the index of the first point that changed, pts.size if none did.
+fun taper(pts: MutableList<PaintView.Point>, b: Brush, size: Float, drawing: Boolean = false): Int {
+    if (pts.isEmpty() || b.smudge > 0f || (b.taperIn == 0f && b.taperOut == 0f)) return pts.size
+    val at = FloatArray(pts.size)
+    for (i in 1..pts.lastIndex) at[i] = at[i - 1] + hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+    val len = at.last()
+    val fit = minOf(1f, len / ((b.taperIn + b.taperOut) * TAPER_WIDTHS * size))
+    val most = sin(fit * PI.toFloat() / 2)
+    var first = pts.size
+    for (i in pts.indices) {
+        val k = if (!drawing && len < size / 2) 1f
+        else (most * taperAt(at[i], b.taperIn * fit, size) * taperAt(len - at[i], b.taperOut * fit, size)).coerceAtLeast(MIN_TAPER)
+        if (pts[i].k == k) continue
+        pts[i] = pts[i].let { PaintView.Point(it.x, it.y, it.p, it.tilt, it.v, k) }
+        first = minOf(first, i)
+    }
+    return first
+}
+
 // Hold-to-shape: a freehand stroke that is nearly a straight line, an ellipse or a rectangle becomes that shape,
 // at the stroke's average pressure. null = keep the freehand stroke.
 fun recognizeShape(pts: List<PaintView.Point>): List<PaintView.Point>? {

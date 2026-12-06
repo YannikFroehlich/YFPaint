@@ -14,6 +14,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import org.json.JSONObject
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -24,7 +25,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
 
-enum class Tip(val label: String) { ROUND("Rund"), GRAIN("Körnig"), CHALK("Kreide"), SPLATTER("Spritzer") }
+enum class Tip(val label: String) { ROUND("Rund"), GRAIN("Körnig"), CHALK("Kreide"), SPLATTER("Spritzer"), BRISTLE("Borsten") }
 
 // Pen response curves as gamma: 1 = linear, >1 = softer start, <1 = rises faster.
 // Every stroke keeps the curves it was drawn with, so changing them later doesn't change old strokes on replay.
@@ -54,9 +55,13 @@ data class Brush(
     val velocitySize: Float = 0f,   // -1..1: fast strokes thinner (<0) or wider (>0)
     val grain: Float = 0f,          // paper texture cut out of the finished stroke
     val smudge: Float = 0f,         // > 0: smudge brush, drags the layer's paint instead of painting
-    // 0 = the line follows the pen exactly, 1 = strongest smoothing (it trails behind). Applied while recording the
+    // 0 = the line follows the pen exactly, 1 = strongest smoothing (smoothLast). Applied while recording the
     // points (PaintView.add), so strokes keep their smoothed points and replay as drawn.
     val smoothing: Float = 0f,
+    // The stroke starts thin and swells to its width, and gets thin again towards its end: over how long, 0..1
+    // (1 = 30 brush widths). Stored in the points (Point.k).
+    val taperIn: Float = 0f,
+    val taperOut: Float = 0f,
     // Pen input the brush reacts to. Off = as if constant: full pressure, an upright pen, no speed; the amounts
     // above (pressureSize, tiltSize, …) are kept for when it's switched on again.
     val usePressure: Boolean = true,
@@ -73,7 +78,7 @@ data class Brush(
         var w = size * (1 - pressureSize * (1 - (minSize + (1 - minSize) * p)))
         if (useTilt) w *= 1 + tiltSize * pt.tilt.coerceIn(0f, 1f).pow(cv.tilt)
         if (useSpeed) w *= (1 + velocitySize * pt.v.coerceIn(0f, 1f).pow(cv.velocity)).coerceAtLeast(0.05f)
-        return w
+        return w * pt.k
     }
 
     fun flowAt(pt: PaintView.Point, cv: Curves) = flow * (1 - pressureFlow * (1 - pressure(pt, cv)))
@@ -86,6 +91,7 @@ data class Brush(
         .put("pressureSize", pressureSize.toDouble()).put("minSize", minSize.toDouble()).put("pressureFlow", pressureFlow.toDouble())
         .put("tiltSize", tiltSize.toDouble()).put("velocitySize", velocitySize.toDouble()).put("grain", grain.toDouble())
         .put("smudge", smudge.toDouble()).put("smoothing", smoothing.toDouble())
+        .put("taperIn", taperIn.toDouble()).put("taperOut", taperOut.toDouble())
         .put("usePressure", usePressure).put("useTilt", useTilt).put("useSpeed", useSpeed)
 
     companion object {
@@ -104,6 +110,7 @@ data class Brush(
                 minSize = f("minSize", d.minSize), pressureFlow = f("pressureFlow", d.pressureFlow),
                 tiltSize = f("tiltSize", d.tiltSize), velocitySize = f("velocitySize", d.velocitySize),
                 grain = f("grain", d.grain), smudge = f("smudge", d.smudge), smoothing = f("smoothing", d.smoothing),
+                taperIn = f("taperIn", d.taperIn), taperOut = f("taperOut", d.taperOut),
                 usePressure = o.optBoolean("usePressure", true), useTilt = o.optBoolean("useTilt", true),
                 useSpeed = o.optBoolean("useSpeed", true), custom = true,
             )
@@ -125,8 +132,23 @@ object Brushes {
             // Brush pen: from a hairline to full width, a little thinner when fast.
             Brush("Pinselstift", pressureSize = 1f, minSize = 0.05f, velocitySize = -0.3f, smoothing = 0.3f),
         ),
+        // Clean lines with thin ends (taperIn, taperOut).
+        "Lineart" to listOf(
+            // Thin, swells to full width, thin again, whatever the pressure: also with a finger.
+            Brush("Schwungstift", pressureSize = 0f, smoothing = 0.7f, taperIn = 0.3f, taperOut = 0.3f),
+            // G-pen: pressure makes the line, the ends are always sharp.
+            Brush("Manga-Feder", pressureSize = 0.9f, minSize = 0.1f, smoothing = 0.5f, taperIn = 0.1f, taperOut = 0.2f),
+            Brush("Comic-Pinsel", pressureSize = 1f, minSize = 0.05f, velocitySize = 0.3f, smoothing = 0.6f, taperIn = 0.15f, taperOut = 0.4f),
+            // Full at the root, then a long thin tip.
+            Brush("Haarsträhne", pressureSize = 0.3f, minSize = 0.4f, smoothing = 0.8f, taperIn = 0.2f, taperOut = 1f),
+            Brush("Wimpern", pressureSize = 0f, smoothing = 0.6f, taperOut = 0.35f),
+            Brush("Action-Linie", pressureSize = 0f, smoothing = 1f, taperIn = 1f),
+            Brush("Lettering", pressureSize = 1f, minSize = 0.2f, smoothing = 0.9f, taperIn = 0.05f, taperOut = 0.08f),
+            Brush("Skizzenstift", tip = Tip.GRAIN, spacing = 0.1f, flow = 0.6f, angleJitter = 1f, pressureSize = 0.5f, minSize = 0.3f, pressureFlow = 0.5f, smoothing = 0.3f, taperIn = 0.15f, taperOut = 0.4f),
+        ),
         "Marker" to listOf(
             Brush("Marker", opacity = 0.5f, pressureSize = 0.3f),
+            Brush("Pinselmarker", opacity = 0.6f, pressureSize = 0.8f, minSize = 0.2f, smoothing = 0.4f, taperIn = 0.05f, taperOut = 0.15f),
             Brush("Filzstift", hardness = 0.8f, spacing = 0.08f, flow = 0.7f, opacity = 0.9f, pressureSize = 0.4f),
             // Chisel tip: wide across horizontal strokes, narrow across vertical ones.
             Brush("Textmarker", spacing = 0.02f, opacity = 0.4f, roundness = 0.3f, angle = 75f, pressureSize = 0f),
@@ -147,13 +169,20 @@ object Brushes {
             // Flat tips across the stroke, like Bandzug; dry brush with a chalk tip and paper grain.
             Brush("Flachpinsel", hardness = 0.8f, spacing = 0.03f, flow = 0.7f, roundness = 0.25f, angle = 90f, followStroke = true, pressureSize = 0.4f),
             Brush("Trockenpinsel", tip = Tip.CHALK, spacing = 0.05f, flow = 0.5f, roundness = 0.4f, angle = 90f, followStroke = true, pressureFlow = 0.5f, grain = 0.5f),
+            // Bristles that follow the stroke leave streaks.
+            Brush("Borstenpinsel", tip = Tip.BRISTLE, spacing = 0.02f, flow = 0.3f, followStroke = true, pressureSize = 0.5f, pressureFlow = 0.6f, smoothing = 0.3f),
+            Brush("Ölpinsel", tip = Tip.BRISTLE, spacing = 0.02f, flow = 0.9f, followStroke = true, pressureSize = 0.4f, minSize = 0.4f, smoothing = 0.3f, taperOut = 0.1f),
+            Brush("Fell und Gras", tip = Tip.BRISTLE, spacing = 0.02f, flow = 0.8f, followStroke = true, pressureSize = 0.2f, smoothing = 0.4f, taperIn = 0.03f, taperOut = 0.25f),
         ),
         "Aquarell und Airbrush" to listOf(
             Brush("Aquarell", hardness = 0.2f, spacing = 0.05f, flow = 0.1f, opacity = 0.6f, sizeJitter = 0.2f, pressureFlow = 0.5f),
             Brush("Aquarell auf Papier", hardness = 0f, spacing = 0.04f, flow = 0.08f, opacity = 0.5f, sizeJitter = 0.3f, scatter = 0.1f, pressureFlow = 0.5f, grain = 0.2f),
+            // A pointed watercolor brush: leaves and petals in one stroke.
+            Brush("Aquarell-Spitzpinsel", hardness = 0.6f, spacing = 0.03f, flow = 0.15f, opacity = 0.65f, pressureSize = 0.9f, pressureFlow = 0.4f, grain = 0.15f, smoothing = 0.4f, taperIn = 0.12f, taperOut = 0.2f),
             // A thin, even glaze over what is there.
             Brush("Lasur", hardness = 0f, spacing = 0.05f, flow = 0.06f, opacity = 0.35f, pressureFlow = 0.6f),
             Brush("Airbrush", hardness = 0f, spacing = 0.08f, flow = 0.08f),
+            Brush("Nebel", hardness = 0f, spacing = 0.06f, flow = 0.12f, opacity = 0.6f, scatter = 0.35f, sizeJitter = 0.5f, flowJitter = 0.6f, pressureSize = 0.2f, pressureFlow = 0.7f),
         ),
         "Tusche" to listOf(
             Brush("Tusche", spacing = 0.02f, roundness = 0.35f, angle = 45f, pressureSize = 0.8f),
@@ -162,10 +191,14 @@ object Brushes {
             Brush("Kalligraphie", spacing = 0.02f, roundness = 0.15f, angle = 30f, pressureSize = 0.5f),
             // Angle 90 + following the stroke: the long side of the tip stays across the stroke, a ribbon.
             Brush("Bandzug", spacing = 0.02f, roundness = 0.2f, angle = 90f, followStroke = true, pressureSize = 0.6f),
+            // Asian ink brush: from a hairline to full, dry streaks, a long tip.
+            Brush("Sumi-Pinsel", tip = Tip.BRISTLE, spacing = 0.015f, flow = 0.9f, followStroke = true, pressureSize = 1f, minSize = 0.08f, smoothing = 0.5f, taperIn = 0.08f, taperOut = 0.25f),
+            Brush("Trockene Tusche", tip = Tip.BRISTLE, spacing = 0.03f, flow = 0.45f, followStroke = true, pressureSize = 0.7f, pressureFlow = 0.7f, velocitySize = 0.2f, grain = 0.5f, smoothing = 0.3f, taperOut = 0.3f),
         ),
         "Struktur" to listOf(
             Brush("Spritzer", tip = Tip.SPLATTER, spacing = 0.5f, scatter = 0.6f, sizeJitter = 0.5f, angleJitter = 1f, flowJitter = 0.4f, pressureSize = 0.5f),
             Brush("Sprühdose", tip = Tip.SPLATTER, spacing = 0.3f, flow = 0.5f, scatter = 1f, sizeJitter = 0.3f, angleJitter = 1f, pressureSize = 0.3f, pressureFlow = 0.6f),
+            Brush("Lichtpunkte", hardness = 0.5f, spacing = 0.25f, scatter = 1.5f, sizeJitter = 0.95f, flowJitter = 0.7f, pressureSize = 0.4f),
             Brush("Struktur", tip = Tip.CHALK, spacing = 0.4f, scatter = 0.3f, sizeJitter = 0.4f, angleJitter = 1f, flow = 0.8f),
             Brush("Schwamm", tip = Tip.CHALK, spacing = 0.3f, flow = 0.4f, scatter = 0.2f, sizeJitter = 0.3f, angleJitter = 1f, pressureSize = 0f, pressureFlow = 0.6f),
         ),
@@ -192,6 +225,7 @@ object Tips {
                     if (d < edge && r.nextFloat() < 0.7f) 0.4f + 0.6f * r.nextFloat() else 0f
                 }
                 Tip.SPLATTER -> splatter(128)
+                Tip.BRISTLE -> bristle(64)
             }
         }
     }
@@ -225,6 +259,22 @@ object Tips {
                 val a = r.nextFloat() * 2 * PI.toFloat()
                 val d = r.nextFloat() * n * 0.4f
                 drawCircle(n / 2f + d * kotlin.math.cos(a), n / 2f + d * sin(a), n * (0.02f + 0.08f * r.nextFloat()), p)
+            }
+        }
+        return b.extractAlpha()
+    }
+
+    // Dots of different size and strength: each bristle draws its own streak when the tip follows the stroke.
+    private fun bristle(n: Int): Bitmap {
+        val r = Random(4)
+        val b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+        Canvas(b).apply {
+            repeat(40) {
+                val a = r.nextFloat() * 2 * PI.toFloat()
+                val d = sqrt(r.nextFloat()) * n * 0.46f
+                p.alpha = (255 * (0.3f + 0.7f * r.nextFloat())).toInt()
+                drawCircle(n / 2f + d * kotlin.math.cos(a), n / 2f + d * sin(a), n * (0.015f + 0.025f * r.nextFloat()), p)
             }
         }
         return b.extractAlpha()
@@ -360,11 +410,12 @@ class StrokeRenderer {
     // cull = skip drawing (but keep walking, so stamps stay identical) whatever lies outside this rect.
     fun drawMore(canvas: Canvas, c: Cursor, complete: Boolean, limit: Int = Int.MAX_VALUE, cull: RectF? = null) {
         if (c.stroke.points.isEmpty()) return
-        if (c.stroke.brush.smooth) smooth(canvas, c, complete, limit, cull) else stamps(canvas, c, limit, cull)
+        if (c.stroke.brush.smooth) smooth(canvas, c, complete, limit, cull) else stamps(canvas, c, complete, limit, cull)
     }
 
     // Quadratic curve from midpoint to midpoint, each input point is the control point.
     // Segment i needs point i+1, so the last one waits until the stroke is complete.
+    // Where the width changes by a pixel or more, the curve is split so it grows evenly instead of in steps.
     private fun smooth(canvas: Canvas, c: Cursor, complete: Boolean, limit: Int, cull: RectF?) {
         val s = c.stroke
         val pts = s.points
@@ -379,28 +430,54 @@ class StrokeRenderer {
             return
         }
         val end = minOf(if (complete) pts.size else pts.size - 1, limit)
+        if (c.next >= end) return
+        fun widthAt(i: Int) = s.brush.width(s.size, pts[i.coerceIn(0, pts.lastIndex)], s.curves)
+        var before = widthAt(c.next - 1)
+        var here = widthAt(c.next)
         while (c.next < end) {
             val i = c.next++
             val prev = pts[maxOf(i - 1, 0)]
             val cur = pts[i]
             val next = pts[minOf(i + 1, pts.lastIndex)]
-            val w = s.brush.width(s.size, cur, s.curves)
+            val w = here
+            here = widthAt(i + 1)
+            val wa = (before + w) / 2
+            val wb = (w + here) / 2
+            before = w
+            val m = maxOf(w, wa, wb)
             if (cull != null && !cull.intersects(
-                    minOf(prev.x, cur.x, next.x) - w, minOf(prev.y, cur.y, next.y) - w,
-                    maxOf(prev.x, cur.x, next.x) + w, maxOf(prev.y, cur.y, next.y) + w,
+                    minOf(prev.x, cur.x, next.x) - m, minOf(prev.y, cur.y, next.y) - m,
+                    maxOf(prev.x, cur.x, next.x) + m, maxOf(prev.y, cur.y, next.y) + m,
                 )
             ) continue
-            path.reset()
-            path.moveTo((prev.x + cur.x) / 2, (prev.y + cur.y) / 2)
-            path.quadTo(cur.x, cur.y, (cur.x + next.x) / 2, (cur.y + next.y) / 2)
-            paint.strokeWidth = w
-            canvas.drawPath(path, paint)
+            val ax = (prev.x + cur.x) / 2
+            val ay = (prev.y + cur.y) / 2
+            val bx = (cur.x + next.x) / 2
+            val by = (cur.y + next.y) / 2
+            val n = ((abs(w - wa) + abs(wb - w)).toInt() + 1).coerceAtMost(16)
+            for (j in 0 until n) {
+                val t0 = j.toFloat() / n
+                val t1 = (j + 1f) / n
+                // Point of the curve (t = u) or control point of the part from t to u.
+                fun x(t: Float, u: Float) = lerp(lerp(ax, cur.x, t), lerp(cur.x, bx, t), u)
+                fun y(t: Float, u: Float) = lerp(lerp(ay, cur.y, t), lerp(cur.y, by, t), u)
+                path.reset()
+                path.moveTo(x(t0, t0), y(t0, t0))
+                path.quadTo(x(t0, t1), y(t0, t1), x(t1, t1), y(t1, t1))
+                val tm = t0 + t1 // twice the middle: 0..1 up to the point, 1..2 after it
+                paint.strokeWidth = if (tm < 1) lerp(wa, w, tm) else lerp(w, wb, tm - 1)
+                canvas.drawPath(path, paint)
+            }
         }
     }
 
+    private fun direction(a: PaintView.Point, b: PaintView.Point) = Math.toDegrees(atan2(b.y - a.y, b.x - a.x).toDouble()).toFloat()
+
+    private fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t
+
     // A stamp every spacing × width along the stroke.
     // ponytail: walks straight lines between input points (dense for a pen); smooth the curve if sparse input looks jagged.
-    private fun stamps(canvas: Canvas, c: Cursor, limit: Int, cull: RectF?) {
+    private fun stamps(canvas: Canvas, c: Cursor, complete: Boolean, limit: Int, cull: RectF?) {
         val s = c.stroke
         val b = s.brush
         val pts = s.points
@@ -409,14 +486,17 @@ class StrokeRenderer {
         stampPaint.color = s.color
         stampPaint.xfermode = if (s.erase) eraseMode else null
         if (c.next == 0 && limit > 0) {
-            stamp(canvas, c, tip, pts[0], 0f, cull)
+            // A tip that follows the stroke waits until the pen has moved and the direction is known.
+            val to = if (b.followStroke) pts.firstOrNull { hypot(it.x - pts[0].x, it.y - pts[0].y) > 1f } else null
+            if (b.followStroke && to == null && !complete) return
+            stamp(canvas, c, tip, pts[0], to?.let { direction(pts[0], it) } ?: 0f, cull)
             c.next = 1
         }
         while (c.next < minOf(pts.size, limit)) {
             val a = pts[c.next - 1]
             val e = pts[c.next++]
             val len = hypot(e.x - a.x, e.y - a.y)
-            val dir = Math.toDegrees(atan2(e.y - a.y, e.x - a.x).toDouble()).toFloat()
+            val dir = direction(a, e)
             var t = 0f
             while (true) {
                 val need = maxOf(1f, b.width(s.size, a, s.curves) * b.spacing) - c.walked
@@ -429,7 +509,7 @@ class StrokeRenderer {
                 val f = t / len
                 val pt = PaintView.Point(
                     a.x + (e.x - a.x) * f, a.y + (e.y - a.y) * f, a.p + (e.p - a.p) * f,
-                    a.tilt + (e.tilt - a.tilt) * f, a.v + (e.v - a.v) * f,
+                    a.tilt + (e.tilt - a.tilt) * f, a.v + (e.v - a.v) * f, a.k + (e.k - a.k) * f,
                 )
                 stamp(canvas, c, tip, pt, dir, cull)
             }
@@ -559,6 +639,8 @@ fun brushPreview(b: Brush, cv: Curves, w: Int, h: Int, color: Int): Bitmap {
         val t = i / 80f
         s.points.add(PaintView.Point(w * (0.08f + 0.84f * t), h / 2f + sin(t * 2 * PI.toFloat()) * h * 0.22f, sin(t * PI.toFloat()), 0f, t))
     }
+    // The sample is short for its width: shorten long thin ends so it still reaches its full width.
+    taper(s.points, b, minOf(s.size, w * 0.03f / maxOf(b.taperIn + b.taperOut, 0.01f)))
     StrokeRenderer().drawFinished(layer.canvas, s)
     return bmp
 }

@@ -95,7 +95,8 @@ class PaintView(context: Context) : View(context) {
     enum class Mode { DRAW, SELECT, TRANSFORM, GUIDE }
 
     // p = pressure, tilt = pen tilt (0 upright .. 1 flat), v = speed (0 .. 1 at VELOCITY_FULL), all 0..1.
-    class Point(val x: Float, val y: Float, val p: Float, val tilt: Float = 0f, val v: Float = 0f)
+    // k = width factor where the stroke gets thin towards an end (Brush.taperIn, taperOut).
+    class Point(val x: Float, val y: Float, val p: Float, val tilt: Float = 0f, val v: Float = 0f, val k: Float = 1f)
 
     // ponytail: one full-size bitmap per layer (~18 MB at screen size), no layer limit, no tiling.
     // base: pixels the layer started with (loaded, duplicated, merged); undo replays the layer's ops on top of it.
@@ -356,9 +357,8 @@ class PaintView(context: Context) : View(context) {
     private var preview: Gradient? = null
     private var startX = 0f
     private var startY = 0f
-    // Unsmoothed pen position in document coordinates, so a smoothed stroke can end where the pen did.
-    private var rawX = 0f
-    private var rawY = 0f
+    // Unsmoothed points of the brush stroke in progress; its smoothed ones are made from them (smoothLast).
+    private val raw = ArrayList<Point>()
     // Hold-to-shape: screen position the pen has been resting at, and whether the stroke became a shape.
     private var holdX = 0f
     private var holdY = 0f
@@ -370,6 +370,7 @@ class PaintView(context: Context) : View(context) {
         s.points.clear()
         s.points.addAll(pts)
         shaped = true
+        taperLine(s)
         // The wet layer only knows the freehand points; show the shape through the normal view instead.
         if (wetActive) {
             wetActive = false
@@ -650,10 +651,20 @@ class PaintView(context: Context) : View(context) {
                 canvas.drawLine(if (full) sym.cx - dx else sym.cx, if (full) sym.cy - dy else sym.cy, sym.cx + dx, sym.cy + dy, guidePaint)
             }
         }
-        if (hovering && mode == Mode.DRAW && !picking && (tool == Tool.BRUSH || tool.shape)) {
-            linePaint.color = if (eraser) Color.GRAY else color
-            linePaint.strokeWidth = 2f / zoom
-            canvas.drawCircle(hoverX, hoverY, size / 2, linePaint)
+        // While erasing: how wide it erases right now, so thinner than the size with light pressure. Hovering: the size.
+        val erasing = current?.takeIf { it.erase && tool == Tool.BRUSH && !shaped }
+        if (erasing != null) {
+            val p = erasing.points.last()
+            val r = erasing.brush.width(erasing.size, p, erasing.curves) / 2
+            outline(canvas, Path().apply { addCircle(p.x, p.y, r, Path.Direction.CW) }, zoom)
+        } else if (hovering && mode == Mode.DRAW && !picking && (tool == Tool.BRUSH || tool.shape)) {
+            if (eraser) {
+                outline(canvas, Path().apply { addCircle(hoverX, hoverY, size / 2, Path.Direction.CW) }, zoom)
+            } else {
+                linePaint.color = color
+                linePaint.strokeWidth = 2f / zoom
+                canvas.drawCircle(hoverX, hoverY, size / 2, linePaint)
+            }
         }
         canvas.restore()
         ruler?.let { drawRuler(canvas, it) }
@@ -908,6 +919,7 @@ class PaintView(context: Context) : View(context) {
                                 clear()
                                 addAll(if (q != null) quadPoints(tool, q, 1f) else shapePoints(tool, startX, startY, pt[0], pt[1], 1f))
                             }
+                            if (tool == Tool.LINE) current?.let { taperLine(it) }
                         }
                         tool == Tool.POLYGON -> {
                             toDoc(e.getX(i), e.getY(i))
@@ -928,6 +940,7 @@ class PaintView(context: Context) : View(context) {
                             }
                             add(e.getX(i), e.getY(i), e.getPressure(i), tiltOf(e, i, -1), e.eventTime)
                             drawDirect()
+                            current?.let { wetSent = minOf(wetSent, taperLine(it, drawing = true)) }
                             // The wet layer shows the stroke; redrawing this whole view per move is exactly the latency we skip.
                             if (wetActive) {
                                 sendWet()
@@ -982,8 +995,8 @@ class PaintView(context: Context) : View(context) {
                     }
                     preview?.let { if (hypot(it.x1 - it.x0, it.y1 - it.y0) > 2) push(it) }
                     current?.let { s ->
-                        // Smoothing trails behind the pen: let the stroke end where the pen lifted.
-                        if (s.brush.smoothing > 0f && tool == Tool.BRUSH && !shaped) s.points.add(Point(rawX, rawY, smoothP, lastTilt, smoothV))
+                        // The ends are thin already, but only now it's clear whether this was a tap.
+                        if (tool == Tool.BRUSH && !shaped) taperLine(s)
                         // A lasso needs an area; a tap is no step.
                         if (s.outline || s.points.size >= 3) finishStroke(s)
                     }
@@ -2216,23 +2229,38 @@ class PaintView(context: Context) : View(context) {
     }
 
     private fun sendWet() {
-        val pts = current?.points ?: return
-        wet?.add(pts.subList(wetSent, pts.size), predicted())
-        wetSent = pts.size
+        val s = current ?: return
+        wet?.add(wetSent, s.points.subList(wetSent, s.points.size), predicted())
+        wetSent = settled(s)
     }
 
+    // Thin ends (Brush.taperIn, taperOut) for a whole open line; closed shapes have no ends. The eraser keeps its width.
+    // Returns the index of the first point that changed.
+    private fun taperLine(s: Stroke, drawing: Boolean = false): Int {
+        val a = s.points.first()
+        val b = s.points.last()
+        if (s.erase || (shaped && hypot(b.x - a.x, b.y - a.y) <= 1f)) return s.points.size
+        return taper(s.points, s.brush, s.size, drawing)
+    }
+
+    // The first points of a stroke in progress that smoothing won't move anymore.
+    private fun settled(s: Stroke) = maxOf(0, s.points.size - unsettled(s.brush.smoothing))
+
     // Predicted pen positions in document coordinates, at the current (smoothed) pressure.
+    // None past a thin end: they would only add a hairline that vanishes when the pen lifts.
     private fun predicted(): List<Point> {
+        if ((current?.brush?.taperOut ?: 0f) > 0f) return emptyList()
         val ev = runCatching { predictor.predict() }.getOrNull() ?: return emptyList()
         val out = ArrayList<Point>()
+        val k = current?.points?.lastOrNull()?.k ?: 1f
         val i = ev.findPointerIndex(pointerId)
         if (i >= 0) {
             for (h in 0 until ev.historySize) {
                 toDoc(ev.getHistoricalX(i, h), ev.getHistoricalY(i, h))
-                out.add(Point(pt[0], pt[1], smoothP, lastTilt, smoothV))
+                out.add(Point(pt[0], pt[1], smoothP, lastTilt, smoothV, k))
             }
             toDoc(ev.getX(i), ev.getY(i))
-            out.add(Point(pt[0], pt[1], smoothP, lastTilt, smoothV))
+            out.add(Point(pt[0], pt[1], smoothP, lastTilt, smoothV, k))
         }
         ev.recycle()
         return out
@@ -2305,21 +2333,10 @@ class PaintView(context: Context) : View(context) {
                 pt[1] = startY + d.y * t
             }
         }
-        rawX = pt[0]
-        rawY = pt[1]
-        var dx = pt[0]
-        var dy = pt[1]
-        // Smoothing (the stroke's brush): the stroke follows the pen only part of the way each sample, which evens out
-        // wobbles.
-        val last = current?.points?.lastOrNull()
-        val smoothing = current?.brush?.smoothing ?: 0f
-        if (last != null && smoothing > 0f) {
-            val k = 1 - smoothing * 0.92f
-            dx = last.x + (dx - last.x) * k
-            dy = last.y + (dy - last.y) * k
-        }
         smoothP += (p - smoothP) * PRESSURE_SMOOTHING
-        current?.points?.add(Point(dx, dy, smoothP, tilt, smoothV))
+        val s = current ?: return
+        raw.add(Point(pt[0], pt[1], smoothP, tilt, smoothV))
+        smoothLast(raw, s.points, s.brush.smoothing)
     }
 
     // Moves pt onto the guide line through (x0, y0) closest to the direction from there to pt.
@@ -2391,6 +2408,7 @@ class PaintView(context: Context) : View(context) {
             sym = if (smudge) null else currentSym(), mask = selMask,
         )
         current = s
+        raw.clear()
         // On or near the ruler the stroke runs along its edge; guides don't apply then.
         rulerLine = rulerEdge(e.getX(i), e.getY(i))
         snapGuide = guide?.takeIf { snap && rulerLine == null }
@@ -2409,6 +2427,7 @@ class PaintView(context: Context) : View(context) {
             direct = StrokeRenderer.Cursor(s)
             drawDirect()
         }
+        taperLine(s, drawing = true)
         wet?.takeIf { wetExact(s) }?.let {
             it.begin(s, docToScreen, docRect)
             wetActive = true
@@ -2471,9 +2490,10 @@ class PaintView(context: Context) : View(context) {
         return (rad / (PI / 2).toFloat()).coerceIn(0f, 1f)
     }
 
+    // Smudged pixels can't be taken back, so points that may still move wait (finishStroke draws the last ones).
     private fun drawDirect() {
         val d = direct ?: return
-        strokeRenderer.drawMore(d.stroke.layer.canvas, d, complete = false)
+        strokeRenderer.drawMore(d.stroke.layer.canvas, d, complete = false, limit = settled(d.stroke))
     }
 
     private fun finishStroke(s: Stroke) {
