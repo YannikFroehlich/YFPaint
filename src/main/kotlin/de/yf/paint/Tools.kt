@@ -338,14 +338,43 @@ class EditableShape(
         return abs(lx) <= rx + pad && abs(ly) <= ry + pad
     }
 
+    // Compact points along straight polygon edges: two points near each corner keep smooth-brush corners crisp
+    // without emitting thousands of redundant points along long straight sides (stamps() walks segments directly).
+    private fun compactPolyPoints(c: FloatArray): List<PaintView.Point> {
+        val n = c.size / 2
+        if (n == 0) return emptyList()
+        val out = ArrayList<PaintView.Point>(n * 4 + 1)
+        for (k in 0 until n) {
+            val e = (k + 1) % n
+            val ax = c[2 * k]; val ay = c[2 * k + 1]
+            val bx = c[2 * e]; val by = c[2 * e + 1]
+            if (k == 0) out.add(PaintView.Point(ax, ay, pressure))
+            val len = hypot(bx - ax, by - ay)
+            if (len > 4f) {
+                val d = minOf(2f, len * 0.25f) / len
+                out.add(PaintView.Point(ax + (bx - ax) * d, ay + (by - ay) * d, pressure))
+                out.add(PaintView.Point(ax + (bx - ax) * (1f - d), ay + (by - ay) * (1f - d), pressure))
+            }
+            out.add(PaintView.Point(bx, by, pressure))
+        }
+        return out
+    }
+
     fun points(): List<PaintView.Point> = when (tool) {
-        Tool.LINE -> shapePoints(Tool.LINE, x0, y0, x1, y1, pressure)
-        Tool.RECT -> polyPoints(corners(), true, pressure)
-        Tool.POLYGON -> polyPoints(verts, true, pressure)
+        Tool.LINE -> {
+            val len = hypot(x1 - x0, y1 - y0)
+            val n = minOf(128, maxOf(1, (len / 2f).toInt()))
+            List(n + 1) { i ->
+                val t = i.toFloat() / n
+                PaintView.Point(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, pressure)
+            }
+        }
+        Tool.RECT -> compactPolyPoints(corners())
+        Tool.POLYGON -> compactPolyPoints(verts)
         Tool.ELLIPSE -> {
             val c = cos(angle)
             val s = sin(angle)
-            val n = maxOf(16, (PI * (rx + ry) / 2).toInt())
+            val n = minOf(96, maxOf(32, (PI * (rx + ry) / 10).toInt()))
             List(n + 1) { i ->
                 val a = 2 * PI * i / n
                 val lx = rx * cos(a).toFloat()

@@ -124,4 +124,14 @@ class ShapeEditTest {
         assertEquals(0f, abs(spec.angle), 0.001f)
         assertEquals(spec.rx, spec.ry, 0.01f)
     }
+
+    @Test
+    fun largeShapesStayCompactForFastRendering() {
+        val bigRect = EditableShape(Tool.RECT, 1500f, 1000f, 1400f, 900f, 0.3f, 0.8f)
+        assertTrue("rect points: ${bigRect.points().size}", bigRect.points().size <= 24)
+        val bigEllipse = EditableShape(Tool.ELLIPSE, 1500f, 1000f, 1400f, 900f, 0.3f, 0.8f)
+        assertTrue("ellipse points: ${bigEllipse.points().size}", bigEllipse.points().size <= 100)
+        val bigLine = EditableShape(Tool.LINE, 0f, 0f, 0f, 0f, 0f, 0.8f, 0f, 0f, 3000f, 2000f)
+        assertTrue("line points: ${bigLine.points().size}", bigLine.points().size <= 130)
+    }
 }

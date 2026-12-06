@@ -399,6 +399,61 @@ class PaintView(context: Context) : View(context) {
     // -1 = idle, SHAPE_DRAG_MOVE = moving whole shape, >= 0 = dragging handle index.
     private var shapeDrag = -1
 
+    private val shapePreviewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val shapePreviewPath = Path()
+
+    private fun drawShapePreview(canvas: Canvas, sh: EditableShape, s: Stroke) {
+        shapePreviewPath.reset()
+        when (sh.tool) {
+            Tool.LINE -> {
+                shapePreviewPath.moveTo(sh.x0, sh.y0)
+                shapePreviewPath.lineTo(sh.x1, sh.y1)
+            }
+            Tool.RECT, Tool.POLYGON -> {
+                val c = sh.corners()
+                for (k in c.indices step 2) {
+                    if (k == 0) shapePreviewPath.moveTo(c[k], c[k + 1]) else shapePreviewPath.lineTo(c[k], c[k + 1])
+                }
+                shapePreviewPath.close()
+            }
+            Tool.ELLIPSE -> {
+                val c = cos(sh.angle)
+                val sAng = sin(sh.angle)
+                val n = 64
+                for (i in 0..n) {
+                    val a = 2 * PI * i / n
+                    val lx = sh.rx * cos(a).toFloat()
+                    val ly = sh.ry * sin(a).toFloat()
+                    val px = sh.cx + lx * c - ly * sAng
+                    val py = sh.cy + lx * sAng + ly * c
+                    if (i == 0) shapePreviewPath.moveTo(px, py) else shapePreviewPath.lineTo(px, py)
+                }
+                shapePreviewPath.close()
+            }
+            else -> return
+        }
+        val w = s.brush.width(s.size, Point(0f, 0f, sh.pressure), s.curves).coerceAtLeast(1f)
+        shapePreviewPaint.strokeWidth = w
+        if (s.erase) {
+            shapePreviewPaint.color = paper
+            shapePreviewPaint.alpha = 200
+        } else {
+            shapePreviewPaint.color = s.color
+            shapePreviewPaint.alpha = (s.brush.opacity * s.layer.opacity * 255).roundToInt().coerceIn(24, 255)
+        }
+        val copies = s.sym?.matrices ?: listOf(null)
+        for (m in copies) {
+            canvas.save()
+            if (m != null) canvas.concat(m)
+            canvas.drawPath(shapePreviewPath, shapePreviewPaint)
+            canvas.restore()
+        }
+    }
+
     private fun applyShapePoints(s: Stroke, shape: EditableShape) {
         s.points.clear()
         s.points.addAll(shape.points())
@@ -704,6 +759,13 @@ class PaintView(context: Context) : View(context) {
             for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 6f / zoom, handlePaint)
         }
         shapeEdit?.let { sh ->
+            // Fast 1-draw-call GPU vector preview while actively dragging a handle or moving the shape.
+            if (shapeDrag != -1) shapeStroke?.let { s ->
+                canvas.save()
+                canvas.clipRect(docRect)
+                drawShapePreview(canvas, sh, s)
+                canvas.restore()
+            }
             val h = sh.handles(SHAPE_ROT_HANDLE_PX / zoom)
             when (sh.tool) {
                 Tool.LINE -> {
@@ -1032,8 +1094,7 @@ class PaintView(context: Context) : View(context) {
                     Mode.DRAW -> when {
                         shapeDrag != -1 -> {
                             val sh = shapeEdit
-                            val ss = shapeStroke
-                            if (sh != null && ss != null) {
+                            if (sh != null) {
                                 toDoc(e.getX(i), e.getY(i))
                                 if (shapeDrag == SHAPE_DRAG_MOVE) {
                                     sh.moveBy(pt[0] - lastX, pt[1] - lastY)
@@ -1042,7 +1103,6 @@ class PaintView(context: Context) : View(context) {
                                 } else {
                                     sh.dragHandle(shapeDrag, pt[0], pt[1])
                                 }
-                                applyShapePoints(ss, sh)
                             }
                         }
                         tool == Tool.LIQUIFY -> {
@@ -1137,6 +1197,9 @@ class PaintView(context: Context) : View(context) {
                 if (e.getPointerId(e.actionIndex) != pointerId) return true
                 removeCallbacks(holdToShape)
                 if (shapeDrag != -1) {
+                    val sh = shapeEdit
+                    val ss = shapeStroke
+                    if (sh != null && ss != null) applyShapePoints(ss, sh)
                     shapeDrag = -1
                     pointerId = -1
                     invalidate()
@@ -2233,7 +2296,7 @@ class PaintView(context: Context) : View(context) {
             canvas.saveLayer(docRect, Paint().apply { colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params)) })
         }
         if (g == null && withPaper) canvas.drawColor(paper)
-        val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: shapeStroke ?: preview
+        val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: shapeStroke?.takeIf { shapeDrag == -1 } ?: preview
         var base: Layer? = null // bottom layer of the current clipping group
         var skip = 0
         for ((i, l) in list.withIndex()) {
@@ -2438,6 +2501,7 @@ class PaintView(context: Context) : View(context) {
         snapGuide = null
         rulerLine = null
         shaped = false
+        if (shapeDrag != -1) shapeEdit?.let { sh -> shapeStroke?.let { ss -> applyShapePoints(ss, sh) } }
         shapeDrag = -1
         if (shapeStroke == null) shapeEdit = null
         selDragging = false
@@ -2642,6 +2706,7 @@ class PaintView(context: Context) : View(context) {
         lastT = e.eventTime
         add(e.getX(i), e.getY(i), e.getPressure(i), tiltOf(e, i, -1), e.eventTime)
         shaped = false
+        if (shapeDrag != -1) shapeEdit?.let { sh -> shapeStroke?.let { ss -> applyShapePoints(ss, sh) } }
         shapeDrag = -1
         if (shapeStroke == null) shapeEdit = null
         holdX = e.getX(i)
