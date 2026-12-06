@@ -57,4 +57,5 @@ dependencies {
     implementation("androidx.input:input-motionprediction:1.0.1")
     // FileProvider for "Teilen". graphics-core already ships this version, declared only to compile against it.
     implementation("androidx.core:core:1.10.1")
+    testImplementation("junit:junit:4.13.2")
 }

@@ -29,7 +29,7 @@ class WetLayer(context: Context) {
     private var stroke: PaintView.Stroke? = null
     private var shown = 0 // points of the stroke that the last frame drew
     private val prediction = ArrayList<PaintView.Point>()
-    private val predDoc = RectF()  // area of the drawn prediction, document coordinates; empty = nothing to wipe
+    private val predDoc = RectF()  // area of the drawn prediction and of replaced points, document coordinates; empty = nothing to wipe
     private val changed = RectF()  // area to redraw this frame, document coordinates
     private val area = Rect()      // the same, rounded out to whole screen pixels
     private val cull = RectF()     // area mapped back to document coordinates
@@ -145,11 +145,18 @@ class WetLayer(context: Context) {
         }
     }
 
-    fun add(points: List<PaintView.Point>, predicted: List<PaintView.Point>) {
+    // points replace the stroke's points from index `from` on: smoothing still moves the last ones (PaintView.settled).
+    fun add(from: Int, points: List<PaintView.Point>, predicted: List<PaintView.Point>) {
         val pts = points.toList()
         val pred = predicted.toList()
         view.execute {
-            stroke?.points?.addAll(pts)
+            stroke?.let { s ->
+                val old = s.points.subList(from, s.points.size)
+                grow(predDoc, old, StrokeRenderer.reach(s))
+                old.clear()
+                s.points.addAll(pts)
+                shown = minOf(shown, from)
+            }
             prediction.clear()
             prediction.addAll(pred)
             dirty = true
