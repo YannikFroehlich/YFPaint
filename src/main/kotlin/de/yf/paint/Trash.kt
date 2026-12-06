@@ -43,15 +43,29 @@ private fun moveEntry(src: File, dst: File): Boolean {
 }
 
 // Moves a gallery picture and all of its companions (thumbnail, name, timelapse frames, versions) into trashDir,
-// recording the deletion time in <id>.deleted. Moves <id>.yfpaint last so the picture switches atomically.
+// recording the deletion time in <id>.deleted. Assigns a fresh id if trashDir already holds `id` so nothing in trash
+// is overwritten or inherits stale companion files. Moves .yfpaint last so the picture switches atomically.
 fun movePictureToTrash(picturesDir: File, trashDir: File, id: String, now: Long = System.currentTimeMillis()): Boolean {
     val srcPicture = File(picturesDir, "$id.yfpaint")
     if (!srcPicture.exists()) return false
     trashDir.mkdirs()
-    File(trashDir, "$id.deleted").writeText(now.toString())
-    for (ext in COMPANION_EXTS) moveEntry(File(picturesDir, "$id.$ext"), File(trashDir, "$id.$ext"))
-    for (dir in COMPANION_DIRS) moveEntry(File(picturesDir, "$id-$dir"), File(trashDir, "$id-$dir"))
-    return moveEntry(srcPicture, File(trashDir, "$id.yfpaint"))
+    val targetId = if (!File(trashDir, "$id.yfpaint").exists()) id else {
+        var candidate = now
+        while (File(trashDir, "$candidate.yfpaint").exists()) candidate++
+        candidate.toString()
+    }
+    File(trashDir, "$targetId.deleted").writeText(now.toString())
+    for (ext in COMPANION_EXTS) {
+        val src = File(picturesDir, "$id.$ext")
+        val dst = File(trashDir, "$targetId.$ext")
+        if (src.exists()) moveEntry(src, dst) else dst.delete()
+    }
+    for (dir in COMPANION_DIRS) {
+        val src = File(picturesDir, "$id-$dir")
+        val dst = File(trashDir, "$targetId-$dir")
+        if (src.exists()) moveEntry(src, dst) else dst.deleteRecursively()
+    }
+    return moveEntry(srcPicture, File(trashDir, "$targetId.yfpaint"))
 }
 
 // Restores a trashed picture back into picturesDir. If the original id already exists in picturesDir (e.g. from a

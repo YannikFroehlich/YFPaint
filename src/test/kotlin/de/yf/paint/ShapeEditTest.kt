@@ -126,6 +126,19 @@ class ShapeEditTest {
     }
 
     @Test
+    fun recognizesElongatedSlightlyTiltedRectangle() {
+        // 5:1 elongated rectangle tilted 5.5 degrees should still be recognized and snapped straight.
+        val tilt = Math.toRadians(5.5).toFloat()
+        val rect = EditableShape(Tool.RECT, 400f, 300f, 250f, 50f, tilt, 0.8f)
+        val spec = recognizeShapeSpec(rect.points())
+        assertNotNull(spec)
+        assertEquals(Tool.RECT, spec!!.tool)
+        assertEquals(0f, abs(spec.angle), 0.001f)
+        assertEquals(250f, spec.rx, 5f)
+        assertEquals(50f, spec.ry, 5f)
+    }
+
+    @Test
     fun largeShapesStayCompactForFastRendering() {
         val bigRect = EditableShape(Tool.RECT, 1500f, 1000f, 1400f, 900f, 0.3f, 0.8f)
         assertTrue("rect points: ${bigRect.points().size}", bigRect.points().size <= 24)

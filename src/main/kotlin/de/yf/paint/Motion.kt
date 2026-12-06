@@ -113,6 +113,7 @@ private val revealTarget = WeakHashMap<View, Boolean>()
 
 fun View.reveal(show: Boolean) {
     if (revealTarget.put(this, show) == show) return
+    animate().cancel()
     if (show) {
         if (visibility != View.VISIBLE) {
             visibility = View.VISIBLE
@@ -120,7 +121,7 @@ fun View.reveal(show: Boolean) {
             scaleX = 0.9f
             scaleY = 0.9f
         }
-        animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(Motion.ENTER_MS).setInterpolator(Spring())
+        animate().withEndAction(null).alpha(1f).scaleX(1f).scaleY(1f).setDuration(Motion.ENTER_MS).setInterpolator(Spring())
     } else if (visibility == View.VISIBLE) {
         animate().alpha(0f).scaleX(0.96f).scaleY(0.96f).setDuration(Motion.EXIT_MS).setInterpolator(Motion.EXIT)
             .withEndAction { visibility = View.GONE }
@@ -130,13 +131,14 @@ fun View.reveal(show: Boolean) {
 // Slides a side panel in from the end of the screen with a spring, or out again (then GONE). distance: how far it
 // travels, its width plus the margin to the edge.
 fun View.slideFromEnd(show: Boolean, distance: Float) {
+    animate().cancel()
     if (show) {
         if (visibility != View.VISIBLE) {
             visibility = View.VISIBLE
             translationX = distance
             alpha = 0f
         }
-        animate().translationX(0f).alpha(1f).setDuration(Motion.ENTER_MS).setInterpolator(Spring())
+        animate().withEndAction(null).translationX(0f).alpha(1f).setDuration(Motion.ENTER_MS).setInterpolator(Spring())
     } else if (visibility == View.VISIBLE) {
         animate().translationX(distance).alpha(0f).setDuration(Motion.EXIT_MS + 60).setInterpolator(Motion.EXIT)
             .withEndAction { visibility = View.GONE }
@@ -253,6 +255,7 @@ class SlidingPill(color: Int, private val radius: Float) : Drawable() {
     fun moveTo(v: View?) {
         if (v == target) return
         val wasShown = target != null && paint.alpha > 0
+        val startAlpha = paint.alpha
         target = v
         anim?.cancel()
         if (row?.isLaidOut != true || v?.isLaidOut == false) return snap()
@@ -263,11 +266,14 @@ class SlidingPill(color: Int, private val radius: Float) : Drawable() {
             addUpdateListener {
                 val f = it.animatedValue as Float
                 when {
-                    v == null -> paint.alpha = (255 * (1 - f)).toInt().coerceIn(0, 255)
-                    wasShown -> rect.set(
-                        from.left + (v.left - from.left) * f, from.top + (v.top - from.top) * f,
-                        from.right + (v.right - from.right) * f, from.bottom + (v.bottom - from.bottom) * f,
-                    )
+                    v == null -> paint.alpha = (startAlpha * (1 - f)).toInt().coerceIn(0, 255)
+                    wasShown -> {
+                        rect.set(
+                            from.left + (v.left - from.left) * f, from.top + (v.top - from.top) * f,
+                            from.right + (v.right - from.right) * f, from.bottom + (v.bottom - from.bottom) * f,
+                        )
+                        if (startAlpha < 255) paint.alpha = (startAlpha + (255 - startAlpha) * (f * 2.5f).coerceIn(0f, 1f)).toInt()
+                    }
                     else -> {
                         val s = 0.7f + 0.3f * f
                         val cx = (v.left + v.right) / 2f

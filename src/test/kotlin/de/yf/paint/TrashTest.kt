@@ -73,6 +73,24 @@ class TrashTest {
     }
 
     @Test
+    fun trashingDuplicateIdPreservesEarlierTrashedPicture() {
+        val pictures = tmp.newFolder("pictures")
+        val trash = File(tmp.root, "trash")
+        createPicture(pictures, "3000", "Erstes")
+        val t0 = 1_700_000_000_000L
+        assertTrue(movePictureToTrash(pictures, trash, "3000", now = t0))
+
+        // Same id reappears without a name (e.g., backup restore + cleared name) and is trashed again.
+        createPicture(pictures, "3000", name = null)
+        assertTrue(movePictureToTrash(pictures, trash, "3000", now = t0 + 1000))
+
+        val listed = listTrash(trash, now = t0 + 2000)
+        assertEquals(2, listed.size)
+        val names = listed.map { trashNameOf(trash, it.id) }.toSet()
+        assertEquals(setOf("Erstes", null), names)
+    }
+
+    @Test
     fun purgeDeletesOnlyPicturesOlderThan30Days() {
         val pictures = tmp.newFolder("pictures")
         val trash = File(tmp.root, "trash")

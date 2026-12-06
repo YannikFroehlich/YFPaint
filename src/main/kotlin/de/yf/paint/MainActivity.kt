@@ -894,15 +894,21 @@ class MainActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         if (night() == builtNight) return
         val decor = window.decorView
-        if (decor.width == 0 || !ValueAnimator.areAnimatorsEnabled()) return buildUi()
+        if (!hasWindowFocus() || decor.width == 0 || !ValueAnimator.areAnimatorsEnabled()) return buildUi()
         val old = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
-        PixelCopy.request(window, old, { result ->
-            // A second switch before the copy came back was built already.
-            if (night() == builtNight) return@request old.recycle()
+        try {
+            PixelCopy.request(window, old, { result ->
+                if (isFinishing || isDestroyed) return@request old.recycle()
+                // A second switch before the copy came back was built already.
+                if (night() == builtNight) return@request old.recycle()
+                buildUi()
+                if (result != PixelCopy.SUCCESS) return@request old.recycle()
+                fadeOut(old)
+            }, Handler(Looper.getMainLooper()))
+        } catch (_: Throwable) {
+            old.recycle()
             buildUi()
-            if (result != PixelCopy.SUCCESS) return@request old.recycle()
-            fadeOut(old)
-        }, Handler(Looper.getMainLooper()))
+        }
     }
 
     private fun fadeOut(old: Bitmap) {
@@ -1120,7 +1126,7 @@ class MainActivity : Activity() {
             // edited while a fill tool is on, say) sits on its own button. While selecting, the pen selects, so the
             // accent is on the selection button alone.
             val selecting = pv.mode == PaintView.Mode.SELECT
-            if (selecting && (selectBar.visibility != View.VISIBLE || barCombine != pv.selCombine)) fillSelectBar()
+            if (selecting && (selectBar.childCount == 0 || barCombine != pv.selCombine)) fillSelectBar()
             selectBar.reveal(selecting && !fullscreen)
             val tools = listOf(
                 brushChip to if (!selecting && pv.tool == Tool.BRUSH && !pv.erasingActive && !pv.picking) 2 else 0,
@@ -2510,29 +2516,31 @@ class MainActivity : Activity() {
     private fun popover(anchor: View, content: View, widthDp: Int, beside: Boolean = false): PopupWindow {
         val gap = (8 * dp).toInt()
         val margin = (16 * dp).toInt()
-        val windowW = anchor.rootView.width
-        val windowH = anchor.rootView.height
+        val frame = android.graphics.Rect().also { window.decorView.getWindowVisibleDisplayFrame(it) }
+        val windowW = frame.width().coerceAtLeast(1)
+        val windowH = frame.height().coerceAtLeast(1)
         // Never wider than the window (phone).
-        val w = minOf((widthDp * dp).toInt(), windowW - 2 * margin)
+        val w = minOf((widthDp * dp).toInt(), (windowW - 2 * margin).coerceAtLeast(1))
         content.measure(
             View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
-        val at = IntArray(2).also { anchor.getLocationInWindow(it) }
+        val at = IntArray(2).also { anchor.getLocationOnScreen(it) }
         // Below the button it starts at its left edge; either way moved left if it would leave the window.
-        val x = (if (beside) at[0] + anchor.width + gap else at[0]).coerceAtMost(windowW - w - margin).coerceAtLeast(margin)
+        val x = (if (beside) at[0] + anchor.width + gap else at[0])
+            .coerceAtMost(frame.right - w - margin).coerceAtLeast(frame.left + margin)
         val below = at[1] + anchor.height + gap
-        val roomBelow = windowH - below - margin
-        val roomAbove = at[1] - gap - margin
+        val roomBelow = frame.bottom - below - margin
+        val roomAbove = at[1] - frame.top - gap - margin
         // A button near the bottom (phone tool row) opens it above when there is more room there.
         val above = !beside && content.measuredHeight > roomBelow && roomAbove > roomBelow
         val h = when {
             beside -> minOf(content.measuredHeight, windowH - 2 * margin)
             above -> minOf(content.measuredHeight, roomAbove)
             else -> minOf(content.measuredHeight, roomBelow)
-        }
+        }.coerceAtLeast(1)
         val y = when {
-            beside -> at[1].coerceAtMost(windowH - h - margin).coerceAtLeast(margin)
+            beside -> at[1].coerceAtMost(frame.bottom - h - margin).coerceAtLeast(frame.top + margin)
             above -> at[1] - gap - h
             else -> below
         }
@@ -3113,7 +3121,8 @@ class MainActivity : Activity() {
             .setCancelable(false)
             .show()
         paintView.applyFilter(kind, params) { error ->
-            wait.dismiss()
+            runCatching { if (wait.isShowing) wait.dismiss() }
+            if (isFinishing || isDestroyed) return@applyFilter
             if (error != null) note("${kind.label} fehlgeschlagen: ${error.message ?: error.javaClass.simpleName}", long = true)
             paintView.onChange()
         }
@@ -3579,11 +3588,19 @@ class MainActivity : Activity() {
     // Also save when the app leaves the screen; Android may kill it any time after onStop.
     override fun onStop() {
         super.onStop()
+        if (sizeKey.isNotEmpty()) {
+            brushSizes[sizeKey] = paintView.size
+            brushOpacities[sizeKey] = paintView.opacity
+        }
+        val brushSize = brushSizes[paintView.brush.name] ?: paintView.size
+        val brushOpacity = brushOpacities[paintView.brush.name] ?: paintView.opacity
         prefs.edit()
             .putInt("color", paintView.color)
-            .putFloat("size", paintView.size)
-            .putFloat("opacity", paintView.opacity)
+            .putFloat("size", brushSize)
+            .putFloat("opacity", brushOpacity)
             .putString("brush", paintView.brush.name)
+            .putString("brushSizes", JSONObject(brushSizes as Map<*, *>).toString())
+            .putString("brushOpacities", JSONObject(brushOpacities as Map<*, *>).toString())
             .putFloat("curvePressure", paintView.curves.pressure)
             .putFloat("curveTilt", paintView.curves.tilt)
             .putFloat("curveVelocity", paintView.curves.velocity)
@@ -3635,14 +3652,19 @@ class MainActivity : Activity() {
     }
 
     // Save queue: copies the saved picture into its versions, then drops the oldest automatic ones.
-    private fun addVersion(id: String, time: Long, name: String?) {
+    // preserve: optional version file being restored right now that must not be pruned.
+    private fun addVersion(id: String, time: Long, name: String?, preserve: File? = null) {
         val dir = versionsDir(id).apply { mkdirs() }
         val tmp = File(dir, "$time.tmp")
         pictureFile(id).copyTo(tmp, overwrite = true)
         thumbFile(id).takeIf { it.exists() }?.copyTo(File(dir, "$time.png"), overwrite = true)
         if (name != null) File(dir, "$time.name").writeText(name.take(100))
         tmp.renameTo(File(dir, "$time.yfpaint"))
-        versionList(id).filter { !File(dir, "${it.nameWithoutExtension}.name").exists() }.drop(MAX_AUTO_VERSIONS).forEach { deleteVersion(it) }
+        versionList(id)
+            .filter { !File(dir, "${it.nameWithoutExtension}.name").exists() }
+            .drop(MAX_AUTO_VERSIONS)
+            .filter { preserve == null || it.name != preserve.name }
+            .forEach { deleteVersion(it) }
     }
 
     // A picture's versions, newest first.
@@ -3656,12 +3678,12 @@ class MainActivity : Activity() {
     // Save queue: keeps the picture's saved state as a version unless the newest version was made after the
     // last save (so it is that state), so restoring an older version never loses the current one.
     // (Comparing bytes doesn't work: every save writes new zip timestamps.)
-    private fun keepCurrentAsVersion(id: String) {
+    private fun keepCurrentAsVersion(id: String, preserve: File? = null) {
         val file = pictureFile(id)
         if (!file.exists()) return
         val newest = versionList(id).firstOrNull()
         if (newest != null && newest.lastModified() >= file.lastModified()) return
-        addVersion(id, System.currentTimeMillis(), null)
+        addVersion(id, System.currentTimeMillis(), null, preserve)
     }
 
     // Versions of a gallery picture: tap one to restore it (the current state becomes a version first, so this
@@ -3671,7 +3693,7 @@ class MainActivity : Activity() {
         val format = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.GERMANY)
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         lateinit var dialog: AlertDialog
-        fun reopen() = autosaveQueue.execute { runOnUiThread { versionsDialog(id) } }
+        fun reopen() = autosaveQueue.execute { runOnUiThread { if (!isFinishing && !isDestroyed) versionsDialog(id) } }
         for (v in versions) {
             val time = v.nameWithoutExtension.toLongOrNull() ?: 0L
             val nameFile = File(v.parentFile, "${v.nameWithoutExtension}.name")
@@ -3822,7 +3844,7 @@ class MainActivity : Activity() {
         }
         autosaveQueue.execute {
             val result = runCatching {
-                keepCurrentAsVersion(id)
+                keepCurrentAsVersion(id, preserve = v)
                 if (open) {
                     v.inputStream().use { readProject(it) }
                 } else {
@@ -4377,6 +4399,8 @@ class MainActivity : Activity() {
             val result = runCatching { pictureFile(id).inputStream().use { readProject(it) } }
             runOnUiThread {
                 result.onSuccess { p ->
+                    paintView.removeCallbacks(autosaveSoon)
+                    paintView.removeCallbacks(captureFrame)
                     saveAutosave(leaving = true)
                     setCurrent(id)
                     paintView.load(p)
@@ -4423,7 +4447,8 @@ class MainActivity : Activity() {
     private fun restoreGallery(uri: Uri) {
         autosaveQueue.execute {
             val message = try {
-                val existing = picturesDir.list().orEmpty().map { it.takeWhile { c -> c.isDigit() } }.toSet()
+                val existing = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
+                    .map { it.nameWithoutExtension }.toSet()
                 var added = 0
                 var skipped = 0
                 contentResolver.openInputStream(uri)?.use { input ->
@@ -4562,7 +4587,10 @@ class MainActivity : Activity() {
                     setCurrent(id)
                     paintView.load(project)
                     paintView.onEdit()
-                    autosaveQueue.execute { runCatching { setName(id, title) } }
+                    autosaveQueue.execute {
+                        runCatching { setName(id, title) }
+                        runOnUiThread { if (id == currentId) showTitle() }
+                    }
                 }
             }
             REQ_PSD, REQ_ZIP -> {

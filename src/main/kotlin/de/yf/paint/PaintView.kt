@@ -191,10 +191,12 @@ class PaintView(context: Context) : View(context) {
 
         fun emptyCopy() = Stroke(layer, color, size, brush, erase, seed, lockAlpha, curves, sym, fill, mask, outline)
 
-        // Same stroke as plain paint: no erasing, no lock, no mask. A masked stroke is drawn like this into an
-        // offscreen layer that then applies erase/lock and the mask in one go.
-        fun plainCopy() = Stroke(layer, color, size, brush, false, seed, false, curves, sym, fill, outline = outline)
-            .also { it.points.addAll(points) }
+        // Same stroke as plain paint: no erasing, no lock, no mask, no smudge (and no opacity/grain when erasing).
+        fun plainCopy() = Stroke(
+            layer, color, size,
+            if (erase) brush.copy(smudge = 0f, opacity = 1f, grain = 0f) else brush.copy(smudge = 0f),
+            false, seed, false, curves, sym, fill, outline = outline,
+        ).also { it.points.addAll(points) }
     }
     class Clear(layer: Layer, val mask: Bitmap? = null) : Op(layer)
     // place: where the pixels inside mask (or the whole of place.r) went.
@@ -602,7 +604,7 @@ class PaintView(context: Context) : View(context) {
         val m = Matrix()
         m.setScale(r.width() / docW, r.width() / docW)
         m.postTranslate(r.left, r.top)
-        if (animate && isAlreadyAt(m)) return false
+        if (animate && viewAnim?.isRunning != true && isAlreadyAt(m)) return false
         if (animate) {
             animateView(m)
             return true
@@ -1053,7 +1055,7 @@ class PaintView(context: Context) : View(context) {
                                     startY = pt[1]
                                 }
                                 current = Stroke(
-                                    l, color, size, strokeBrush(), erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
+                                    l, color, size, strokeBrush().copy(smudge = 0f), erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
                                     fill = shapeFill && t != Tool.LINE, mask = selMask,
                                 ).apply { points.addAll(shapePoints(t, startX, startY, startX, startY, 1f)) }
                             }
@@ -1194,6 +1196,10 @@ class PaintView(context: Context) : View(context) {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 removeCallbacks(longPress)
                 if (e.getPointerId(e.actionIndex) == panId) panId = -1
+                if (sideButtonHeld && (e.pointerCount == 1 || isStylusEvent(e))) {
+                    removeCallbacks(clearSideButton)
+                    post(clearSideButton)
+                }
                 if (e.getPointerId(e.actionIndex) != pointerId) return true
                 removeCallbacks(holdToShape)
                 if (shapeDrag != -1) {
@@ -1232,10 +1238,6 @@ class PaintView(context: Context) : View(context) {
                     if (mode == Mode.GUIDE && dragHandle >= 0) onEdit() // the guide is saved with the picture
                 }
                 release()
-                if (sideButtonHeld) {
-                    removeCallbacks(clearSideButton)
-                    post(clearSideButton)
-                }
             }
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPress)
@@ -1594,7 +1596,8 @@ class PaintView(context: Context) : View(context) {
     fun fillSelection() {
         commitSelection()
         val m = selMask ?: return
-        val l = layers[active]
+        val l = target()
+        if (l.adjust != null) return
         push(Fill(l, m, 0, 0, color, false, l.lockAlpha))
     }
 
@@ -1756,6 +1759,7 @@ class PaintView(context: Context) : View(context) {
 
     // Crop and resize start a new history: every layer becomes a new one with the changed pixels as its base.
     fun cropToSelection(): Boolean {
+        commitSelection()
         val r = selMask?.let { Masks.bounds(it) } ?: return false
         val m = Matrix().apply { setTranslate(-r.left.toFloat(), -r.top.toFloat()) }
         remap(r.width(), r.height(), m) { Bitmap.createBitmap(it, r.left, r.top, r.width(), r.height()) }
@@ -1968,7 +1972,7 @@ class PaintView(context: Context) : View(context) {
                 saveLayer(null, p)
                 drawBitmap(upper.bitmap, 0f, 0f, null)
                 um?.let { drawBitmap(it.bitmap, 0f, 0f, maskPaint) }
-                if (upper.clip) drawBitmap(lower.bitmap, 0f, 0f, maskPaint)
+                if (upper.clip && !lower.clip) drawBitmap(lower.bitmap, 0f, 0f, maskPaint)
                 restore()
             } else {
                 drawBitmap(upper.bitmap, 0f, 0f, p)
@@ -2083,6 +2087,7 @@ class PaintView(context: Context) : View(context) {
             shapeStroke = null
             shapeEdit = null
             shapeDrag = -1
+            release()
             invalidate()
             onNote("Form verworfen")
             return
@@ -2184,10 +2189,12 @@ class PaintView(context: Context) : View(context) {
         onEdit()
     }
 
-    // Clears the selection of the active layer, or all of it. A history entry, so undo brings it back.
+    // Clears the selection of the active layer (or its mask), or all of it. A history entry, so undo brings it back.
     fun clear() {
         commitSelection()
-        push(Clear(layers[active], selMask))
+        val l = target()
+        if (l.adjust != null) return
+        push(Clear(l, selMask))
     }
 
     fun export(): Bitmap {
@@ -2255,6 +2262,10 @@ class PaintView(context: Context) : View(context) {
 
     // Replaces the picture. Undo history and selection start empty; loaded pixels are each layer's base.
     fun load(p: Project) {
+        viewAnim?.cancel()
+        flashAnim?.cancel()
+        flash = null
+        flashGlow = null
         floating?.recycle()
         floating = null
         shapeStroke = null
@@ -2263,6 +2274,10 @@ class PaintView(context: Context) : View(context) {
         selPts = null
         polyPts = null
         release()
+        smalls.clear()
+        savedPngs.clear()
+        gpu.clear()
+        gpuStale.clear()
         history.clear()
         redoStack.clear()
         layers.clear()
@@ -2356,7 +2371,10 @@ class PaintView(context: Context) : View(context) {
                     drawPixels(canvas, m.bitmap, maskPaint)
                 }
             }
-            clipTo?.let { drawPixels(canvas, it.bitmap, maskPaint) }
+            clipTo?.let {
+                drawPixels(canvas, it.bitmap, maskPaint)
+                it.mask?.let { cm -> drawPixels(canvas, cm.bitmap, maskPaint) }
+            }
             canvas.restore()
         }
     }
@@ -2557,9 +2575,11 @@ class PaintView(context: Context) : View(context) {
     // no selection, no blend mode, no locked transparency, no clipping, no visible layer above, no group opacity or blend mode.
     // Stroke opacity and grain it applies itself, like drawFinished.
     private fun wetExact(s: Stroke): Boolean {
-        val above = layers.subList(layers.indexOf(s.layer) + 1, layers.size)
+        val idx = layers.indexOf(s.layer)
+        if (idx < 0) return false
+        val above = layers.subList(idx + 1, layers.size)
         return !s.erase && !s.lockAlpha && s.brush.smudge == 0f &&
-            s.sym == null && !s.fill && s.mask == null &&
+            s.sym == null && !s.fill && s.mask == null && s.layer.mask == null &&
             s.layer.opacity == 1f && !s.layer.clip &&
             s.layer.blend == BlendMode.SRC_OVER && above.none { it.visible } &&
             s.layer.group.let { it == null || (it.opacity == 1f && it.blend == BlendMode.SRC_OVER) }
@@ -2653,7 +2673,7 @@ class PaintView(context: Context) : View(context) {
             pointerId = -1
             val c = FloatArray(pts.size * 2).also { for ((k, p) in pts.withIndex()) { it[2 * k] = p.x; it[2 * k + 1] = p.y } }
             finishStroke(Stroke(
-                l, color, size, strokeBrush(), erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
+                l, color, size, strokeBrush().copy(smudge = 0f), erase, lockAlpha = l.lockAlpha, curves = curves, sym = currentSym(),
                 fill = shapeFill && closed, mask = selMask,
             ).apply { points.addAll(polyPoints(c, closed, 1f)) })
             return

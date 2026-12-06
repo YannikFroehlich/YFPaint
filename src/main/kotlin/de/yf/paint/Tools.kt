@@ -556,7 +556,7 @@ fun recognizeShapeSpec(pts: List<PaintView.Point>): EditableShape? {
         if (fe.ellipseErr < bestEll.ellipseErr) bestEll = fe
     }
 
-    // Normalize orientation to (-45 deg, +45 deg] and snap nearly axis-aligned shapes cleanly to 0 deg.
+    // Normalize orientation to (-45 deg, +45 deg] without changing the fitted error; axis snapping happens only after picking.
     fun normalizeFit(f: Fit): Fit {
         var ang = f.angle
         var rx = f.rx
@@ -569,8 +569,7 @@ fun recognizeShapeSpec(pts: List<PaintView.Point>): EditableShape? {
             ang += (PI / 2.0).toFloat()
             val tmp = rx; rx = ry; ry = tmp
         }
-        val axisSnap = Math.toRadians(7.0).toFloat()
-        return if (abs(ang) < axisSnap) evalAngle(0f) else f.copy(angle = ang, rx = rx, ry = ry)
+        return f.copy(angle = ang, rx = rx, ry = ry)
     }
     bestRect = normalizeFit(bestRect)
     bestEll = normalizeFit(bestEll)
@@ -646,18 +645,20 @@ fun recognizeShapeSpec(pts: List<PaintView.Point>): EditableShape? {
         else -> return null
     }
 
+    val axisSnap = Math.toRadians(7.0).toFloat()
     return if (pickRect) {
         var rx = bestRect.rx
         var ry = bestRect.ry
+        val ang = if (abs(bestRect.angle) < axisSnap) 0f else bestRect.angle
         // Snap nearly-square rectangles to a clean square.
         if (minOf(rx, ry) / maxOf(rx, ry) >= 0.89f) {
             val r = (rx + ry) / 2f; rx = r; ry = r
         }
-        EditableShape(Tool.RECT, bestRect.cx, bestRect.cy, rx, ry, bestRect.angle, p)
+        EditableShape(Tool.RECT, bestRect.cx, bestRect.cy, rx, ry, ang, p)
     } else {
         var rx = bestEll.rx
         var ry = bestEll.ry
-        var ang = bestEll.angle
+        var ang = if (abs(bestEll.angle) < axisSnap) 0f else bestEll.angle
         // Snap nearly-circular ellipses to a perfect circle.
         if (minOf(rx, ry) / maxOf(rx, ry) >= 0.87f) {
             val r = (rx + ry) / 2f; rx = r; ry = r; ang = 0f

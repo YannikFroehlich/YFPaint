@@ -214,6 +214,7 @@ object Brushes {
 object Tips {
     private val cache = HashMap<String, Bitmap>()
 
+    @Synchronized
     fun get(tip: Tip, hardness: Float): Bitmap {
         val h = (hardness.coerceIn(0f, 1f) * 20).roundToInt() / 20f
         return cache.getOrPut("$tip$h") {
@@ -496,10 +497,11 @@ class StrokeRenderer {
             val a = pts[c.next - 1]
             val e = pts[c.next++]
             val len = hypot(e.x - a.x, e.y - a.y)
+            if (len < 1e-4f) continue
             val dir = direction(a, e)
             var t = 0f
             while (true) {
-                val need = maxOf(1f, b.width(s.size, a, s.curves) * b.spacing) - c.walked
+                val need = maxOf(0f, maxOf(1f, b.width(s.size, a, s.curves) * b.spacing) - c.walked)
                 if (t + need > len) {
                     c.walked += len - t
                     break
