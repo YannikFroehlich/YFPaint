@@ -517,16 +517,30 @@ class PaintView(context: Context) : View(context) {
     val fitInsets = Rect()
 
     // Whole picture in view, no rotation, no flip. animate: glide there (the fit button) instead of jumping (layout).
-    fun fit(animate: Boolean = false) {
-        if (width == 0 || docW == 0) return // not laid out yet; onSizeChanged fits later
+    // Returns false when the view is already fitted (so the button can tell the user).
+    fun fit(animate: Boolean = false): Boolean {
+        if (width == 0 || docW == 0) return false // not laid out yet; onSizeChanged fits later
         val r = fitRect(docW, docH)
         val m = Matrix()
         m.setScale(r.width() / docW, r.width() / docW)
         m.postTranslate(r.left, r.top)
-        if (animate) return animateView(m)
+        if (animate && isAlreadyAt(m)) return false
+        if (animate) {
+            animateView(m)
+            return true
+        }
         viewAnim?.cancel()
         docToScreen.set(m)
         matrixChanged()
+        return true
+    }
+
+    private fun isAlreadyAt(target: Matrix): Boolean {
+        val a = FloatArray(9).also { docToScreen.getValues(it) }
+        val b = FloatArray(9).also { target.getValues(it) }
+        return abs(a[0] - b[0]) < 0.002f && abs(a[1] - b[1]) < 0.002f &&
+            abs(a[3] - b[3]) < 0.002f && abs(a[4] - b[4]) < 0.002f &&
+            abs(a[2] - b[2]) < 1.5f && abs(a[5] - b[5]) < 1.5f
     }
 
     // Where fit() puts a picture of this size (or aspect), in view coordinates: as large as fits between the toolbars.

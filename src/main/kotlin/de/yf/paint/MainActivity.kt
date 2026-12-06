@@ -59,6 +59,7 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.Window
+import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
@@ -702,6 +703,36 @@ class MainActivity : Activity() {
     private var textSize = 96f
     private var textFont = 0
     private var textBold = false
+    private var fullscreen = false
+    private var applyFullscreen: (Boolean) -> Unit = {}
+    private var fullscreenBackRegistered = false
+    private val fullscreenBackCallback by lazy {
+        if (Build.VERSION.SDK_INT >= 33) android.window.OnBackInvokedCallback { setFullscreen(false) } else null
+    }
+
+    private fun setFullscreen(on: Boolean) {
+        if (fullscreen == on) return
+        fullscreen = on
+        if (Build.VERSION.SDK_INT >= 33) {
+            fullscreenBackCallback?.let { cb ->
+                if (on && !fullscreenBackRegistered) {
+                    onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb
+                    )
+                    fullscreenBackRegistered = true
+                } else if (!on && fullscreenBackRegistered) {
+                    onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+                    fullscreenBackRegistered = false
+                }
+            }
+        }
+        applyFullscreen(true)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (fullscreen) setFullscreen(false) else super.onBackPressed()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1090,7 +1121,7 @@ class MainActivity : Activity() {
             // accent is on the selection button alone.
             val selecting = pv.mode == PaintView.Mode.SELECT
             if (selecting && (selectBar.visibility != View.VISIBLE || barCombine != pv.selCombine)) fillSelectBar()
-            selectBar.reveal(selecting)
+            selectBar.reveal(selecting && !fullscreen)
             val tools = listOf(
                 brushChip to if (!selecting && pv.tool == Tool.BRUSH && !pv.erasingActive && !pv.picking) 2 else 0,
                 eraserButton to if (!selecting && pv.erasingActive) 2 else 0,
@@ -1219,10 +1250,13 @@ class MainActivity : Activity() {
         val undoButton = iconButton(R.drawable.ic_undo, "Rückgängig (lange drücken: Verlauf)") { paintView.undo(); refresh() }
         undoButton.setOnLongClickListener { historySlider(); true }
         val redoButton = iconButton(R.drawable.ic_redo, "Wiederholen") { paintView.redo(); refresh() }
-        val fitButton = iconButton(R.drawable.ic_fit, "Einpassen (lange drücken: Ansicht spiegeln)") { paintView.fit(animate = true) }
+        val fitButton = iconButton(R.drawable.ic_fit, "Einpassen (lange drücken: Ansicht spiegeln)") {
+            if (!paintView.fit(animate = true)) note("Bereits eingepasst")
+        }
         // Long press flips too; on a phone that is the only way, there is no room for the flip button.
         fitButton.setOnLongClickListener { paintView.flipView(); true }
         val flipButton = iconButton(R.drawable.ic_flip, "Ansicht spiegeln") { paintView.flipView() }
+        val fullscreenButton = iconButton(R.drawable.ic_fullscreen, "Vollbild") { setFullscreen(true) }
         // Logo = main menu (the gallery).
         val logoButton = ImageView(this).apply {
             setImageResource(R.drawable.logo)
@@ -1293,6 +1327,7 @@ class MainActivity : Activity() {
             addView(divider())
             addView(fitButton)
             if (!compact) addView(flipButton)
+            addView(fullscreenButton)
             addView(divider())
             addView(layerButton)
         }
@@ -1432,7 +1467,41 @@ class MainActivity : Activity() {
         // on a phone, the tools row at the bottom.
         val belowTop = rowH
         val aboveBottom = if (compact) rowH else margin
-        paintView.fitInsets.set(2 * margin + (56 * dp).toInt(), belowTop, margin, aboveBottom)
+        val normalLeft = 2 * margin + (56 * dp).toInt()
+        val exitFullscreen = island().apply {
+            background = rounded((SURFACE and 0xFFFFFF) or 0xCC000000.toInt(), 16f, BORDER)
+            visibility = View.GONE
+            addView(iconButton(R.drawable.ic_fullscreen_exit, "Vollbild beenden") { setFullscreen(false) })
+        }
+        applyFullscreen = { animate ->
+            val showBars = !fullscreen
+            if (fullscreen) paintView.fitInsets.set(0, 0, 0, 0) else paintView.fitInsets.set(normalLeft, belowTop, margin, aboveBottom)
+            if (animate) {
+                top.reveal(showBars)
+                rail.reveal(showBars)
+                bottom?.reveal(showBars)
+                exitFullscreen.reveal(fullscreen)
+                if (layersOpen) layerPanel.slideFromEnd(showBars, (288 + 16) * dp)
+                if (paintView.mode == PaintView.Mode.SELECT) selectBar.reveal(showBars)
+            } else {
+                val vis = if (showBars) View.VISIBLE else View.GONE
+                top.visibility = vis
+                rail.visibility = vis
+                bottom?.visibility = vis
+                exitFullscreen.visibility = if (fullscreen) View.VISIBLE else View.GONE
+                layerPanel.visibility = if (layersOpen && showBars) View.VISIBLE else View.GONE
+            }
+            window.insetsController?.let { ic ->
+                if (fullscreen) {
+                    ic.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    ic.hide(WindowInsets.Type.systemBars())
+                } else {
+                    ic.show(WindowInsets.Type.systemBars())
+                }
+            }
+            if (animate) paintView.post { paintView.fit(animate = true) }
+        }
+        paintView.fitInsets.set(normalLeft, belowTop, margin, aboveBottom)
         // A rebuild first takes the kept views out of the old layout.
         for (v in listOf(paintView, wet.view, refView)) (v.parent as? ViewGroup)?.removeView(v)
         setContentView(FrameLayout(this).apply {
@@ -1458,6 +1527,10 @@ class MainActivity : Activity() {
             })
             addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
             bottom?.let { addView(it, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)) }
+            addView(exitFullscreen, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                topMargin = gap
+                rightMargin = margin
+            })
             addView(selectBar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 bottomMargin = aboveBottom + margin
             })
@@ -1467,6 +1540,7 @@ class MainActivity : Activity() {
             // Over everything, so it stays visible over toolbars and panel.
             addView(loupe, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         })
+        if (fullscreen) applyFullscreen(false)
     }
 
     // Building blocks of the floating toolbars, layer panel and gallery.
