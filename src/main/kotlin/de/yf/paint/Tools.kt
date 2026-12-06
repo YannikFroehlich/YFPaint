@@ -198,9 +198,147 @@ fun taper(pts: MutableList<PaintView.Point>, b: Brush, size: Float, drawing: Boo
     return first
 }
 
-// Hold-to-shape: a freehand stroke that is nearly a straight line, an ellipse or a rectangle becomes that shape,
+// Live editable geometry of a recognized hold-to-shape stroke (LINE, RECT or ELLIPSE).
+// LINE uses endpoints (x0, y0)..(x1, y1); RECT and ELLIPSE use center (cx, cy), half-extents (rx, ry) and rotation (rad).
+class EditableShape(
+    val tool: Tool,
+    var cx: Float,
+    var cy: Float,
+    var rx: Float,
+    var ry: Float,
+    var angle: Float,
+    val pressure: Float,
+    var x0: Float = 0f,
+    var y0: Float = 0f,
+    var x1: Float = 0f,
+    var y1: Float = 0f,
+) {
+    private fun localToDoc(lx: Float, ly: Float): Pair<Float, Float> {
+        val c = cos(angle)
+        val s = sin(angle)
+        return (cx + lx * c - ly * s) to (cy + lx * s + ly * c)
+    }
+
+    private fun docToLocal(x: Float, y: Float): Pair<Float, Float> {
+        val dx = x - cx
+        val dy = y - cy
+        val c = cos(angle)
+        val s = sin(angle)
+        return (dx * c + dy * s) to (-dx * s + dy * c)
+    }
+
+    // 4 rotated bounding-box corners (TL, TR, BR, BL) in document coordinates.
+    fun corners(): FloatArray {
+        val (x0, y0) = localToDoc(-rx, -ry)
+        val (x1, y1) = localToDoc(rx, -ry)
+        val (x2, y2) = localToDoc(rx, ry)
+        val (x3, y3) = localToDoc(-rx, ry)
+        return floatArrayOf(x0, y0, x1, y1, x2, y2, x3, y3)
+    }
+
+    // Anchor handle positions (x, y pairs) in document coordinates.
+    // LINE: 0=start, 1=end. RECT/ELLIPSE: 0..3=corners (TL, TR, BR, BL), 4..7=edge midpoints (T, R, B, L), 8=rotate knob.
+    fun handles(rotDist: Float): FloatArray {
+        if (tool == Tool.LINE) return floatArrayOf(x0, y0, x1, y1)
+        val (tlx, tly) = localToDoc(-rx, -ry)
+        val (trx, try_) = localToDoc(rx, -ry)
+        val (brx, bry) = localToDoc(rx, ry)
+        val (blx, bly) = localToDoc(-rx, ry)
+        val (tx, ty) = localToDoc(0f, -ry)
+        val (rxp, ryp) = localToDoc(rx, 0f)
+        val (bx, by) = localToDoc(0f, ry)
+        val (lxp, lyp) = localToDoc(-rx, 0f)
+        val (rotx, roty) = localToDoc(0f, -ry - rotDist)
+        return floatArrayOf(
+            tlx, tly, trx, try_, brx, bry, blx, bly,
+            tx, ty, rxp, ryp, bx, by, lxp, lyp,
+            rotx, roty,
+        )
+    }
+
+    fun moveBy(dx: Float, dy: Float) {
+        if (tool == Tool.LINE) {
+            x0 += dx; y0 += dy; x1 += dx; y1 += dy
+        } else {
+            cx += dx; cy += dy
+        }
+    }
+
+    // Drags handle `index` to document point (x, y). Resizing keeps the opposite corner or edge pinned.
+    fun dragHandle(index: Int, x: Float, y: Float) {
+        if (tool == Tool.LINE) {
+            if (index == 0) { x0 = x; y0 = y } else if (index == 1) { x1 = x; y1 = y }
+            return
+        }
+        if (index == 8) {
+            val raw = atan2(y - cy, x - cx) + (PI / 2.0).toFloat()
+            // Gentle snap to multiples of 45 degrees within ~2.5 degrees.
+            val step = (PI / 4.0).toFloat()
+            val snapped = (raw / step).roundToInt() * step
+            angle = if (abs(raw - snapped) < 0.045f) snapped else raw
+            return
+        }
+        val (lx, ly) = docToLocal(x, y)
+        var left = -rx
+        var right = rx
+        var top = -ry
+        var bottom = ry
+        val minSize = 8f
+        when (index) {
+            0 -> { left = minOf(lx, right - minSize); top = minOf(ly, bottom - minSize) }
+            1 -> { right = maxOf(lx, left + minSize); top = minOf(ly, bottom - minSize) }
+            2 -> { right = maxOf(lx, left + minSize); bottom = maxOf(ly, top + minSize) }
+            3 -> { left = minOf(lx, right - minSize); bottom = maxOf(ly, top + minSize) }
+            4 -> top = minOf(ly, bottom - minSize)
+            5 -> right = maxOf(lx, left + minSize)
+            6 -> bottom = maxOf(ly, top + minSize)
+            7 -> left = minOf(lx, right - minSize)
+            else -> return
+        }
+        val shiftX = (left + right) / 2f
+        val shiftY = (top + bottom) / 2f
+        val c = cos(angle)
+        val s = sin(angle)
+        cx += shiftX * c - shiftY * s
+        cy += shiftX * s + shiftY * c
+        rx = (right - left) / 2f
+        ry = (bottom - top) / 2f
+    }
+
+    // True when document point (x, y) lies inside the shape (or within `pad` of a line segment).
+    fun contains(x: Float, y: Float, pad: Float): Boolean {
+        if (tool == Tool.LINE) {
+            val dx = x1 - x0
+            val dy = y1 - y0
+            val len2 = dx * dx + dy * dy
+            val t = if (len2 < 1e-4f) 0f else (((x - x0) * dx + (y - y0) * dy) / len2).coerceIn(0f, 1f)
+            return hypot(x - (x0 + t * dx), y - (y0 + t * dy)) <= pad
+        }
+        val (lx, ly) = docToLocal(x, y)
+        return abs(lx) <= rx + pad && abs(ly) <= ry + pad
+    }
+
+    fun points(): List<PaintView.Point> = when (tool) {
+        Tool.LINE -> shapePoints(Tool.LINE, x0, y0, x1, y1, pressure)
+        Tool.RECT -> polyPoints(corners(), true, pressure)
+        Tool.ELLIPSE -> {
+            val c = cos(angle)
+            val s = sin(angle)
+            val n = maxOf(16, (PI * (rx + ry) / 2).toInt())
+            List(n + 1) { i ->
+                val a = 2 * PI * i / n
+                val lx = rx * cos(a).toFloat()
+                val ly = ry * sin(a).toFloat()
+                PaintView.Point(cx + lx * c - ly * s, cy + lx * s + ly * c, pressure)
+            }
+        }
+        else -> emptyList()
+    }
+}
+
+// Hold-to-shape: a freehand stroke that is nearly a straight line, an ellipse or a rectangle becomes an editable shape
 // at the stroke's average pressure. null = keep the freehand stroke.
-fun recognizeShape(pts: List<PaintView.Point>): List<PaintView.Point>? {
+fun recognizeShapeSpec(pts: List<PaintView.Point>): EditableShape? {
     if (pts.size < 5) return null
     val p = pts.map { it.p }.average().toFloat()
     val a = pts.first()
@@ -219,7 +357,9 @@ fun recognizeShape(pts: List<PaintView.Point>): List<PaintView.Point>? {
         val len = hypot(b.x - a.x, b.y - a.y)
         if (len < 10) return null
         val worst = pts.maxOf { abs((b.x - a.x) * (a.y - it.y) - (a.x - it.x) * (b.y - a.y)) / len }
-        return if (worst <= maxOf(6f, 0.06f * len)) shapePoints(Tool.LINE, a.x, a.y, b.x, b.y, p) else null
+        return if (worst <= maxOf(6f, 0.06f * len)) {
+            EditableShape(Tool.LINE, (a.x + b.x) / 2f, (a.y + b.y) / 2f, 0f, 0f, 0f, p, a.x, a.y, b.x, b.y)
+        } else null
     }
     val cx = (l + r) / 2
     val cy = (t + bm) / 2
@@ -229,11 +369,13 @@ fun recognizeShape(pts: List<PaintView.Point>): List<PaintView.Point>? {
     val ellipseErr = pts.map { q -> abs(sqrt(((q.x - cx) / rx).let { it * it } + ((q.y - cy) / ry).let { it * it }) - 1) }.average()
     val rectErr = pts.map { q -> minOf(abs(q.x - l) / rx, abs(q.x - r) / rx, abs(q.y - t) / ry, abs(q.y - bm) / ry) }.average()
     return when {
-        ellipseErr <= rectErr && ellipseErr < 0.12 -> shapePoints(Tool.ELLIPSE, l, t, r, bm, p)
-        rectErr < ellipseErr && rectErr < 0.08 -> shapePoints(Tool.RECT, l, t, r, bm, p)
+        ellipseErr <= rectErr && ellipseErr < 0.12 -> EditableShape(Tool.ELLIPSE, cx, cy, rx, ry, 0f, p)
+        rectErr < ellipseErr && rectErr < 0.08 -> EditableShape(Tool.RECT, cx, cy, rx, ry, 0f, p)
         else -> null
     }
 }
+
+fun recognizeShape(pts: List<PaintView.Point>): List<PaintView.Point>? = recognizeShapeSpec(pts)?.points()
 
 // Pixels connected to (x, y) whose color is within tolerance (0..1, per channel) of it, grown by 1 px so
 // anti-aliased edges get covered too. px: the image's pixels (w × h). Returns the mask cropped to its bounds as

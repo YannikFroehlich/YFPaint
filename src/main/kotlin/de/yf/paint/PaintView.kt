@@ -75,6 +75,9 @@ private const val SHAPE_HOLD_MS = 600L
 private const val FILL_NOTE_MS = 300L
 // Screen distance within which the pen grabs a transform handle or closes a polygon.
 private const val GRAB_PX = 48f
+// Screen distance of a shape's rotation handle above its top edge.
+private const val SHAPE_ROT_HANDLE_PX = 42f
+private const val SHAPE_DRAG_MOVE = -2
 // Screen distance the pen moves before a snapping stroke picks the guide line it follows.
 private const val SNAP_DECIDE_PX = 12f
 // Ruler: width of its band on screen, and how far beyond its edge a stroke may start and still run along it.
@@ -390,14 +393,34 @@ class PaintView(context: Context) : View(context) {
     private var holdX = 0f
     private var holdY = 0f
     private var shaped = false
+    // Editable anchor-point shape created by holdToShape; stays live after pen up until tapped outside or committed.
+    private var shapeEdit: EditableShape? = null
+    private var shapeStroke: Stroke? = null
+    // -1 = idle, SHAPE_DRAG_MOVE = moving whole shape, >= 0 = dragging handle index.
+    private var shapeDrag = -1
+
+    private fun applyShapePoints(s: Stroke, shape: EditableShape) {
+        s.points.clear()
+        s.points.addAll(shape.points())
+        if (shape.tool == Tool.LINE) taperLine(s)
+    }
+
+    fun commitShape() {
+        val s = shapeStroke ?: return
+        shapeStroke = null
+        shapeEdit = null
+        shapeDrag = -1
+        push(s)
+        invalidate()
+    }
+
     private val holdToShape = Runnable {
         val s = current ?: return@Runnable
         if (direct != null || shaped || snapGuide != null || rulerLine != null) return@Runnable
-        val pts = recognizeShape(s.points) ?: return@Runnable
-        s.points.clear()
-        s.points.addAll(pts)
+        val spec = recognizeShapeSpec(s.points) ?: return@Runnable
+        applyShapePoints(s, spec)
+        shapeEdit = spec
         shaped = true
-        taperLine(s)
         // The wet layer only knows the freehand points; show the shape through the normal view instead.
         if (wetActive) {
             wetActive = false
@@ -680,6 +703,32 @@ class PaintView(context: Context) : View(context) {
             handlePaint.color = 0xFF2060FF.toInt()
             for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 6f / zoom, handlePaint)
         }
+        shapeEdit?.let { sh ->
+            val h = sh.handles(SHAPE_ROT_HANDLE_PX / zoom)
+            if (sh.tool == Tool.LINE) {
+                outline(canvas, Path().apply { moveTo(sh.x0, sh.y0); lineTo(sh.x1, sh.y1) }, zoom)
+                handlePaint.color = Color.WHITE
+                for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 10f / zoom, handlePaint)
+                handlePaint.color = 0xFF2060FF.toInt()
+                for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 7f / zoom, handlePaint)
+            } else {
+                val c = sh.corners()
+                outline(canvas, Path().apply {
+                    moveTo(c[0], c[1]); lineTo(c[2], c[3]); lineTo(c[4], c[5]); lineTo(c[6], c[7]); close()
+                    moveTo(h[8], h[9]); lineTo(h[16], h[17])
+                }, zoom)
+                for (idx in 0..8) {
+                    val hx = h[2 * idx]
+                    val hy = h[2 * idx + 1]
+                    val outerR = (if (idx == 8) 10.5f else if (idx < 4) 9.5f else 7.5f) / zoom
+                    val innerR = (if (idx == 8) 7.5f else if (idx < 4) 6.5f else 5f) / zoom
+                    handlePaint.color = Color.WHITE
+                    canvas.drawCircle(hx, hy, outerR, handlePaint)
+                    handlePaint.color = if (idx == 8) 0xFFFF8800.toInt() else 0xFF2060FF.toInt()
+                    canvas.drawCircle(hx, hy, innerR, handlePaint)
+                }
+            }
+        }
         symType?.let { t ->
             // Symmetry guides: mirror axes as lines, radial segments as rays from the center.
             val sym = Symmetry(t, symN, docW / 2f, docH / 2f)
@@ -863,6 +912,28 @@ class PaintView(context: Context) : View(context) {
                 toDoc(e.getX(i), e.getY(i))
                 when (mode) {
                     Mode.DRAW -> {
+                        val sh = shapeEdit
+                        val ss = shapeStroke
+                        if (sh != null && ss != null) {
+                            val zoom = docToScreen.mapRadius(1f)
+                            val hit = nearestHandle(sh.handles(SHAPE_ROT_HANDLE_PX / zoom), e.getX(i), e.getY(i))
+                            if (hit >= 0) {
+                                shapeDrag = hit
+                                invalidate()
+                                return true
+                            }
+                            if (sh.contains(pt[0], pt[1], GRAB_PX / zoom)) {
+                                shapeDrag = SHAPE_DRAG_MOVE
+                                lastX = pt[0]
+                                lastY = pt[1]
+                                invalidate()
+                                return true
+                            }
+                            // Tapped outside the shape: commit it and dismiss handles so the next stroke draws normally.
+                            commitShape()
+                            pointerId = -1
+                            return true
+                        }
                         val sideButton = samsungPenBtn || e.buttonState and SIDE_BUTTON_MASK != 0
                         if (activePen) {
                             removeCallbacks(clearSideButton)
@@ -946,6 +1017,21 @@ class PaintView(context: Context) : View(context) {
                 if (i < 0) return true
                 when (mode) {
                     Mode.DRAW -> when {
+                        shapeDrag != -1 -> {
+                            val sh = shapeEdit
+                            val ss = shapeStroke
+                            if (sh != null && ss != null) {
+                                toDoc(e.getX(i), e.getY(i))
+                                if (shapeDrag == SHAPE_DRAG_MOVE) {
+                                    sh.moveBy(pt[0] - lastX, pt[1] - lastY)
+                                    lastX = pt[0]
+                                    lastY = pt[1]
+                                } else {
+                                    sh.dragHandle(shapeDrag, pt[0], pt[1])
+                                }
+                                applyShapePoints(ss, sh)
+                            }
+                        }
                         tool == Tool.LIQUIFY -> {
                             for (h in 0 until e.historySize) {
                                 toDoc(e.getHistoricalX(i, h), e.getHistoricalY(i, h))
@@ -1037,6 +1123,12 @@ class PaintView(context: Context) : View(context) {
                 if (e.getPointerId(e.actionIndex) == panId) panId = -1
                 if (e.getPointerId(e.actionIndex) != pointerId) return true
                 removeCallbacks(holdToShape)
+                if (shapeDrag != -1) {
+                    shapeDrag = -1
+                    pointerId = -1
+                    invalidate()
+                    return true
+                }
                 // FLAG_CANCELED: the system decided this pointer was a palm after all; release() drops the stroke.
                 if (e.flags and MotionEvent.FLAG_CANCELED == 0) {
                     liquify?.let {
@@ -1050,10 +1142,15 @@ class PaintView(context: Context) : View(context) {
                     }
                     preview?.let { if (hypot(it.x1 - it.x0, it.y1 - it.y0) > 2) push(it) }
                     current?.let { s ->
-                        // The ends are thin already, but only now it's clear whether this was a tap.
-                        if (tool == Tool.BRUSH && !shaped) taperLine(s)
-                        // A lasso needs an area; a tap is no step.
-                        if (s.outline || s.points.size >= 3) finishStroke(s)
+                        if (shaped && shapeEdit != null) {
+                            // Keep the recognized shape live with anchor handles until the user taps elsewhere.
+                            shapeStroke = s
+                        } else {
+                            // The ends are thin already, but only now it's clear whether this was a tap.
+                            if (tool == Tool.BRUSH && !shaped) taperLine(s)
+                            // A lasso needs an area; a tap is no step.
+                            if (s.outline || s.points.size >= 3) finishStroke(s)
+                        }
                     }
                     if (mode == Mode.SELECT) selectUp()
                     if (mode == Mode.GUIDE && dragHandle >= 0) onEdit() // the guide is saved with the picture
@@ -1672,6 +1769,7 @@ class PaintView(context: Context) : View(context) {
     // Puts floating pixels down where they are; the selection moves along. Several layers: one Transform each,
     // undone together.
     fun commitSelection() {
+        commitShape()
         val f = floating ?: return
         floating = null
         mode = Mode.DRAW
@@ -1905,6 +2003,14 @@ class PaintView(context: Context) : View(context) {
             invalidate()
             return
         }
+        if (shapeStroke != null || shapeEdit != null) {
+            shapeStroke = null
+            shapeEdit = null
+            shapeDrag = -1
+            invalidate()
+            onNote("Form verworfen")
+            return
+        }
         if (history.isEmpty()) return
         val batch = history.last().batch
         var op: Op
@@ -2075,6 +2181,9 @@ class PaintView(context: Context) : View(context) {
     fun load(p: Project) {
         floating?.recycle()
         floating = null
+        shapeStroke = null
+        shapeEdit = null
+        shapeDrag = -1
         selPts = null
         polyPts = null
         release()
@@ -2111,7 +2220,7 @@ class PaintView(context: Context) : View(context) {
             canvas.saveLayer(docRect, Paint().apply { colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params)) })
         }
         if (g == null && withPaper) canvas.drawColor(paper)
-        val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: preview
+        val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: shapeStroke ?: preview
         var base: Layer? = null // bottom layer of the current clipping group
         var skip = 0
         for ((i, l) in list.withIndex()) {
@@ -2316,6 +2425,8 @@ class PaintView(context: Context) : View(context) {
         snapGuide = null
         rulerLine = null
         shaped = false
+        shapeDrag = -1
+        if (shapeStroke == null) shapeEdit = null
         selDragging = false
         if (selTool == SelTool.LASSO) selPts = null // a polygon keeps its corners between touches
         removeCallbacks(holdToShape)
@@ -2518,6 +2629,8 @@ class PaintView(context: Context) : View(context) {
         lastT = e.eventTime
         add(e.getX(i), e.getY(i), e.getPressure(i), tiltOf(e, i, -1), e.eventTime)
         shaped = false
+        shapeDrag = -1
+        if (shapeStroke == null) shapeEdit = null
         holdX = e.getX(i)
         holdY = e.getY(i)
         postDelayed(holdToShape, SHAPE_HOLD_MS)
