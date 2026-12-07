@@ -198,6 +198,22 @@ fun taper(pts: MutableList<PaintView.Point>, b: Brush, size: Float, drawing: Boo
     return first
 }
 
+// So many points at the start of a line in progress whose width taper() won't change anymore: none until the line has
+// room for both thin ends, then all but the thin end and a bit (the end can get shorter while smoothing moves it).
+fun tapered(pts: List<PaintView.Point>, b: Brush, size: Float): Int {
+    if (b.taperIn == 0f && b.taperOut == 0f) return pts.size
+    val end = b.taperOut * TAPER_WIDTHS * size + size
+    val both = (b.taperIn + b.taperOut) * TAPER_WIDTHS * size + size
+    var d = 0f
+    var n = 0
+    for (i in pts.lastIndex downTo 1) {
+        if (n == 0 && d >= end) n = i + 1
+        if (d >= both) return n
+        d += hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+    }
+    return 0
+}
+
 // Live editable geometry of a recognized hold-to-shape stroke (LINE, RECT, ELLIPSE or POLYGON triangle).
 // LINE uses endpoints (x0, y0)..(x1, y1); RECT and ELLIPSE use center (cx, cy), half-extents (rx, ry) and rotation (rad);
 // POLYGON uses vertex coordinates `verts` (x, y pairs).

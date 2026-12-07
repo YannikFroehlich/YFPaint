@@ -343,7 +343,7 @@ fun readPsd(input: InputStream): PaintView.Project {
                 require(layers.size < MAX_LAYERS) { "mehr als $MAX_LAYERS Ebenen" }
                 val full = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 px?.let { Canvas(full).drawBitmap(Bitmap.createBitmap(it, rw, rh, Bitmap.Config.ARGB_8888), rec.r.left.toFloat(), rec.r.top.toFloat(), null) }
-                layers += PaintView.Layer(rec.name.ifBlank { "Ebene ${layers.size + 1}" }, full, full.copy(Bitmap.Config.ARGB_8888, false)).apply {
+                layers += PaintView.Layer(rec.name.ifBlank { "Ebene ${layers.size + 1}" }, full, filled = true).apply {
                     opacity = rec.opacity / 255f
                     blend = blends[rec.blend] ?: BlendMode.SRC_OVER
                     clip = rec.clip
@@ -364,8 +364,9 @@ fun readPsd(input: InputStream): PaintView.Project {
             val a = if (planes.size > 3) planes[3][k].toInt() and 255 else 255
             Color.argb(a, planes[0][k].toInt() and 255, planes.getOrNull(1)?.get(k)?.toInt()?.and(255) ?: 0, planes.getOrNull(2)?.get(k)?.toInt()?.and(255) ?: 0)
         }
-        val b = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
-        layers += PaintView.Layer("Ebene 1", b.copy(Bitmap.Config.ARGB_8888, true), b)
+        val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        b.setPixels(px, 0, w, 0, 0, w, h)
+        layers += PaintView.Layer("Ebene 1", b, filled = true)
     }
     return PaintView.Project(w, h, layers, layers.lastIndex, layers.size)
 }
