@@ -128,6 +128,7 @@ Die Bilder der Galerie liegen im App-Speicher unter `files/pictures/`. Wird die 
 | `MainActivity.kt` | Werkzeugleisten, Ebenen-Panel, Galerie, Menüs, Farbwähler, Dateidialoge, Autosave |
 | `PaintView.kt` | Ebenen, Undo-Historie, Touch- und Stift-Eingabe, Zoom, Auswahl, Darstellung |
 | `Brush.kt` | Pinsel-Definitionen und `StrokeRenderer`, der Striche zeichnet |
+| `Ink.kt` | Fertiger Teil langer Striche, die nicht über die schnelle Anzeige laufen (Radierer, Symmetrie, Auswahl) |
 | `WetLayer.kt` | Front-Buffer-Ebene für den laufenden Strich, mit Vorhersage |
 | `ProjectFile.kt` | Lesen und Schreiben von `.yfpaint`-Dateien |
 | `Trash.kt` | Papierkorb-Speicher für gelöschte Galeriebilder und automatisches Löschen nach 30 Tagen |
@@ -157,7 +158,7 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 
 - Die Leinwand ist höchstens 16,7 Megapixel groß (z. B. 4096 × 4096). Größere bräuchten Kacheln (Tiling).
 - Jede Ebene belegt Breite × Höhe × 4 Byte (18 MB bei Bildschirmgröße, 67 MB bei 4096 × 4096), eine Obergrenze für die Ebenen-Anzahl gibt es nicht.
-- Undo spielt höchstens 25 Operationen pro Ebene neu ab, dafür hält jede Ebene bis zu drei Zwischenstände im Speicher. Weiter zurück wird es langsamer.
+- Undo spielt höchstens 25 Operationen pro Ebene neu ab, dafür hält jede Ebene bis zu drei Zwischenstände im Speicher, alle zusammen höchstens ein Sechzehntel des Gerätespeichers (128 bis 512 MB). Weiter zurück und bei sehr großen Bildern wird es langsamer.
 - Gelöschte und zusammengeführte Ebenen bleiben im Speicher, solange sie im Undo-Verlauf stehen.
 - Den Front-Buffer mit niedriger Latenz nutzen alle Pinsel außer Verwischen und dem Radierer, auch halbtransparente (Marker, Aquarell) und solche mit Körnung. Ebenso über die normale Darstellung laufen Striche in einer Auswahl, auf halbtransparenten Ebenen, mit Mischmodus, gesperrter Transparenz oder Schnittmaske und unter einer sichtbaren Ebene. Die Körnung im laufenden Strich wird in Bildschirmauflösung gezeichnet und rauscht deshalb im Detail etwas anders als im fertigen Strich.
 - Glatte Pinsel (Abstand 0) haben keinen Kopf: Form, Härte, Zufall und „Druck → Fluss“ wirken erst mit Abstand über 0 (der Pinsel-Editor schaltet dann von selbst um).
@@ -166,7 +167,7 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Transformieren wirkt auf die aktive Ebene, ihre Gruppe oder alle Ebenen, nicht auf eine freie Auswahl mehrerer Ebenen. Der Verlauf-Schieberegler zählt eine Gruppen-Transformation als einen Schritt je Ebene.
 - Gruppen haben nur eine Stufe, Gruppen in Gruppen gibt es nicht. Eine Gruppe wird immer für sich zusammengesetzt (wie „Normal“ in Photoshop, nicht „Hindurchwirken“). Schnittmasken wirken nicht auf eine Gruppe als Ganzes.
 - Die Android-Zwischenablage nimmt Bilder auf, keinen Text. Eine eigene Kopie wird an ihrer alten Stelle eingefügt, ein Bild aus einer anderen App in der Mitte (verkleinert, wenn es größer als das Bild ist).
-- Filter rechnen beim Anwenden im Hintergrund (mit „Wird berechnet…“), beim Rückgängig machen späterer Schritte aber im Vordergrund. Bei großen Leinwänden und großen Radien kann Undo dann kurz hängen.
+- Filter rechnen beim Anwenden im Hintergrund (mit „Wird berechnet…“), beim Wiederholen aber im Vordergrund, ebenso wenn Undo hinter den ältesten Zwischenstand zurückgeht (nach jedem Filter wird einer angelegt). Bei großen Leinwänden und großen Radien kann die App dann kurz hängen.
 - Zuschneiden und Größe ändern beginnen einen neuen Undo-Verlauf.
 - Jede Version ist eine volle Kopie des Bildes (meist einige 100 KB bis wenige MB). Viele benannte Versionen großer Bilder brauchen entsprechend Platz.
 - Der Verlauf-Schieberegler rechnet jeden Schritt sofort; mit vielen Filtern im Verlauf kann er ruckeln.

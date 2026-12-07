@@ -3,6 +3,7 @@ package de.yf.paint
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BlendMode
@@ -65,10 +66,15 @@ private const val TAP_MS = 250L
 // slops long. Tuned by feel.
 private const val ADJUST_LEAD = 1.7f
 private const val ADJUST_SWITCH_SLOPS = 12
-// Undo replays at most this many ops of a layer, starting from the newest checkpoint.
+// Undo replays ops of a layer worth at most about this much, starting from the newest checkpoint: a stroke counts 1,
+// slow ops more (PaintView.weight).
 private const val CHECKPOINT_EVERY = 25
 // ponytail: checkpoints are full-size bitmap copies (~18 MB each); fewer per layer = less memory, slower deep undo.
 private const val MAX_CHECKPOINTS = 3
+// All checkpoints together may take this share of the device's memory, within these limits.
+private const val CHECKPOINT_RAM_SHARE = 16
+private const val MIN_CHECKPOINT_BYTES = 128L shl 20
+private const val MAX_CHECKPOINT_BYTES = 512L shl 20
 // Holding the pen still this long at the end of a stroke turns it into a line, ellipse, rectangle or triangle.
 private const val SHAPE_HOLD_MS = 450L
 // A flood fill still running after this long says so in a note.
@@ -109,9 +115,15 @@ class PaintView(context: Context) : View(context) {
     class Point(val x: Float, val y: Float, val p: Float, val tilt: Float = 0f, val v: Float = 0f, val k: Float = 1f)
 
     // ponytail: one full-size bitmap per layer (~18 MB at screen size), no layer limit, no tiling.
-    // base: pixels the layer started with (loaded, duplicated, merged); undo replays the layer's ops on top of it.
-    class Layer(var name: String, val bitmap: Bitmap, val base: Bitmap? = null) {
-        val canvas by lazy { Canvas(bitmap) }
+    // filled: the layer starts with pixels (loaded, duplicated, merged); undo replays the layer's ops on top of them.
+    class Layer(var name: String, val bitmap: Bitmap, private val filled: Boolean = false) {
+        // The pixels the layer started with, copied right before the first change: a layer that is only looked at
+        // needs no copy. Whoever changes the bitmap without going through canvas must read this first.
+        val base: Bitmap? by lazy { if (filled) bitmap.copy(Bitmap.Config.ARGB_8888, false) else null }
+        val canvas by lazy {
+            base
+            Canvas(bitmap)
+        }
         var visible = true
         var opacity = 1f
         var blend = BlendMode.SRC_OVER
@@ -135,8 +147,6 @@ class PaintView(context: Context) : View(context) {
         var source: Bitmap? = null
         var sourceGen = 0
         var png: ByteArray? = null
-        // (number of this layer's ops drawn, pixels after them)
-        val checkpoints = ArrayList<Pair<Int, Bitmap>>()
 
         fun copyProps(from: Layer) = apply {
             visible = from.visible
@@ -476,6 +486,7 @@ class PaintView(context: Context) : View(context) {
         if (direct != null || shaped || snapGuide != null || rulerLine != null) return@Runnable
         val spec = recognizeShapeSpec(s.points) ?: return@Runnable
         applyShapePoints(s, spec)
+        ink = null
         shapeEdit = spec
         shaped = true
         // The wet layer only knows the freehand points; show the shape through the normal view instead.
@@ -510,6 +521,8 @@ class PaintView(context: Context) : View(context) {
     private var lastT = 0L
     // Smudge strokes are drawn straight into their layer as they go, since they read its pixels. null = normal stroke.
     private var direct: StrokeRenderer.Cursor? = null
+    // The settled start of `current` while this view shows it (not the wet layer, not smudge).
+    private var ink: Ink? = null
     private var lastX = 0f
     private var lastY = 0f
     private var hovering = false
@@ -1038,6 +1051,7 @@ class PaintView(context: Context) : View(context) {
                             t == Tool.LIQUIFY -> {
                                 val op = Liquify(l, liquifyMode, size, liquifyStrength, selMask)
                                 liquify = op
+                                l.base // before the walker changes the bitmap
                                 liquifyWalker = LiquifyWalker(l.bitmap, op.mode, op.radius, op.strength, op.mask)
                                 liquifyAdd(pt[0], pt[1])
                             }
@@ -1156,12 +1170,14 @@ class PaintView(context: Context) : View(context) {
                             }
                             add(e.getX(i), e.getY(i), e.getPressure(i), tiltOf(e, i, -1), e.eventTime)
                             drawDirect()
-                            current?.let { wetSent = minOf(wetSent, taperLine(it, drawing = true)) }
+                            val changed = current?.let { taperLine(it, drawing = true) } ?: 0
+                            wetSent = minOf(wetSent, changed)
                             // The wet layer shows the stroke; redrawing this whole view per move is exactly the latency we skip.
                             if (wetActive) {
                                 sendWet()
                                 return true
                             }
+                            growInk(changed)
                         }
                     }
                     Mode.SELECT -> {
@@ -1590,7 +1606,7 @@ class PaintView(context: Context) : View(context) {
             Masks.keepInside(this, m)
         }
         if (cut) clear()
-        insertAbove(Layer("Auswahl ${++layerCount}", full, full.copy(Bitmap.Config.ARGB_8888, false)))
+        insertAbove(Layer("Auswahl ${++layerCount}", full, filled = true))
     }
 
     fun fillSelection() {
@@ -1619,7 +1635,7 @@ class PaintView(context: Context) : View(context) {
         val (b, r) = clipboard ?: return
         val full = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
         Canvas(full).drawBitmap(b, r.left.toFloat(), r.top.toFloat(), null)
-        val l = Layer("Eingefügt ${++layerCount}", full, full.copy(Bitmap.Config.ARGB_8888, false))
+        val l = Layer("Eingefügt ${++layerCount}", full, filled = true)
         insertAbove(l)
     }
 
@@ -1679,7 +1695,7 @@ class PaintView(context: Context) : View(context) {
     // come back on undo untouched. A layer that is painted on must never share its bitmap with another.
     private fun withMask(l: Layer, mask: Layer?): Layer {
         val px = l.bitmap.copy(Bitmap.Config.ARGB_8888, true)
-        return Layer(l.name, px, px.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also {
+        return Layer(l.name, px, filled = true).copyProps(l).also {
             it.mask = mask
             it.text = textOf(l)
         }
@@ -1715,7 +1731,7 @@ class PaintView(context: Context) : View(context) {
         val m = Matrix(old.matrix).apply { preTranslate((old.pad - t.pad).toFloat(), (old.pad - t.pad).toFloat()) }
         val full = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
         Canvas(full).drawBitmap(b, m, bitmapPaint)
-        val n = Layer(textName(t.text), full, full.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also {
+        val n = Layer(textName(t.text), full, filled = true).copyProps(l).also {
             it.mask = l.mask
             it.text = t.copy(matrix = m)
         }
@@ -1730,7 +1746,7 @@ class PaintView(context: Context) : View(context) {
         val b = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
         val sel = selMask
         if (fromSelection && sel != null) Canvas(b).drawBitmap(sel, 0f, 0f, Paint()) else b.eraseColor(Color.BLACK)
-        val n = withMask(l, Layer("Maske", b, b.copy(Bitmap.Config.ARGB_8888, false)))
+        val n = withMask(l, Layer("Maske", b, filled = true))
         editMask = true
         restructure(layers.toMutableList().apply { set(active, n) }, active)
         onChange()
@@ -1752,7 +1768,7 @@ class PaintView(context: Context) : View(context) {
         val m = l.mask ?: return
         val b = l.bitmap.copy(Bitmap.Config.ARGB_8888, true)
         Canvas(b).drawBitmap(m.bitmap, 0f, 0f, maskPaint)
-        val n = Layer(l.name, b, b.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l)
+        val n = Layer(l.name, b, filled = true).copyProps(l)
         editMask = false
         restructure(layers.toMutableList().apply { set(active, n) }, active)
     }
@@ -1774,11 +1790,11 @@ class PaintView(context: Context) : View(context) {
         commitSelection()
         val out = layers.map { l ->
             val px = f(l.bitmap).copy(Bitmap.Config.ARGB_8888, true)
-            Layer(l.name, px, px.copy(Bitmap.Config.ARGB_8888, false)).copyProps(l).also { n ->
+            Layer(l.name, px, filled = true).copyProps(l).also { n ->
                 n.text = textOf(l)?.let { it.copy(matrix = Matrix(it.matrix).apply { postConcat(m) }) }
                 l.mask?.let { m ->
                     val mp = f(m.bitmap).copy(Bitmap.Config.ARGB_8888, true)
-                    n.mask = Layer(m.name, mp, mp.copy(Bitmap.Config.ARGB_8888, false))
+                    n.mask = Layer(m.name, mp, filled = true)
                 }
             }
         }
@@ -1795,7 +1811,7 @@ class PaintView(context: Context) : View(context) {
         val full = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
         Canvas(full).drawBitmap(b, x, y, bitmapPaint)
         editMask = false
-        insertAbove(Layer(name, full, full.copy(Bitmap.Config.ARGB_8888, false)).also {
+        insertAbove(Layer(name, full, filled = true).also {
             it.text = text?.copy(matrix = Matrix().apply { setTranslate(x, y) })
         })
         startTransform(TransformKind.FREE, whole = true)
@@ -1931,9 +1947,9 @@ class PaintView(context: Context) : View(context) {
     fun duplicateLayer() {
         commitSelection()
         val l = layers[active]
-        val copy = Layer("${l.name} Kopie", l.bitmap.copy(Bitmap.Config.ARGB_8888, true), l.bitmap.copy(Bitmap.Config.ARGB_8888, false))
+        val copy = Layer("${l.name} Kopie", l.bitmap.copy(Bitmap.Config.ARGB_8888, true), filled = true)
             .copyProps(l).also { it.text = textOf(l) }
-        l.mask?.let { copy.mask = Layer(it.name, it.bitmap.copy(Bitmap.Config.ARGB_8888, true), it.bitmap.copy(Bitmap.Config.ARGB_8888, false)) }
+        l.mask?.let { copy.mask = Layer(it.name, it.bitmap.copy(Bitmap.Config.ARGB_8888, true), filled = true) }
         insertAbove(copy)
     }
 
@@ -1978,7 +1994,7 @@ class PaintView(context: Context) : View(context) {
                 drawBitmap(upper.bitmap, 0f, 0f, p)
             }
         }
-        val l = Layer(lower.name, merged, merged.copy(Bitmap.Config.ARGB_8888, false)).copyProps(lower).also { it.mask = lower.mask }
+        val l = Layer(lower.name, merged, filled = true).copyProps(lower).also { it.mask = lower.mask }
         restructure(layers.toMutableList().apply { set(active - 1, l); removeAt(active) }, active - 1)
     }
 
@@ -2055,7 +2071,7 @@ class PaintView(context: Context) : View(context) {
         val r = members(g)
         val b = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
         drawLayers(Canvas(b), layers.slice(r), live = false, g)
-        val l = Layer(g.name, b, b.copy(Bitmap.Config.ARGB_8888, false)).apply {
+        val l = Layer(g.name, b, filled = true).apply {
             visible = g.visible
             opacity = g.opacity
             blend = g.blend
@@ -2276,6 +2292,7 @@ class PaintView(context: Context) : View(context) {
         release()
         smalls.clear()
         savedPngs.clear()
+        checkpoints.clear()
         gpu.clear()
         gpuStale.clear()
         history.clear()
@@ -2359,13 +2376,13 @@ class PaintView(context: Context) : View(context) {
                 }
                 fl.place.draw(canvas, fl.of(l)!!, bitmapPaint)
             }
-            if (liveOp != null && liveOp.layer === l) render(canvas, liveOp)
+            if (liveOp != null && liveOp.layer === l) render(canvas, liveOp, ink)
             if (m != null) {
                 if (liveOp != null && liveOp.layer === m) {
                     // Painting on the mask: the mask with the stroke in progress, applied as one.
                     canvas.saveLayer(docRect, maskPaint)
                     drawPixels(canvas, m.bitmap, bitmapPaint)
-                    render(canvas, liveOp)
+                    render(canvas, liveOp, ink)
                     canvas.restore()
                 } else {
                     drawPixels(canvas, m.bitmap, maskPaint)
@@ -2515,6 +2532,7 @@ class PaintView(context: Context) : View(context) {
         liquifyWalker = null
         direct = null
         current = null
+        ink = null
         preview = null
         snapGuide = null
         rulerLine = null
@@ -2549,6 +2567,16 @@ class PaintView(context: Context) : View(context) {
 
     // The first points of a stroke in progress that smoothing won't move anymore.
     private fun settled(s: Stroke) = maxOf(0, s.points.size - unsettled(s.brush.smoothing))
+
+    // After new points of a stroke this view shows itself: draws those that won't change anymore into `ink`.
+    // changed = the first point whose width changed with the new ones.
+    private fun growInk(changed: Int) {
+        val s = current ?: return
+        if (direct != null) return
+        if (ink?.let { changed < it.size } == true) ink = null // rare, see tapered(); starts over
+        val n = if (s.erase) s.points.size else tapered(s.points, s.brush, s.size)
+        (ink ?: Ink(s, docW, docH, context.mainExecutor).also { ink = it }).grow(s.points, minOf(n, settled(s)))
+    }
 
     // Predicted pen positions in document coordinates, at the current (smoothed) pressure.
     // None past a thin end: they would only add a hairline that vanishes when the pen lifts.
@@ -2714,6 +2742,7 @@ class PaintView(context: Context) : View(context) {
             sym = if (smudge) null else currentSym(), mask = selMask,
         )
         current = s
+        ink = null
         raw.clear()
         // On or near the ruler the stroke runs along its edge; guides don't apply then.
         rulerLine = rulerEdge(e.getX(i), e.getY(i))
@@ -2823,42 +2852,75 @@ class PaintView(context: Context) : View(context) {
 
     private fun layerOps(l: Layer) = history.filter { it.layer === l && it !is Structure && it !is Select }
 
-    // After an op is drawn into its layer: every CHECKPOINT_EVERY ops keep a copy of the pixels.
-    private fun checkpoint(l: Layer) {
-        val n = layerOps(l).size
-        if (n % CHECKPOINT_EVERY != 0 || l.checkpoints.any { it.first == n }) return
-        l.checkpoints.add(n to l.bitmap.copy(Bitmap.Config.ARGB_8888, false))
-        if (l.checkpoints.size > MAX_CHECKPOINTS) l.checkpoints.removeAt(0).second.recycle()
+    // Pixels of a layer after its first n ops. All layers' checkpoints, oldest first; those of one layer have rising n.
+    private class Checkpoint(val layer: Layer, val n: Int, val bitmap: Bitmap)
+    private val checkpoints = ArrayList<Checkpoint>()
+    private val checkpointBytes by lazy {
+        val info = ActivityManager.MemoryInfo()
+        context.getSystemService(ActivityManager::class.java).getMemoryInfo(info)
+        (info.totalMem / CHECKPOINT_RAM_SHARE).coerceIn(MIN_CHECKPOINT_BYTES, MAX_CHECKPOINT_BYTES)
+    }
+
+    // How long an op takes to replay, in plain strokes, roughly. Filters and liquify can take a second each, so each
+    // gets a checkpoint right after it.
+    private fun weight(op: Op) = when {
+        op is Filter || op is Liquify -> CHECKPOINT_EVERY
+        op is Stroke && op.brush.smudge > 0f && !op.erase -> CHECKPOINT_EVERY / 5
+        else -> 1
+    }
+
+    // After an op is drawn into its layer: keeps a copy of the pixels if replaying from the last one got slow.
+    // ops = the layer's ops drawn so far.
+    // ponytail: with a huge picture only a few copies fit; painting on several layers in turn then copies after every
+    // op. Tiles (copy only what changed) if that lags.
+    private fun checkpoint(l: Layer, ops: List<Op> = layerOps(l)) {
+        val last = checkpoints.lastOrNull { it.layer === l }?.n ?: 0
+        if (ops.subList(last, ops.size).sumOf { weight(it) } < CHECKPOINT_EVERY) return
+        val b = try {
+            l.bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        } catch (e: OutOfMemoryError) {
+            null // undo is slower without it, nothing else
+        } ?: return
+        checkpoints.add(Checkpoint(l, ops.size, b))
+        fun drop(c: Checkpoint) {
+            checkpoints.remove(c)
+            c.bitmap.recycle()
+        }
+        checkpoints.filter { it.layer === l }.dropLast(MAX_CHECKPOINTS).forEach(::drop)
+        // Over the limit: first the older ones of layers that keep a newer one, then the oldest; the new one stays.
+        while (checkpoints.size > 1 && checkpoints.sumOf { it.bitmap.allocationByteCount.toLong() } > checkpointBytes) {
+            drop(checkpoints.firstOrNull { c -> checkpoints.last { it.layer === c.layer } !== c } ?: checkpoints[0])
+        }
     }
 
     // Undo: start from the newest checkpoint that is still in the history (or the base), replay the ops after it.
     private fun rebuild(l: Layer) {
         val ops = layerOps(l)
-        l.checkpoints.removeAll { (n, b) -> (n > ops.size).also { if (it) b.recycle() } }
+        checkpoints.removeAll { c -> (c.layer === l && c.n > ops.size).also { if (it) c.bitmap.recycle() } }
+        val canvas = l.canvas // makes l.base, so before erasing
         l.bitmap.eraseColor(Color.TRANSPARENT)
-        val cp = l.checkpoints.lastOrNull()
-        val start = if (cp != null) {
-            l.canvas.drawBitmap(cp.second, 0f, 0f, null)
-            cp.first
-        } else {
-            l.base?.let { l.canvas.drawBitmap(it, 0f, 0f, null) }
-            0
+        val cp = checkpoints.lastOrNull { it.layer === l }
+        (cp?.bitmap ?: l.base)?.let { canvas.drawBitmap(it, 0f, 0f, null) }
+        for (i in (cp?.n ?: 0) until ops.size) {
+            render(canvas, ops[i])
+            // Again on the way, so the next undo doesn't start as far back.
+            checkpoint(l, ops.subList(0, i + 1))
         }
-        for (op in ops.subList(start, ops.size)) render(l.canvas, op)
         invalidate()
     }
 
     // An op limited to a selection is drawn as plain paint into an offscreen layer, cut to the mask, and then put
     // on the layer in one go: normally, with SRC_ATOP for locked transparency, or with DST_OUT to erase.
     // Smudge strokes apply their mask and lock themselves, pixel by pixel.
-    private fun render(canvas: Canvas, op: Op) {
+    // ink: the start of op already drawn, for the stroke in progress.
+    private fun render(canvas: Canvas, op: Op, ink: Ink? = null) {
         val mask = when (op) {
             is Stroke -> op.mask.takeIf { op.brush.smudge == 0f || op.erase }
             is Gradient -> op.mask
             else -> null
         }
         if (mask == null) {
-            draw(canvas, op, plain = false)
+            draw(canvas, op, plain = false, ink)
             return
         }
         val erase = op is Stroke && op.erase || op is Gradient && op.erase
@@ -2869,13 +2931,13 @@ class PaintView(context: Context) : View(context) {
             else -> BlendMode.SRC_OVER
         }
         canvas.saveLayer(null, stencilPaint)
-        draw(canvas, op, plain = true)
+        draw(canvas, op, plain = true, ink)
         Masks.keepInside(canvas, mask)
         canvas.restore()
     }
 
     // plain: ignore erase and lock (the caller applies them).
-    private fun draw(canvas: Canvas, op: Op, plain: Boolean) {
+    private fun draw(canvas: Canvas, op: Op, plain: Boolean, ink: Ink?) {
         when (op) {
             is Clear -> if (op.mask == null) {
                 canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
@@ -2896,7 +2958,7 @@ class PaintView(context: Context) : View(context) {
                 op.place.draw(canvas, lifted, bitmapPaint)
                 lifted.recycle()
             }
-            is Stroke -> strokeRenderer.drawFinished(canvas, if (plain) op.plainCopy() else op)
+            is Stroke -> strokeRenderer.drawFinished(canvas, if (plain) op.plainCopy() else op, ink)
             is Fill -> {
                 opPaint.shader = null
                 opPaint.color = op.color

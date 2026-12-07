@@ -299,14 +299,24 @@ private const val FALLOFF_STEPS = 4096
 // Drawing a stroke in pieces through a Cursor gives exactly the same pixels as drawing it at once,
 // which lets the wet layer and the smudge brush draw only what is new while undo draws finished strokes whole.
 class StrokeRenderer {
-    class Cursor(val stroke: PaintView.Stroke) {
-        var next = 0      // next point index to draw
-        var walked = 0f   // stamp brushes: distance since the last stamp
-        val rnd = Random(stroke.seed)
+    // from: go on where that cursor is, on a stroke that starts with the same points (not for smudge).
+    class Cursor(val stroke: PaintView.Stroke, from: Cursor? = null) {
+        var next: Int = from?.next ?: 0          // next point index to draw
+        var walked: Float = from?.walked ?: 0f   // stamp brushes: distance since the last stamp
+        private var rnd: Long = from?.rnd ?: stroke.seed.toLong()
         // Smudge: the paint the brush carries, n×n not premultiplied ARGB; NO_PAINT where it picked up nothing yet.
         var carry: IntArray? = null
         // Smudge: strength by squared distance from the stamp center, (distance / radius)² in FALLOFF_STEPS steps.
         var falloff: FloatArray? = null
+
+        // Stamp randomness, 0..1. SplitMix64 instead of kotlin.random.Random, whose state can't be copied.
+        fun random(): Float {
+            rnd += -0x61c8864680b583ebL
+            var z = rnd
+            z = (z xor (z ushr 30)) * -0x40a7b892e31b1a47L
+            z = (z xor (z ushr 27)) * -0x6b2fb644ecceee15L
+            return ((z xor (z ushr 31)) ushr 40).toInt() / 16777216f
+        }
     }
 
     companion object {
@@ -342,7 +352,8 @@ class StrokeRenderer {
     // A finished stroke as it ends up in its layer: its fill and symmetric copies, then stroke opacity, locked
     // transparency and grain applied once to all of it. The smudge brush works on the layer pixels directly,
     // so it gets none of these.
-    fun drawFinished(canvas: Canvas, s: PaintView.Stroke) {
+    // ink: the start of s already drawn, for a stroke in progress; then only the rest is drawn here.
+    fun drawFinished(canvas: Canvas, s: PaintView.Stroke, ink: Ink? = null) {
         val b = s.brush
         if (b.smudge > 0f && !s.erase) {
             draw(canvas, s)
@@ -358,6 +369,7 @@ class StrokeRenderer {
             layerPaint.blendMode = if (atop) BlendMode.SRC_ATOP else BlendMode.SRC_OVER
             canvas.saveLayer(bounds, layerPaint)
         }
+        ink?.draw(canvas)
         val copies = s.sym?.matrices ?: listOf(null)
         for (m in copies) {
             if (m != null) {
@@ -365,7 +377,7 @@ class StrokeRenderer {
                 canvas.concat(m)
             }
             if (s.fill) fillShape(canvas, s)
-            if (s.outline) draw(canvas, s)
+            if (s.outline) drawMore(canvas, Cursor(s, ink?.cursor), complete = true)
             if (m != null) canvas.restore()
         }
         if (wrap) {
@@ -522,11 +534,11 @@ class StrokeRenderer {
         val s = c.stroke
         val b = s.brush
         // Always the same random numbers in the same order, culled or not, so later stamps keep their look.
-        val rAngle = c.rnd.nextFloat()
-        val rSize = c.rnd.nextFloat()
-        val rFlow = c.rnd.nextFloat()
-        val rx = c.rnd.nextFloat()
-        val ry = c.rnd.nextFloat()
+        val rAngle = c.random()
+        val rSize = c.random()
+        val rFlow = c.random()
+        val rx = c.random()
+        val ry = c.random()
         val w = b.width(s.size, pt, s.curves) * (1 - b.sizeJitter * rSize)
         val x = pt.x + (rx - 0.5f) * 2 * b.scatter * w
         val y = pt.y + (ry - 0.5f) * 2 * b.scatter * w

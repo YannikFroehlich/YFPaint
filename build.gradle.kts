@@ -21,6 +21,7 @@ android {
         targetSdk = 36
         versionCode = commits
         versionName = "1.0.$commits"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     // One key for debug and release builds, so either can be installed over the other without uninstalling
     // (uninstalling deletes the gallery). Locally keystore.properties (gitignored), in the CI the same key from the
@@ -58,4 +59,6 @@ dependencies {
     // FileProvider for "Teilen". graphics-core already ships this version, declared only to compile against it.
     implementation("androidx.core:core:1.10.1")
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("junit:junit:4.13.2")
 }

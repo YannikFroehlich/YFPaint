@@ -88,16 +88,17 @@ fun readProject(input: InputStream): PaintView.Project {
     require(w in 1..MAX_SIDE && h in 1..MAX_SIDE) { "ungültige Bildgröße ${w}×$h" }
     val arr = json.getJSONArray("layers")
     require(arr.length() > 0) { "keine Ebenen" }
-    // A PNG of exactly the image size, as an editable layer with the loaded pixels as its base.
+    // A PNG of exactly the image size, as an editable layer that starts with the loaded pixels.
     fun layer(name: String, file: String): PaintView.Layer {
         val png = files[file] ?: error("$file fehlt")
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(png, 0, png.size, bounds)
         require(bounds.outWidth == w && bounds.outHeight == h) { "$file hat falsche Größe" }
-        val base = BitmapFactory.decodeByteArray(png, 0, png.size) ?: error("$file unlesbar")
-        // setHasAlpha: a PNG without alpha channel would otherwise turn erased pixels black.
-        val pixels = base.copy(Bitmap.Config.ARGB_8888, true).apply { setHasAlpha(true) }
-        return PaintView.Layer(name, pixels, base)
+        val read = BitmapFactory.decodeByteArray(png, 0, png.size, BitmapFactory.Options().apply { inMutable = true }) ?: error("$file unlesbar")
+        val pixels = if (read.isMutable && read.config == Bitmap.Config.ARGB_8888) read else read.copy(Bitmap.Config.ARGB_8888, true)
+        // A PNG without alpha channel would otherwise turn erased pixels black.
+        pixels.setHasAlpha(true)
+        return PaintView.Layer(name, pixels, filled = true)
     }
     // Optional (files from before groups have none).
     val groupArr = json.optJSONArray("groups") ?: JSONArray()
