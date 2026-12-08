@@ -53,6 +53,7 @@ import android.text.style.StyleSpan
 import android.view.MotionEvent
 import android.util.Log
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.PixelCopy
 import android.view.ViewConfiguration
@@ -1036,6 +1037,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             val p = (6 * dp).toInt()
             setPadding(p, p, p, p)
+            clipToPadding = false // a lifted row is a bit wider (dragRow)
             layoutTransition = Motion.smoothLayout()
         }
         // Layer panel: a card over the right edge of the canvas; clickable, so touches on it never reach the canvas.
@@ -1834,7 +1836,7 @@ class MainActivity : Activity() {
     }
 
     // Layers top to bottom, a group's row above its layers (left out while the group is folded). Tap = select (on a
-    // group: fold in or out), eye = show/hide, ⋯ or long press = options.
+    // group: fold in or out), eye = show/hide, ⋯ or long press = options, hold and drag = move (dragRow).
     // Every layer and group keeps its row (layerRows), so the list's layout transition animates rows that come and go,
     // and rows that move: they are put in order with bringChildToFront, which the transition sees as a layout change
     // (CHANGING, the rows slide) instead of a removal and an addition.
@@ -1842,7 +1844,7 @@ class MainActivity : Activity() {
     private val layerRows = HashMap<Any, LinearLayout>() // key: a Layer or a Group
 
     private fun refreshLayers() {
-        if (!::layerPanel.isInitialized || !layersOpen || paintView.docW == 0) return
+        if (!::layerPanel.isInitialized || !layersOpen || paintView.docW == 0 || draggingRow) return
         // A new list (first opening, or the UI was built again): fill it without animating every row in.
         val transition = layerList.layoutTransition
         if (layerList.childCount == 0) {
@@ -1870,6 +1872,160 @@ class MainActivity : Activity() {
         }
         if ((1 until layerList.childCount).map { layerList.getChildAt(it) } != rows) rows.forEach { layerList.bringChildToFront(it) }
         layerList.layoutTransition = transition
+    }
+
+    // Holding a row lifts it, a group's with the rows of its layers; dragging moves it past the others, which make room.
+    // Released where it was lifted, it opens its menu. A layer can go into an unfolded group and out again: below the
+    // group's last layer, a bit higher is inside and a bit lower outside, and the row is indented while inside. Nothing
+    // changes in the picture until the row is dropped, and that is one undo step. key: the row's Layer or Group.
+    private var draggingRow = false // the rows aren't refilled meanwhile
+
+    private fun dragRow(row: LinearLayout, key: Any, menu: () -> Unit) {
+        val pv = paintView
+        var fingerY = 0f
+        var touched = false
+        var onMove = {}
+        var onDrop = { _: Boolean -> }
+        var lifted = false
+        row.setOnTouchListener { _, e ->
+            fingerY = e.rawY
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> touched = true
+                MotionEvent.ACTION_MOVE -> if (lifted) onMove()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    touched = false
+                    if (lifted) {
+                        lifted = false
+                        onDrop(e.actionMasked == MotionEvent.ACTION_UP)
+                    }
+                }
+            }
+            lifted // else the row's own click and long press
+        }
+        row.setOnLongClickListener {
+            // Without a finger on it (accessibility) there is nothing to drag.
+            if (!touched) {
+                menu()
+                return@setOnLongClickListener true
+            }
+            if (draggingRow) return@setOnLongClickListener true
+            lifted = true
+            draggingRow = true
+            layerPanel.requestDisallowInterceptTouchEvent(true)
+
+            val rows = (1 until layerList.childCount).map { layerList.getChildAt(it) }
+            val keyOf = layerRows.entries.associate { (k, v) -> v to k }
+            val block = rows.filter { v -> v === row || (key is PaintView.Group && (keyOf[v] as? PaintView.Layer)?.group === key) }
+            val rest = rows - block.toSet()
+            val keys = rest.map { keyOf[it] }
+            val moved = pv.layers.filter { it === key || (key is PaintView.Group && it.group === key) }
+            val blockH = block.sumOf { it.height }
+            // Where the block's top would be in front of each of the other rows and after the last one.
+            val slots = rest.runningFold(rows.first().top) { y, v -> y + v.height }
+            // The group an unfolded group's header or layer above this place belongs to.
+            fun groupAbove(s: Int) = when (val k = keys.getOrNull(s - 1)) {
+                is PaintView.Layer -> k.group
+                is PaintView.Group -> k.takeIf { !it.collapsed }
+                else -> null
+            }
+            fun inside(s: Int) = groupAbove(s)?.let { (keys.getOrNull(s) as? PaintView.Layer)?.group === it } == true
+            val home = rows.indexOf(row)
+            val homeGroup = (key as? PaintView.Layer)?.group
+            val startY = fingerY
+            val startScroll = layerPanel.scrollY
+            var slot = home
+            var group = homeGroup
+            var dragged = false
+
+            fun track() {
+                val dy = fingerY - startY + layerPanel.scrollY - startScroll
+                if (abs(dy) > ViewConfiguration.get(this).scaledTouchSlop) dragged = true
+                if (!dragged) return
+                // At least half of the row stays in sight when the finger leaves the panel.
+                val y = (row.top + dy)
+                    .coerceAtMost(layerPanel.scrollY + layerPanel.height - row.height / 2f).coerceAtLeast(layerPanel.scrollY - row.height / 2f)
+                    .coerceIn(slots.first() - 4 * dp, slots.last() + row.height / 2f)
+                for (v in block) v.translationY = y - row.top
+                // A group can't go into another one.
+                val s = slots.indices.filter { key is PaintView.Layer || !inside(it) }.minBy { abs(slots[it] - y) }
+                if (key is PaintView.Layer) {
+                    // At its old place a layer only changes its group when moved clearly.
+                    val edge = if (s != home) 0f else if (homeGroup != null) row.height / 4f else -row.height / 4f
+                    val g = groupAbove(s)?.takeIf { inside(s) || y - slots[s] <= edge }
+                    if (g !== group) {
+                        group = g
+                        val shift = (if (g != null) 1 else 0) - (if (homeGroup != null) 1 else 0)
+                        row.animate().translationX(shift * 16 * dp).setDuration(Motion.FADE_MS).setInterpolator(Motion.EASE)
+                    }
+                }
+                if (s == slot) return
+                slot = s
+                row.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                rest.forEachIndexed { i, v ->
+                    val top = slots[i] + if (i >= s) blockH else 0
+                    v.animate().translationY((top - v.top).toFloat()).setDuration(Motion.FADE_MS).setInterpolator(Motion.EASE)
+                }
+            }
+            // Near the panel's edge a long list scrolls.
+            val scroller = object : Runnable {
+                override fun run() {
+                    if (!lifted) return
+                    val at = IntArray(2).also { layerPanel.getLocationOnScreen(it) }
+                    val edge = 40 * dp
+                    val over = minOf(0f, fingerY - at[1] - edge) + maxOf(0f, fingerY - at[1] - layerPanel.height + edge)
+                    if (dragged && over != 0f) {
+                        layerPanel.scrollBy(0, (over.coerceIn(-edge, edge) / 4).roundToInt())
+                        track()
+                    }
+                    layerPanel.postOnAnimation(this)
+                }
+            }
+            onMove = { track() }
+            onDrop = { keep ->
+                if (!keep) {
+                    slot = home
+                    group = homeGroup
+                }
+                fun settle() {
+                    val transition = layerList.layoutTransition
+                    layerList.layoutTransition = null // the rows already are where the new order puts them
+                    for (v in rows) {
+                        v.animate().cancel()
+                        v.translationX = 0f
+                        v.translationY = 0f
+                        v.translationZ = 0f
+                        v.scaleX = 1f
+                        v.scaleY = 1f
+                    }
+                    for (v in block) v.tag = null // rowBase sets the background again
+                    draggingRow = false
+                    if (dragged && keep) {
+                        // The topmost layer further down; a group's row stands for its layers.
+                        val below = keys.drop(slot).firstNotNullOfOrNull { k ->
+                            k as? PaintView.Layer ?: pv.layers.lastOrNull { it.group === k && it !in moved }
+                        }
+                        pv.placeLayers(moved, below, if (key is PaintView.Group) key else group)
+                    }
+                    refreshLayers()
+                    layerList.post { layerList.layoutTransition = transition }
+                    if (!dragged && keep) menu()
+                }
+                if (!dragged) settle()
+                else {
+                    for (v in block) v.animate().translationY((slots[slot] - row.top).toFloat()).scaleX(1f).scaleY(1f)
+                        .setDuration(Motion.EXIT_MS).setInterpolator(Motion.EASE)
+                    window.decorView.postDelayed({ settle() }, Motion.EXIT_MS) // runs even if the row is gone
+                }
+            }
+            for (v in block) {
+                (v.background as GradientDrawable).setColor(RAISED)
+                v.isPressed = false
+                v.translationZ = 8 * dp
+                v.animate().scaleX(1.03f).scaleY(1.03f).setDuration(Motion.FADE_MS).setInterpolator(Motion.EASE)
+            }
+            layerPanel.postOnAnimation(scroller)
+            true // with the usual vibration
+        }
     }
 
     // Empties a row for filling. It is raised while active; a change fades (tag = whether it was active).
@@ -1925,7 +2081,7 @@ class MainActivity : Activity() {
         val n = pv.layers.count { it.group === g }
         rowBase(row, g.collapsed && pv.layers.getOrNull(pv.active)?.group === g, indent = false)
         row.setOnClickListener { g.collapsed = !g.collapsed; pv.onEdit() }
-        row.setOnLongClickListener { groupMenu(it, g); true }
+        dragRow(row, g) { groupMenu(row, g) }
         // Chevron and folder together are as wide as a layer's thumbnail.
         row.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_chevron_down)
@@ -1955,7 +2111,7 @@ class MainActivity : Activity() {
             paintView.flashLayer(l)
             paintView.onChange()
         }
-        row.setOnLongClickListener { layerMenu(it, i); true }
+        dragRow(row, l) { layerMenu(row, i) }
         // Clipped layers are indented under their base with an arrow, like in other painting apps.
         if (l.clip) row.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_clip)
