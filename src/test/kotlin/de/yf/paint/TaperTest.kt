@@ -53,8 +53,11 @@ class TaperTest {
     }
 
     @Test
-    fun tapIsAFullDotAndOtherBrushesKeepTheirWidth() {
-        assertEquals(size, widths(0).single(), 0f)
+    fun tapIsADotAndOtherBrushesKeepTheirWidth() {
+        assertEquals("small, pressure can't make it smaller", 0.3f * size, widths(0).single(), 0.001f)
+        assertEquals(size, widths(0, brush.copy(taperIn = 0f)).single(), 0f)
+        val pressed = brush.copy(pressureSize = 0.9f)
+        assertEquals(pressed.width(size, PaintView.Point(0f, 0f, 0.5f), Curves()), widths(0, pressed).single(), 0f)
         assertTrue(widths(400, brush.copy(taperIn = 0f, taperOut = 0f)).all { it == size })
         assertTrue("only the end", widths(400, brush.copy(taperIn = 0f)).let { it.first() == size && it.last() < 0.5f })
     }
