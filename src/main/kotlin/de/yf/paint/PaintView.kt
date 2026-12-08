@@ -1967,6 +1967,17 @@ class PaintView(context: Context) : View(context) {
         }
     }
 
+    // Puts layers that lie together (bottom to top) right above the layer `below`, null = at the very bottom. group: the
+    // group a single layer is in afterwards; the layers of a moved group stay in theirs.
+    fun placeLayers(moved: List<Layer>, below: Layer?, group: Group?) {
+        val rest = layers - moved.toSet()
+        if (rest.size + moved.size != layers.size || (below != null && below !in rest)) return // changed meanwhile
+        val at = if (below == null) 0 else rest.indexOf(below) + 1
+        val list = rest.take(at) + moved + rest.drop(at)
+        val groups = list.map { if (it in moved) group else it.group }
+        if (list != layers.toList() || groups != layers.map { it.group }) restructure(list, list.indexOf(layers[active]), groups)
+    }
+
     // The active layer is drawn into the one below, as it looks now. The result keeps the lower layer's name and settings.
     fun mergeDown() {
         if (active == 0) return

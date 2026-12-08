@@ -120,6 +120,36 @@ class ViewTest {
         if (log) report("$name: frame first fifth ${ms(t.take(n))} ms, last fifth ${ms(t.takeLast(n))} ms (${t.size} frames), touch avg ${"%.2f".format(touch / 1e6 / frames)} max ${"%.1f".format(worst / 1e6)} ms, pen up ${"%.0f".format(up / 1e6)} ms")
     }
 
+    // Dropping a dragged layer or group: order, groups, the active layer, and one undo step each.
+    @Test
+    fun placeLayers() {
+        val (a, pv) = open()
+        ui {
+            repeat(3) { pv.addLayer() }
+            pv.layers.forEachIndexed { i, l -> l.name = "$i" }
+            fun state() = pv.layers.joinToString(" ") { it.name + if (it.group != null) "g" else "" } + " active " + pv.layers[pv.active].name
+            val (l0, l1, l2, l3) = pv.layers.toList()
+            pv.active = 1
+            pv.groupLayer()
+            val g = l1.group!!
+            assertEquals("0 1g 2 3 active 1", state())
+            pv.placeLayers(listOf(l3), l0, g)
+            assertEquals("0 3g 1g 2 active 1", state())
+            pv.placeLayers(listOf(l3, l1), l2, g)
+            assertEquals("0 2 3g 1g active 1", state())
+            pv.placeLayers(listOf(l1), null, null)
+            assertEquals("1 0 2 3g active 1", state())
+            pv.placeLayers(listOf(l1), null, null) // where it is: no step
+            pv.undo()
+            assertEquals("0 2 3g 1g active 1", state())
+            pv.undo()
+            assertEquals("0 3g 1g 2 active 1", state())
+            pv.undo()
+            assertEquals("0 1g 2 3 active 1", state())
+        }
+        ui { a.finish() }
+    }
+
     @Test
     fun longStrokes() {
         val (a, pv) = open()
