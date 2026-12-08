@@ -1290,8 +1290,8 @@ class MainActivity : Activity() {
         imageButton.setOnClickListener { imageMenu(imageButton) }
         layerButton.setOnClickListener {
             layersOpen = !layersOpen
-            layerPanel.slideFromEnd(layersOpen, (288 + 16) * dp)
             refresh()
+            layerPanel.slideFromEnd(layersOpen, (288 + 16) * dp)
         }
         // Long press: slider through all undo steps.
         val undoButton = iconButton(R.drawable.ic_undo, "Rückgängig (lange drücken: Verlauf)") { paintView.undo(); refresh() }
@@ -1553,6 +1553,9 @@ class MainActivity : Activity() {
         for (v in listOf(paintView, wet.view, refView)) (v.parent as? ViewGroup)?.removeView(v)
         setContentView(FrameLayout(this).apply {
             fitsSystemWindows = true
+            // Keep the composited picture cached on the GPU so floating UI animations (layer panel, popovers, loupe)
+            // don't re-composite every layer on every frame.
+            paintView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
             addView(paintView)
             // Wet layer lies exactly over the canvas; it ignores touches, so they reach the PaintView below. It sits in
             // a frame of its own: LowLatencyCanvasView (graphics-core 1.0.4) lays its SurfaceView out at its own
@@ -1849,11 +1852,13 @@ class MainActivity : Activity() {
 
     private fun refreshLayers() {
         if (!::layerPanel.isInitialized || !layersOpen || paintView.docW == 0 || draggingRow) return
-        // A new list (first opening, or the UI was built again): fill it without animating every row in.
+        // A new list (first opening, or the UI was built again) or a closed panel opening: fill without row transitions.
         val transition = layerList.layoutTransition
+        if (layerList.childCount == 0 || layerPanel.visibility != View.VISIBLE) {
+            layerList.layoutTransition = null
+        }
         if (layerList.childCount == 0) {
             layerRows.clear()
-            layerList.layoutTransition = null
             layerList.addView(LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding((10 * dp).toInt(), 0, 0, (4 * dp).toInt())

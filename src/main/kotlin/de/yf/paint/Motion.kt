@@ -121,9 +121,9 @@ fun View.reveal(show: Boolean) {
             scaleX = 0.9f
             scaleY = 0.9f
         }
-        animate().withEndAction(null).alpha(1f).scaleX(1f).scaleY(1f).setDuration(Motion.ENTER_MS).setInterpolator(Spring())
+        animate().withEndAction(null).withLayer().alpha(1f).scaleX(1f).scaleY(1f).setDuration(Motion.ENTER_MS).setInterpolator(Spring())
     } else if (visibility == View.VISIBLE) {
-        animate().alpha(0f).scaleX(0.96f).scaleY(0.96f).setDuration(Motion.EXIT_MS).setInterpolator(Motion.EXIT)
+        animate().withLayer().alpha(0f).scaleX(0.96f).scaleY(0.96f).setDuration(Motion.EXIT_MS).setInterpolator(Motion.EXIT)
             .withEndAction { visibility = View.GONE }
     }
 }
@@ -138,9 +138,9 @@ fun View.slideFromEnd(show: Boolean, distance: Float) {
             translationX = distance
             alpha = 0f
         }
-        animate().withEndAction(null).translationX(0f).alpha(1f).setDuration(Motion.ENTER_MS).setInterpolator(Spring())
+        animate().withEndAction(null).withLayer().translationX(0f).alpha(1f).setDuration(Motion.ENTER_MS).setInterpolator(Spring())
     } else if (visibility == View.VISIBLE) {
-        animate().translationX(distance).alpha(0f).setDuration(Motion.EXIT_MS + 60).setInterpolator(Motion.EXIT)
+        animate().withLayer().translationX(distance).alpha(0f).setDuration(Motion.EXIT_MS + 60).setInterpolator(Motion.EXIT)
             .withEndAction { visibility = View.GONE }
     }
 }
