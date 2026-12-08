@@ -838,7 +838,7 @@ class PaintView(context: Context) : View(context) {
         canvas.save()
         canvas.clipRect(docRect)
         hwFrame = canvas.isHardwareAccelerated
-        composite(canvas, live = true)
+        if (hwFrame) compositeScreen(canvas) else composite(canvas, live = true)
         flash?.let { drawFlash(canvas, it) }
         hwFrame = false
         // Copies of layers that were not drawn (hidden, deleted, undone) go; the GC frees them.
@@ -2440,6 +2440,7 @@ class PaintView(context: Context) : View(context) {
         smalls.clear()
         savedPngs.clear()
         checkpoints.clear()
+        clearStackCaches()
         gpu.clear()
         gpuStale.clear()
         history.clear()
@@ -2458,6 +2459,167 @@ class PaintView(context: Context) : View(context) {
         selMask = null
         mode = Mode.DRAW // also notifies onChange
         fit()
+    }
+
+    private val fullCache = StackCache("full")
+    private val belowCache = StackCache("below")
+    private val aboveCache = StackCache("above")
+
+    private fun clearStackCaches() {
+        fullCache.clear()
+        belowCache.clear()
+        aboveCache.clear()
+    }
+
+    // Flattened GPU texture of a static slice of layers (all layers when idle, or below/above the active layer while
+    // drawing off the wet path). Built on the GPU via RenderNode.setUseCompositingLayer, so UI animations, pan/zoom,
+    // hover and lower-layer strokes don't re-composite every layer on every frame.
+    private inner class StackCache(name: String) {
+        private val node = RenderNode(name)
+        private var key: List<Any?>? = null
+        val active get() = key != null
+
+        fun clear() {
+            if (key != null) {
+                key = null
+                node.discardDisplayList()
+                node.setUseCompositingLayer(false, null)
+            }
+        }
+
+        // Draws `slice` into `canvas` via the cached GPU layer when it has at least two visible layers and all their
+        // GPU copies are ready; returns false when it should be drawn directly instead.
+        fun draw(canvas: Canvas, slice: List<Layer>, withPaper: Boolean): Boolean {
+            if (docW > canvas.maximumBitmapWidth || docH > canvas.maximumBitmapHeight) {
+                clear()
+                return false
+            }
+            var visible = 0
+            var ready = true
+            val k = ArrayList<Any?>(slice.size * 10 + 3)
+            k.add(docW); k.add(docH); k.add(if (withPaper) paper else 0)
+            for (l in slice) {
+                val g = l.group
+                if (g != null && !g.visible) continue
+                if (!l.visible) continue
+                visible++
+                val b = l.bitmap
+                val m = l.mask?.bitmap
+                if (l.adjust == null) {
+                    if (gpu[b]?.first != b.generationId) ready = false
+                    if (m != null && gpu[m]?.first != m.generationId) ready = false
+                }
+                k.add(l); k.add(b.generationId); k.add(l.opacity); k.add(l.blend); k.add(l.clip)
+                k.add(m?.generationId ?: -1)
+                k.add(l.adjust?.kind); k.add(l.adjust?.params?.contentHashCode() ?: 0)
+                k.add(g); if (g != null) { k.add(g.opacity); k.add(g.blend) }
+            }
+            if (visible < 2 || !ready) {
+                clear()
+                return false
+            }
+            // Keep the slice's GPU copies alive across frames while the cache serves them.
+            for (l in slice) {
+                val g = l.group
+                if ((g != null && !g.visible) || !l.visible || l.adjust != null) continue
+                gpuUsed += l.bitmap
+                l.mask?.bitmap?.let { gpuUsed += it }
+            }
+            if (k != key || !node.hasDisplayList()) {
+                key = k
+                node.setPosition(0, 0, docW, docH)
+                node.setUseCompositingLayer(true, null)
+                val c = node.beginRecording(docW, docH)
+                try {
+                    drawLayers(c, slice, live = false, g = null, withPaper = withPaper)
+                } finally {
+                    node.endRecording()
+                }
+            }
+            canvas.drawRenderNode(node)
+            return true
+        }
+    }
+
+    // Whether `slice` (top-level layers above the active range) can be flattened into one SRC_OVER texture without
+    // changing how blend modes or adjustment layers interact with the layers below.
+    private fun canCacheAbove(slice: List<Layer>): Boolean {
+        var i = 0
+        while (i < slice.size) {
+            val l = slice[i]
+            val lg = l.group
+            if (lg != null) {
+                if (lg.visible && lg.blend != BlendMode.SRC_OVER) return false
+                while (i < slice.size && slice[i].group === lg) i++
+                continue
+            }
+            if (l.visible && (l.adjust != null || l.blend != BlendMode.SRC_OVER)) return false
+            i++
+        }
+        return true
+    }
+
+    // Screen composite with GPU stack caching: one texture when idle (pan/zoom, hover, UI animations), or at most
+    // below + active + above when painting/erasing off the wet path on a multi-layer picture.
+    private fun compositeScreen(canvas: Canvas) {
+        if (floating != null || layers.size < 2) {
+            clearStackCaches()
+            composite(canvas, live = true)
+            return
+        }
+        val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: shapeStroke?.takeIf { shapeDrag == -1 } ?: preview
+        val liveLayer = when {
+            liquify != null -> liquify!!.layer
+            direct != null -> current?.layer
+            cur != null -> layers.firstOrNull { it === cur.layer || it.mask === cur.layer }
+            else -> null
+        }
+        // Split around the live stroke's layer (or active layer while idle) so below/above stay warm across strokes,
+        // pen-ups, pan/zoom, hover and UI animations without rebuilding on every stroke.
+        val splitTarget = liveLayer ?: layers.getOrNull(active)
+        val idx = if (splitTarget != null) layers.indexOf(splitTarget) else -1
+        if (idx < 0) {
+            clearStackCaches()
+            composite(canvas, live = true)
+            return
+        }
+        // Expand [midStart, midEnd) to a clean top-level boundary (whole group, or clipping base + clipped layers).
+        var midStart = idx
+        var midEnd = idx + 1
+        val lg = layers[idx].group
+        if (lg != null) {
+            while (midStart > 0 && layers[midStart - 1].group === lg) midStart--
+            while (midEnd < layers.size && layers[midEnd].group === lg) midEnd++
+        } else {
+            while (midStart > 0 && layers[midStart].clip) midStart--
+            while (midEnd < layers.size && layers[midEnd].clip && layers[midEnd].group == null) midEnd++
+        }
+        // A visible top-level adjustment layer at or above midStart wraps everything below it: cache the whole picture
+        // while idle, or draw uncached while painting live.
+        for (i in midStart until layers.size) {
+            val l = layers[i]
+            if (l.group == null && l.adjust != null && l.visible) {
+                belowCache.clear()
+                aboveCache.clear()
+                if (liveLayer != null || !fullCache.draw(canvas, layers, withPaper = true)) composite(canvas, live = true)
+                return
+            }
+        }
+        fullCache.clear()
+        val below = layers.subList(0, midStart)
+        if (!belowCache.draw(canvas, below, withPaper = true)) {
+            drawLayers(canvas, below, live = false, g = null, withPaper = true)
+        }
+        drawLayers(canvas, layers.subList(midStart, midEnd), live = true, g = null, withPaper = false)
+        val above = layers.subList(midEnd, layers.size)
+        if (above.isNotEmpty()) {
+            if (!canCacheAbove(above) || !aboveCache.draw(canvas, above, withPaper = false)) {
+                aboveCache.clear()
+                drawLayers(canvas, above, live = false, g = null, withPaper = false)
+            }
+        } else {
+            aboveCache.clear()
+        }
     }
 
     // Paper, then every visible layer with its opacity, blend mode, clipping and mask.

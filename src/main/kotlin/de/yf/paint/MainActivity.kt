@@ -29,6 +29,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.PointF
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.RectF
 import android.graphics.Shader
@@ -1553,9 +1554,6 @@ class MainActivity : Activity() {
         for (v in listOf(paintView, wet.view, refView)) (v.parent as? ViewGroup)?.removeView(v)
         setContentView(FrameLayout(this).apply {
             fitsSystemWindows = true
-            // Keep the composited picture cached on the GPU so floating UI animations (layer panel, popovers, loupe)
-            // don't re-composite every layer on every frame.
-            paintView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
             addView(paintView)
             // Wet layer lies exactly over the canvas; it ignores touches, so they reach the PaintView below. It sits in
             // a frame of its own: LowLatencyCanvasView (graphics-core 1.0.4) lays its SurfaceView out at its own
@@ -1847,18 +1845,54 @@ class MainActivity : Activity() {
     // Every layer and group keeps its row (layerRows), so the list's layout transition animates rows that come and go,
     // and rows that move: they are put in order with bringChildToFront, which the transition sees as a layout change
     // (CHANGING, the rows slide) instead of a removal and an addition.
-    // ponytail: refills all rows and thumbnails on every change while open; refill only changed rows if many layers lag.
+    // Only rebuilds a row when its own text/settings/index changed; pixel edits repaint only that layer's small
+    // thumbnail (debounced while sketching rapidly) so an open panel doesn't stall pen-up.
     private val layerRows = HashMap<Any, LinearLayout>() // key: a Layer or a Group
+    private val layerRowKeys = HashMap<Any, List<Any?>>()
+    private val layerThumbs = HashMap<PaintView.Layer, Pair<ImageView, Bitmap>>()
+    private val layerThumbGen = HashMap<PaintView.Layer, Int>()
+    private val thumbPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val thumbRect = Rect()
+    private val refreshThumbs = Runnable {
+        if (!::layerPanel.isInitialized || !layersOpen || draggingRow) return@Runnable
+        for ((l, pair) in layerThumbs) {
+            if (layerThumbGen[l] != l.bitmap.generationId) drawLayerThumb(l, pair.first, pair.second)
+        }
+    }
+
+    private fun drawLayerThumb(l: PaintView.Layer, iv: ImageView, thumb: Bitmap) {
+        thumb.eraseColor(Color.TRANSPARENT)
+        thumbRect.set(0, 0, thumb.width, thumb.height)
+        Canvas(thumb).drawBitmap(l.bitmap, null, thumbRect, thumbPaint)
+        iv.setImageBitmap(thumb)
+        iv.invalidate()
+        layerThumbGen[l] = l.bitmap.generationId
+    }
+
+    private fun layerRowKey(l: PaintView.Layer, i: Int) = listOf<Any?>(
+        i, i == paintView.active, l.name, l.opacity, l.blend, l.visible, l.lockAlpha, l.clip,
+        l.group != null, l.mask != null, paintView.editMask && i == paintView.active,
+        l.adjust?.kind, paintView.paper, paintView.docW, paintView.docH,
+    )
+
+    private fun groupRowKey(g: PaintView.Group) = listOf<Any?>(
+        g.name, paintView.layers.count { it.group === g }, g.opacity, g.blend, g.visible, g.collapsed,
+        g.collapsed && paintView.layers.getOrNull(paintView.active)?.group === g,
+    )
 
     private fun refreshLayers() {
         if (!::layerPanel.isInitialized || !layersOpen || paintView.docW == 0 || draggingRow) return
         // A new list (first opening, or the UI was built again) or a closed panel opening: fill without row transitions.
         val transition = layerList.layoutTransition
-        if (layerList.childCount == 0 || layerPanel.visibility != View.VISIBLE) {
+        val opening = layerPanel.visibility != View.VISIBLE
+        if (layerList.childCount == 0 || opening) {
             layerList.layoutTransition = null
         }
         if (layerList.childCount == 0) {
             layerRows.clear()
+            layerRowKeys.clear()
+            layerThumbs.clear()
+            layerThumbGen.clear()
             layerList.addView(LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding((10 * dp).toInt(), 0, 0, (4 * dp).toInt())
@@ -1873,14 +1907,46 @@ class MainActivity : Activity() {
             if (g != null && layers.getOrNull(i + 1)?.group !== g) keys += g
             if (g == null || !g.collapsed) keys += layers[i]
         }
-        layerRows.keys.filter { it !in keys }.forEach { layerList.removeView(layerRows.remove(it)) }
+        val keySet = keys.toSet()
+        layerRows.keys.filter { it !in keySet }.forEach { removed ->
+            layerList.removeView(layerRows.remove(removed))
+            layerRowKeys.remove(removed)
+            if (removed is PaintView.Layer) {
+                layerThumbs.remove(removed)
+                layerThumbGen.remove(removed)
+            }
+        }
+        var staleThumb = false
         val rows = keys.mapIndexed { k, key ->
-            layerRows.getOrPut(key) {
+            val row = layerRows.getOrPut(key) {
                 LinearLayout(this).also { layerList.addView(it, minOf(k + 1, layerList.childCount)) }
-            }.also { if (key is PaintView.Group) fillGroupRow(it, key) else fillLayerRow(it, layers.indexOf(key)) }
+            }
+            if (key is PaintView.Group) {
+                val rk = groupRowKey(key)
+                if (layerRowKeys[key] != rk) {
+                    layerRowKeys[key] = rk
+                    fillGroupRow(row, key)
+                }
+            } else {
+                val l = key as PaintView.Layer
+                val i = layers.indexOf(l)
+                val rk = layerRowKey(l, i)
+                if (layerRowKeys[l] != rk) {
+                    layerRowKeys[l] = rk
+                    fillLayerRow(row, i)
+                } else if (layerThumbGen[l] != l.bitmap.generationId) {
+                    if (opening) layerThumbs[l]?.let { drawLayerThumb(l, it.first, it.second) }
+                    else staleThumb = true
+                }
+            }
+            row
         }
         if ((1 until layerList.childCount).map { layerList.getChildAt(it) } != rows) rows.forEach { layerList.bringChildToFront(it) }
         layerList.layoutTransition = transition
+        if (staleThumb) {
+            layerPanel.removeCallbacks(refreshThumbs)
+            layerPanel.postDelayed(refreshThumbs, 120L)
+        }
     }
 
     // Holding a row lifts it, a group's with the rows of its layers; dragging moves it past the others, which make room.
@@ -2006,7 +2072,10 @@ class MainActivity : Activity() {
                         v.scaleX = 1f
                         v.scaleY = 1f
                     }
-                    for (v in block) v.tag = null // rowBase sets the background again
+                    for (v in block) {
+                        v.tag = null // rowBase sets the background again
+                        keyOf[v]?.let { layerRowKeys.remove(it) }
+                    }
                     draggingRow = false
                     if (dragged && keep) {
                         // The topmost layer further down; a group's row stands for its layers.
@@ -2133,12 +2202,16 @@ class MainActivity : Activity() {
             scaleX = 0.7f
             scaleY = 0.7f
         }, LinearLayout.LayoutParams((20 * dp).toInt(), (20 * dp).toInt()).apply { marginEnd = (4 * dp).toInt() })
-        row.addView(ImageView(this).apply {
-            setImageBitmap(Bitmap.createScaledBitmap(paintView.small(l.bitmap), tw, th, true))
+        val thumb = layerThumbs[l]?.second?.takeIf { it.width == tw && it.height == th }
+            ?: Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+        val thumbView = ImageView(this).apply {
             background = rounded(paintView.paper, 5f, BORDER)
             clipToOutline = true
             alpha = if (l.visible) 1f else 0.4f
-        }, LinearLayout.LayoutParams(tw, th))
+        }
+        drawLayerThumb(l, thumbView, thumb)
+        layerThumbs[l] = thumbView to thumb
+        row.addView(thumbView, LinearLayout.LayoutParams(tw, th))
         val details = listOfNotNull(
             "${(l.opacity * 100).roundToInt()} %",
             blendName(l.blend).takeIf { l.blend != BlendMode.SRC_OVER },
