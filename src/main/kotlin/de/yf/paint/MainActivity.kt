@@ -22,6 +22,7 @@ import android.graphics.BitmapFactory
 import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.ImageDecoder
 import android.graphics.LinearGradient
 import android.graphics.Matrix
@@ -33,8 +34,8 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
@@ -181,36 +182,42 @@ private val TIPPED: (Brush) -> Boolean = { !it.smooth && it.smudge == 0f }
 private const val STAMP_SPACING = 0.05f
 private fun withStamps(b: Brush) = if (b.smooth) b.copy(spacing = STAMP_SPACING) else b
 
+// Tabs of the brush editor, each with cards: title and sliders.
 private val BRUSH_PARAMS = listOf(
-    "Kopf" to listOf(
+    "Kopf" to listOf("Form" to listOf(
         Param("Härte", 0f, 1f, { it.hardness }, "Nur bei Form Rund", applies = { !it.smooth && (it.tip == Tip.ROUND || it.smudge > 0f) }) { b, v -> b.copy(hardness = v) },
         Param("Rundheit", 0.05f, 1f, { it.roundness }, applies = TIPPED) { b, v -> b.copy(roundness = v) },
+    ), "Ausrichtung" to listOf(
         Param("Winkel", 0f, 180f, { it.angle }, degrees = true, applies = TIPPED) { b, v -> b.copy(angle = v) },
         Param("Winkel-Zufall", 0f, 1f, { it.angleJitter }, applies = TIPPED) { b, v -> b.copy(angleJitter = v) },
-    ),
-    "Strich" to listOf(
+    )),
+    "Strich" to listOf("Linie" to listOf(
         Param("Glättung", 0f, 1f, { it.smoothing }, "Gleicht Zittern und Wackler aus") { b, v -> b.copy(smoothing = v) },
         Param("Dünner Anfang", 0f, 1f, { it.taperIn }, "Der Strich beginnt spitz und wird bis zur eingestellten Größe dicker", applies = { it.smudge == 0f }) { b, v -> b.copy(taperIn = v) },
         Param("Dünnes Ende", 0f, 1f, { it.taperOut }, "Der Strich läuft zum Stift hin spitz aus", applies = { it.smudge == 0f }) { b, v -> b.copy(taperOut = v) },
+    ), "Abdrücke" to listOf(
         Param("Abstand", 0f, 1f, { it.spacing }, "0 = glatte Linie ohne Kopf, am schnellsten") { b, v -> b.copy(spacing = v) },
         Param("Streuung", 0f, 2f, { it.scatter }, applies = STAMPED) { b, v -> b.copy(scatter = v) },
         Param("Größe-Zufall", 0f, 1f, { it.sizeJitter }, applies = STAMPED) { b, v -> b.copy(sizeJitter = v) },
-    ),
-    "Farbe" to listOf(
+    )),
+    "Farbe" to listOf("Auftrag" to listOf(
         Param("Deckkraft", 0.05f, 1f, { it.opacity }, "Des ganzen Strichs") { b, v -> b.copy(opacity = v) },
         Param("Fluss", 0.01f, 1f, { it.flow }, "Je Abdruck, baut sich auf", applies = TIPPED) { b, v -> b.copy(flow = v) },
         Param("Fluss-Zufall", 0f, 1f, { it.flowJitter }, applies = TIPPED) { b, v -> b.copy(flowJitter = v) },
+    ), "Wirkung" to listOf(
         Param("Körnung", 0f, 1f, { it.grain }, "Papierstruktur") { b, v -> b.copy(grain = v) },
         Param("Verwischen", 0f, 1f, { it.smudge }, "0 = malt Farbe") { b, v -> b.copy(smudge = v) },
-    ),
-    "Dynamik" to listOf(
-        // Dimmed while the brush ignores that input (the switches above them, Brush.usePressure …).
+    )),
+    // Dimmed while the brush ignores that input (the switch in the card's title, Brush.usePressure …).
+    "Dynamik" to listOf("Druck" to listOf(
         Param("Druck → Größe", 0f, 1f, { it.pressureSize }, applies = { it.usePressure }) { b, v -> b.copy(pressureSize = v) },
         Param("Mindestgröße", 0f, 1f, { it.minSize }, "Breite bei leichtestem Druck", applies = { it.usePressure && it.pressureSize > 0f }) { b, v -> b.copy(minSize = v) },
         Param("Druck → Fluss", 0f, 1f, { it.pressureFlow }, applies = { it.usePressure && TIPPED(it) }) { b, v -> b.copy(pressureFlow = v) },
+    ), "Neigung" to listOf(
         Param("Neigung → Größe", 0f, 3f, { it.tiltSize }, applies = { it.useTilt }) { b, v -> b.copy(tiltSize = v) },
+    ), "Tempo" to listOf(
         Param("Tempo → Größe", -1f, 1f, { it.velocitySize }, "Links dünner, rechts breiter", applies = { it.useSpeed }) { b, v -> b.copy(velocitySize = v) },
-    ),
+    )),
 )
 
 // One choice in a grid menu (gridMenu): an icon, or a small picture, above its name. selected = the current one
@@ -246,6 +253,35 @@ private fun SeekBar.onChange(f: (Int) -> Unit) = setOnSeekBarChangeListener(obje
     override fun onStartTrackingTouch(sb: SeekBar) {}
     override fun onStopTrackingTouch(sb: SeekBar) {}
 })
+
+// Track of a slider: a thick line, filled from `origin` (0..1, where the value is 0) to the thumb. It reaches `over` px
+// into the bar's padding, so it lines up with the text above and the thumb stays inside.
+private class SliderTrack(private val back: Int, private val fill: Int, private val origin: Float, private val height: Float, private val over: Float) : Drawable() {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onLevelChange(level: Int): Boolean {
+        invalidateSelf()
+        return true
+    }
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val top = b.exactCenterY() - height / 2
+        fun line(from: Float, to: Float, color: Int) {
+            paint.color = color
+            canvas.drawRoundRect(from, top, to, top + height, height / 2, height / 2, paint)
+        }
+        line(b.left - over, b.right + over, back)
+        val zero = if (origin <= 0f) b.left - over else b.left + b.width() * origin
+        val at = b.left + b.width() * level / 10000f
+        if (at != zero) line(minOf(zero, at), maxOf(zero, at), fill)
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(filter: ColorFilter?) {}
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity() = PixelFormat.TRANSLUCENT
+}
 
 // Size or opacity in the rail: a round button like the color chip that shows its value inside (level 0..1: size as
 // a dot that grows, opacity as a pie slice). Dragging up or down on it changes the value (onDrag: px moved down since
@@ -2556,18 +2592,20 @@ class MainActivity : Activity() {
     }
 
     // Editing a built-in brush saves a new own brush; editing an own brush overwrites it.
-    // A card: name and live preview on top, the settings in tabs below, buttons at the bottom. All tab pages are
-    // built at once and the hidden ones are only INVISIBLE, so the card keeps the height of the tallest page.
+    // A card: name and live preview, the settings in tabs, each tab a few boxes of sliders, buttons at the bottom. In a
+    // wide window name and preview (the brush in three sizes) stand left of the settings, else above them. All tab pages
+    // are built at once and the hidden ones are only INVISIBLE, so the card keeps the height of the tallest page.
     // Stamp settings (head, flow, scatter) do nothing on a smooth line, so changing one there switches it to stamps
     // (withStamps) and the change shows at once; those rows look normal. Only rows that do nothing either way
     // (Param.applies false even with stamps) are dimmed, not disabled.
     private fun brushEditor(original: Brush) {
         var edited = original
         val dialog = Dialog(this, R.style.YF_Dialog)
-        // On a phone as wide as the card leaves (window minus card margins and padding).
-        val pw = minOf((456 * dp).toInt(), resources.displayMetrics.widthPixels - (96 * dp).toInt())
-        val ph = (80 * dp).toInt()
-        val preview = ImageView(this)
+        val wide = resources.configuration.screenWidthDp >= 760
+        // Above the settings as wide as the card leaves (window minus card margins and padding).
+        val pw = if (wide) (264 * dp).toInt() else minOf((456 * dp).toInt(), resources.displayMetrics.widthPixels - (96 * dp).toInt())
+        val previews = (if (wide && resources.configuration.screenHeightDp >= 600) listOf(40, 80, 128) else listOf(80))
+            .map { ImageView(this) to (it * dp).toInt() }
         val rows = ArrayList<Pair<View, (Brush) -> Boolean>>()
         // Bring each slider to the brush, after a change elsewhere (the spacing after withStamps).
         val refreshers = ArrayList<() -> Unit>()
@@ -2575,7 +2613,7 @@ class MainActivity : Activity() {
         // Once shown it stays and only changes its text, so the card doesn't jump while a slider is being dragged.
         val smoothNote = uiText("", 12f, MUTED).apply { visibility = View.GONE }
         fun update() {
-            preview.setImageBitmap(brushPreview(edited, paintView.curves, pw, ph, TEXT))
+            for ((v, h) in previews) v.setImageBitmap(brushPreview(edited, paintView.curves, pw, h, TEXT))
             syncing = true
             for (r in refreshers) r()
             syncing = false
@@ -2606,11 +2644,34 @@ class MainActivity : Activity() {
             setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
         }
 
-        val tipRow = column().apply {
-            addView(uiText("Form", 14f, TEXT))
-            addView(segmented(Tip.entries.map { it.label }, edited.tip.ordinal) {
-                change(edited.copy(tip = Tip.entries[it]), TIPPED)
-            }, gap(8))
+        // The tips as small sample strokes.
+        val tipRow = LinearLayout(this).apply {
+            val tiles = Tip.entries.map { tip ->
+                column().apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    setPadding(0, (8 * dp).toInt(), 0, (6 * dp).toInt())
+                    foreground = highlight(10f)
+                    springy()
+                    contentDescription = "Form ${tip.label}"
+                    val sample = Brush("", tip = tip, spacing = if (tip == Tip.SPLATTER) 0.4f else 0.08f, followStroke = tip == Tip.BRISTLE, pressureSize = 0f)
+                    addView(ImageView(context).apply {
+                        setImageBitmap(brushPreview(sample, Curves(), (44 * dp).toInt(), (30 * dp).toInt(), TEXT))
+                    }, LinearLayout.LayoutParams((44 * dp).toInt(), (30 * dp).toInt()))
+                    addView(uiText(tip.label, 12f, TEXT).apply { setSingleLine() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = (4 * dp).toInt() })
+                }
+            }
+            fun mark() = tiles.forEachIndexed { i, v ->
+                v.isSelected = i == edited.tip.ordinal
+                v.background = rounded(SURFACE, 10f).apply { if (v.isSelected) setStroke((2 * dp).toInt(), ACCENT) }
+            }
+            tiles.forEachIndexed { i, v ->
+                v.setOnClickListener {
+                    change(edited.copy(tip = Tip.entries[i]), TIPPED)
+                    mark()
+                }
+                addView(v, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (i > 0) marginStart = (6 * dp).toInt() })
+            }
+            mark()
         }
         rows += tipRow to TIPPED
         val followRow = switchRow("Winkel folgt der Strichrichtung", edited.followStroke) {
@@ -2621,7 +2682,7 @@ class MainActivity : Activity() {
         // Name and value on one line, the hint below, then the slider. Steps of 1 % or 1°.
         fun sliderRow(p: Param) = column().apply {
             val scale = if (p.degrees) 1f else 100f
-            val value = uiText("", 13f, MUTED)
+            val value = uiText("", 13f, TEXT, medium = true)
             fun show() {
                 val v = p.get(edited)
                 value.text = if (p.degrees) "${v.roundToInt()}°" else "${(v * 100).roundToInt()} %"
@@ -2633,15 +2694,23 @@ class MainActivity : Activity() {
             })
             if (p.hint.isNotEmpty()) addView(uiText(p.hint, 12f, MUTED))
             val bar = SeekBar(this@MainActivity).apply {
+                val r = (10 * dp).toInt()
+                // Before max and progress: setting it resets the level it draws.
+                progressDrawable = SliderTrack((MUTED and 0xFFFFFF) or 0x4D000000, ACCENT, -p.min / (p.max - p.min), 6 * dp, r.toFloat())
+                thumb = rounded(ACCENT, 10f).apply {
+                    setSize(2 * r, 2 * r)
+                    setStroke((3 * dp).toInt(), RAISED) // a gap between thumb and track
+                }
+                thumbOffset = r
+                splitTrack = false
+                background = null
+                setPadding(r, 0, r, 0)
                 max = ((p.max - p.min) * scale).roundToInt()
                 progress = ((p.get(edited) - p.min) * scale).roundToInt()
-                progressTintList = ColorStateList.valueOf(ACCENT)
-                thumbTintList = ColorStateList.valueOf(ACCENT)
-                progressBackgroundTintList = ColorStateList.valueOf(BORDER)
                 contentDescription = p.label
                 onChange { if (!syncing) change(p.set(edited, p.min + it / scale), p.applies) }
             }
-            addView(bar, gap(4))
+            addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, (36 * dp).toInt()))
             refreshers += {
                 show()
                 bar.progress = ((p.get(edited) - p.min) * scale).roundToInt()
@@ -2649,62 +2718,41 @@ class MainActivity : Activity() {
             rows += this to p.applies
         }
 
-        // Which pen input the brush reacts to, on top of "Dynamik". Off = as if constant: full pressure, an upright
-        // pen, no speed; the amounts below stay for when it's on again.
-        val inputRows = listOf(
-            switchRow("Druck", edited.usePressure, "Aus: jeder Strich wie mit vollem Druck") {
-                edited = edited.copy(usePressure = it)
-                update()
-            },
-            switchRow("Neigung", edited.useTilt, "Aus: wie mit aufrecht gehaltenem Stift") {
-                edited = edited.copy(useTilt = it)
-                update()
-            },
-            switchRow("Tempo", edited.useSpeed, "Aus: schnelle und langsame Striche gleich") {
-                edited = edited.copy(useSpeed = it)
-                update()
-            },
-        )
+        // Which pen input the brush reacts to: a switch in the title of its box under "Dynamik". Off = as if constant:
+        // full pressure, an upright pen, no speed; the amounts below stay for when it's on again.
+        fun inputSwitch(label: String, on: Boolean, hint: String, set: (Boolean) -> Brush) = switchRow(label, on, hint) {
+            edited = set(it)
+            update()
+        }
+        fun title(card: String) = when (card) {
+            "Druck" -> inputSwitch(card, edited.usePressure, "Aus: jeder Strich wie mit vollem Druck") { edited.copy(usePressure = it) }
+            "Neigung" -> inputSwitch(card, edited.useTilt, "Aus: wie mit aufrecht gehaltenem Stift") { edited.copy(useTilt = it) }
+            "Tempo" -> inputSwitch(card, edited.useSpeed, "Aus: schnelle und langsame Striche gleich") { edited.copy(useSpeed = it) }
+            else -> uiText(card, 12f, MUTED, medium = true)
+        }
 
-        val pages = BRUSH_PARAMS.mapIndexed { i, (name, params) ->
+        val pages = BRUSH_PARAMS.mapIndexed { i, (_, cards) ->
             column().apply {
-                if (i == 0) {
-                    addView(smoothNote, gap(12))
-                    addView(tipRow, gap(12))
-                }
-                if (name == "Dynamik") for (row in inputRows) addView(row, gap(10))
-                for (p in params) addView(sliderRow(p), gap(14))
-                if (i == 0) addView(followRow, gap(10))
-                setPadding(0, 0, 0, (8 * dp).toInt())
+                if (i == 0) addView(smoothNote, gap(12))
+                for ((name, params) in cards) addView(column().apply {
+                    background = rounded(RAISED, 14f)
+                    setPadding((16 * dp).toInt(), (12 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
+                    addView(title(name))
+                    if (name == "Form") addView(tipRow, gap(8))
+                    for (p in params) addView(sliderRow(p), gap(10))
+                    if (name == "Ausrichtung") addView(followRow, gap(4))
+                }, gap(12))
             }
         }
         val scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             addView(FrameLayout(this@MainActivity).apply { pages.forEach { addView(it) } })
         }
-        val tabs = ArrayList<TextView>()
         fun showTab(n: Int) {
             pages.forEachIndexed { i, v -> v.visibility = if (i == n) View.VISIBLE else View.INVISIBLE }
-            tabs.forEachIndexed { i, t ->
-                t.setTextColor(if (i == n) TEXT else MUTED)
-                t.background = if (i != n) null else LayerDrawable(arrayOf(rounded(ACCENT, 1f))).apply {
-                    setLayerGravity(0, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
-                    setLayerHeight(0, (2 * dp).toInt())
-                }
-            }
             scroll.scrollTo(0, 0)
         }
-        val tabBar = LinearLayout(this).apply {
-            BRUSH_PARAMS.forEachIndexed { i, (name, _) ->
-                addView(uiText(name, 14f, MUTED, medium = true).apply {
-                    gravity = Gravity.CENTER
-                    setPadding((14 * dp).toInt(), 0, (14 * dp).toInt(), 0)
-                    foreground = highlight(8f)
-                    setOnClickListener { showTab(i) }
-                    tabs += this
-                }, LinearLayout.LayoutParams(WRAP_CONTENT, (40 * dp).toInt()))
-            }
-        }
+        val tabBar = segmented(BRUSH_PARAMS.map { it.first }, 0) { showTab(it) }
 
         fun save() {
             val name = uniqueBrushName(nameIn.text.toString().trim().ifEmpty { "Eigener Pinsel" }, original.takeIf { it.custom })
@@ -2726,27 +2774,38 @@ class MainActivity : Activity() {
         val card = column().apply {
             val p = (20 * dp).toInt()
             setPadding(p, p, p, (16 * dp).toInt())
-            addView(LinearLayout(this@MainActivity).apply {
-                gravity = Gravity.CENTER_VERTICAL
+            val look = column().apply {
+                addView(uiText(if (original.custom) "Pinsel bearbeiten" else "Neuer Pinsel", 18f, TEXT, medium = true))
+                addView(uiText(
+                    if (original.custom) "Bisherige Striche behalten ihre Einstellungen."
+                    else "Aus der Vorlage „${original.name}“, die bleibt unverändert.",
+                    12f, MUTED,
+                ), gap(2))
+                addView(nameIn, LinearLayout.LayoutParams(MATCH_PARENT, (44 * dp).toInt()).apply { topMargin = (14 * dp).toInt() })
                 addView(column().apply {
-                    addView(uiText(if (original.custom) "Pinsel bearbeiten" else "Neuer Pinsel", 18f, TEXT, medium = true))
-                    addView(uiText(
-                        if (original.custom) "Bisherige Striche behalten ihre Einstellungen."
-                        else "Aus der Vorlage „${original.name}“, die bleibt unverändert.",
-                        12f, MUTED,
-                    ), gap(2))
-                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                addView(nameIn, LinearLayout.LayoutParams((200 * dp).toInt(), (44 * dp).toInt()).apply { marginStart = (12 * dp).toInt() })
-            })
-            addView(FrameLayout(this@MainActivity).apply {
-                background = rounded(RAISED, 12f)
-                setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt())
-                addView(preview, FrameLayout.LayoutParams(pw, ph, Gravity.CENTER))
-            }, gap(16))
-            addView(tabBar, gap(12))
-            addView(View(this@MainActivity).apply { setBackgroundColor(BORDER) }, LinearLayout.LayoutParams(MATCH_PARENT, dp.toInt().coerceAtLeast(1)))
-            // Shrinks and scrolls when the window is too low for the tallest page.
-            addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+                    gravity = Gravity.CENTER
+                    background = rounded(RAISED, 14f)
+                    setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt())
+                    previews.forEachIndexed { i, (v, h) ->
+                        addView(v, LinearLayout.LayoutParams(pw, h).apply { if (i > 0) topMargin = (36 * dp).toInt() })
+                    }
+                }, if (wide) LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = (12 * dp).toInt() } else gap(12))
+            }
+            // The pages shrink and scroll when the window is too low for the tallest one.
+            val settings = column().apply {
+                addView(tabBar)
+                addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            }
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                if (wide) {
+                    addView(look, LinearLayout.LayoutParams((288 * dp).toInt(), MATCH_PARENT))
+                    addView(settings, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { marginStart = (20 * dp).toInt() })
+                } else {
+                    addView(look)
+                    addView(settings, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = (12 * dp).toInt() })
+                }
+            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(LinearLayout(this@MainActivity).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 if (original.custom) addView(pill("Löschen", R.drawable.ic_trash, primary = false) { dialog.dismiss(); delete() }.apply {
@@ -2761,7 +2820,7 @@ class MainActivity : Activity() {
         }
         showTab(0)
         update()
-        showCard(dialog, card, 560)
+        showCard(dialog, card, if (wide) 860 else 560)
     }
 
     // App settings: what fingers and the pen's side button do, pen calibration, light or dark. Every change applies
