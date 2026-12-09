@@ -26,7 +26,7 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Kopieren, Ausschneiden, Einfügen:** Einfügen legt eine neue Ebene an derselben Stelle an.
 - **Anpassungen:** Helligkeit/Kontrast, Farbton/Sättigung, Tonwerte, Kurven, Invertieren, Graustufen, Sepia, Posterisieren, jeweils mit Vorschau und innerhalb der Auswahl
 - **Filter:** Weichzeichnen, Schärfen, Bewegungsunschärfe, Rauschen, Pixel
-- **Einstellungsebenen:** Helligkeit/Kontrast, Farbton/Sättigung, Invertieren, Graustufen, Sepia als eigene Ebene, die alles darunter verändert und sich später bearbeiten lässt
+- **Einstellungsebenen:** Helligkeit/Kontrast, Farbton/Sättigung, Tonwerte, Kurven, Invertieren, Graustufen, Sepia, Posterisieren als eigene Ebene, die alles darunter verändert und sich später bearbeiten lässt
 - **Ebenenmasken:** neu oder aus der Auswahl; Malen zeigt, Radierer verbirgt; anwenden oder löschen
 - **Verflüssigen:** Schieben, Aufblähen, Zusammenziehen, Wirbeln
 - **Leinwand:** auf die Auswahl zuschneiden, Größe ändern (mit oder ohne Seitenverhältnis)
@@ -172,7 +172,7 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Zuschneiden und Größe ändern beginnen einen neuen Undo-Verlauf.
 - Jede Version ist eine volle Kopie des Bildes (meist einige 100 KB bis wenige MB). Viele benannte Versionen großer Bilder brauchen entsprechend Platz.
 - Der Verlauf-Schieberegler rechnet jeden Schritt sofort; mit vielen Filtern im Verlauf kann er ruckeln.
-- Einstellungsebenen ignorieren Deckkraft und Mischmodus. Tonwerte, Kurven und Filter gibt es nicht als Einstellungsebene, nur direkt auf einer Ebene.
+- Einstellungsebenen ignorieren Deckkraft und Mischmodus. Filter (Weichzeichnen, Schärfen usw.) gibt es nicht als Einstellungsebene, nur direkt auf einer Ebene. Tonwerte, Kurven und Posterisieren als Einstellungsebene rechnet vor Android 13 der Prozessor: Malen unter so einer Ebene kann dort ruckeln.
 - Symmetrie, gefüllte Formen, Verläufe und Füllen laufen ohne den Front-Buffer.
 - Füllen und Zauberstab rechnen im Hintergrund, auf großen Leinwänden dauert das spürbar (Hinweis „Wird berechnet…“, bei 3840 × 2160 etwa eine halbe Sekunde). Bis das Ergebnis da ist, nehmen sie keinen weiteren Tipp an.
 - Jede Füllung behält ihre Maske für Undo im Speicher (ein Byte pro Pixel der gefüllten Fläche).

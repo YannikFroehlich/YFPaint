@@ -6,6 +6,7 @@ import android.animation.ValueAnimator
 import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
@@ -20,6 +21,7 @@ import android.graphics.PorterDuffColorFilter
 import android.graphics.Rect
 import android.graphics.RenderEffect
 import android.graphics.RenderNode
+import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.RectF
 import android.os.Build
@@ -49,6 +51,21 @@ private const val MIN_ZOOM = 0.1f
 private const val MAX_ZOOM = 16f
 // Longest side of the small layer copies for previews; the timelapse frames (FRAME_SIDE) are this big.
 private const val SMALL_SIDE = 1280
+
+// Table adjustment on the GPU: each color (unpremultiplied, like Filters.applyTable) looked up in a 256 × 1 table.
+private const val LUT_SHADER = """
+uniform shader content;
+uniform shader lut;
+half4 main(float2 xy) {
+    half4 c = content.eval(xy);
+    if (c.a == 0.0) return c;
+    float3 u = clamp(float3(c.rgb) / float(c.a), 0.0, 1.0);
+    half r = lut.eval(float2(floor(u.r * 255.0 + 0.5) + 0.5, 0.5)).r;
+    half g = lut.eval(float2(floor(u.g * 255.0 + 0.5) + 0.5, 0.5)).r;
+    half b = lut.eval(float2(floor(u.b * 255.0 + 0.5) + 0.5, 0.5)).r;
+    return half4(half3(r, g, b) * c.a, c.a);
+}
+"""
 // Layer flash (flashLayer): how long, the glow's color, width (screen px) and strength, and how far the rest of the
 // picture fades back meanwhile.
 private const val FLASH_MS = 1000L
@@ -2394,10 +2411,14 @@ class PaintView(context: Context) : View(context) {
     private fun composite(canvas: Canvas, live: Boolean, withPaper: Boolean = true) = drawLayers(canvas, layers, live, null, withPaper)
 
     // The layers of one level: the whole list (g = null, on the paper) or the layers of group g.
-    private fun drawLayers(canvas: Canvas, list: List<Layer>, live: Boolean, g: Group?, withPaper: Boolean = true) {
+    private fun drawLayers(target: Canvas, list: List<Layer>, live: Boolean, g: Group?, withPaper: Boolean = true) {
+        // Where drawing goes now: an open adjustment may draw what lies below it somewhere else first.
+        var canvas = target
+        val closes = ArrayList<() -> Canvas>()
         for (a in list.filter { it.group === g && it.adjust != null && it.visible }.asReversed()) {
-            val adj = a.adjust!!
-            canvas.saveLayer(docRect, Paint().apply { colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params)) })
+            val (inner, close) = openAdjust(canvas, a.adjust!!)
+            closes += close
+            canvas = inner
         }
         if (g == null && withPaper) canvas.drawColor(paper)
         val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: shapeStroke?.takeIf { shapeDrag == -1 } ?: preview
@@ -2418,7 +2439,7 @@ class PaintView(context: Context) : View(context) {
                 continue
             }
             if (l.adjust != null) {
-                if (l.visible) canvas.restore()
+                if (l.visible) canvas = closes.removeAt(closes.lastIndex)()
                 continue
             }
             if (!l.clip) base = l
@@ -2466,6 +2487,56 @@ class PaintView(context: Context) : View(context) {
             }
             canvas.restore()
         }
+    }
+
+    // An adjustment layer's effect on what lies below it: opened before that is drawn, closed (the returned function,
+    // which gives back the parent canvas) where the adjustment layer sits. Matrix kinds: a saveLayer with the color
+    // filter. Table kinds (levels, curves, posterize) have no color filter: on screen from Android 13 the content goes
+    // into a RenderNode whose runtime shader looks the colors up (lutEffect); elsewhere (export, previews, color pick,
+    // older Android) the part of the picture the canvas can show is drawn into a bitmap, the table applied on the CPU
+    // and the result drawn back. Both use the same table, so they differ at most by rounding.
+    private fun openAdjust(parent: Canvas, adj: Adjust): Pair<Canvas, () -> Canvas> {
+        val table = Filters.table(adj.kind, adj.params)
+        if (table == null) {
+            parent.saveLayer(docRect, Paint().apply { colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params)) })
+            return parent to { parent.restore(); parent }
+        }
+        if (parent.isHardwareAccelerated && Build.VERSION.SDK_INT >= 33) {
+            val node = RenderNode("adjust").apply { setPosition(0, 0, docW, docH) }
+            return node.beginRecording(docW, docH) to {
+                node.endRecording()
+                node.setRenderEffect(lutEffect(adj, table))
+                parent.drawRenderNode(node)
+                parent
+            }
+        }
+        val r = Rect()
+        if (!parent.getClipBounds(r) || !r.intersect(0, 0, docW, docH)) r.setEmpty()
+        // A preview draws the small copies, so the bitmap can be as small (an export or pick: full size).
+        val k = if (smallFrame) minOf(1f, SMALL_SIDE.toFloat() / maxOf(docW, docH)) else 1f
+        val b = Bitmap.createBitmap(maxOf(1, ceil(r.width() * k).toInt()), maxOf(1, ceil(r.height() * k).toInt()), Bitmap.Config.ARGB_8888)
+        val wasHw = hwFrame
+        hwFrame = false // a software canvas can't draw the GPU copies
+        return Canvas(b).apply { scale(k, k); translate(-r.left.toFloat(), -r.top.toFloat()) } to {
+            hwFrame = wasHw
+            Filters.applyTable(b, table)
+            parent.drawBitmap(b, null, RectF(r), bitmapPaint)
+            parent
+        }
+    }
+
+    // One RenderEffect per adjustment (an Adjust never changes; editing one makes a new one), so the shader is
+    // compiled once, not every frame.
+    private val lutEffects = java.util.WeakHashMap<Adjust, RenderEffect>()
+
+    private fun lutEffect(adj: Adjust, table: IntArray): RenderEffect = lutEffects.getOrPut(adj) {
+        val lut = Bitmap.createBitmap(IntArray(256) { Color.rgb(table[it], table[it], table[it]) }, 256, 1, Bitmap.Config.ARGB_8888)
+        val shader = RuntimeShader(LUT_SHADER).apply {
+            setInputShader("lut", BitmapShader(lut, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+                filterMode = BitmapShader.FILTER_MODE_NEAREST
+            })
+        }
+        RenderEffect.createRuntimeShaderEffect(shader, "content")
     }
 
     // Layer flash: after a layer is picked in the panel, the rest of the picture fades back towards the paper while the
