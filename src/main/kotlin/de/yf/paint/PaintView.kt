@@ -275,6 +275,7 @@ class PaintView(context: Context) : View(context) {
     class Project(
         val w: Int, val h: Int, val layers: List<Layer>, val active: Int, val layerCount: Int,
         val paper: Int = Color.WHITE, val guide: Guide? = null, val ruler: Ruler? = null,
+        val grid: DrawingGrid? = null,
     )
 
     // History entries. Undo replays all ops of a layer, so every op must render the same way every time.
@@ -416,6 +417,14 @@ class PaintView(context: Context) : View(context) {
             if (v == null) endGuideEdit()
             invalidate()
         }
+    var grid: DrawingGrid? = null
+        set(v) {
+            field = v
+            invalidate()
+        }
+    // Called whenever pan/zoom/rotation changes so the floating Navigator preview updates its viewport box at 120 fps.
+    var onViewChange: () -> Unit = {}
+    val currentZoom: Float get() = docToScreen.mapRadius(1f)
     var snap = true
     // Straight edge over the picture (not part of it, saved with it like the guide): an endless band through (x, y)
     // in document coordinates at angle deg. Two fingers on it move and turn it; brush strokes and lines that start on
@@ -790,6 +799,25 @@ class PaintView(context: Context) : View(context) {
         animateView(Matrix(docToScreen).apply { postScale(-1f, 1f, c[0], c[1]) })
     }
 
+    // Document polygon currently visible on screen (the 4 screen corners mapped into document coordinates).
+    fun viewportInDoc(out: FloatArray = FloatArray(8)): FloatArray {
+        out[0] = 0f; out[1] = 0f
+        out[2] = width.toFloat(); out[3] = 0f
+        out[4] = width.toFloat(); out[5] = height.toFloat()
+        out[6] = 0f; out[7] = height.toFloat()
+        screenToDoc.mapPoints(out)
+        return out
+    }
+
+    // Pans the view so document point (dx, dy) sits at the center of the screen (used by Navigator tap/drag).
+    fun centerOnDoc(dx: Float, dy: Float) {
+        viewAnim?.cancel()
+        val p = floatArrayOf(dx, dy)
+        docToScreen.mapPoints(p)
+        docToScreen.postTranslate(width / 2f - p[0], height / 2f - p[1])
+        matrixChanged()
+    }
+
     // Moves the view to `to` with a spring, blending the parts of the two views (Pose).
     private fun animateView(to: Matrix) {
         viewAnim?.cancel()
@@ -865,6 +893,8 @@ class PaintView(context: Context) : View(context) {
         gpu.keys.retainAll(gpuUsed)
         gpuUsed.clear()
         val zoom = docToScreen.mapRadius(1f)
+        // Drawing / composition grid inside the canvas clip (1 batched drawLines call).
+        grid?.draw(canvas, perspPaint, docW, docH, zoom)
         // Selection: a blue tint over what is selected.
         (selPreview ?: selMask)?.takeIf { mode != Mode.TRANSFORM }?.let {
             canvas.saveLayer(docRect, null)
@@ -1281,7 +1311,10 @@ class PaintView(context: Context) : View(context) {
                             // rectangle or ellipse sits in a rectangle whose sides follow the guide.
                             val g = guide?.takeIf { snap && rulerLine == null }
                             val q = if (tool != Tool.LINE) g?.quad(startX, startY, pt[0], pt[1]) else null
-                            if (tool == Tool.LINE && g != null) snapAlong(g, startX, startY)
+                            if (tool == Tool.LINE) {
+                                if (g != null) snapAlong(g, startX, startY)
+                                else if (rulerLine == null && grid?.canSnap == true) snapOrtho(startX, startY)
+                            }
                             current?.points?.apply {
                                 clear()
                                 addAll(if (q != null) quadPoints(tool, q, 1f) else shapePoints(tool, startX, startY, pt[0], pt[1], 1f))
@@ -1945,7 +1978,8 @@ class PaintView(context: Context) : View(context) {
             }
         }
         val g = guide?.copy()?.also { m.mapPoints(it.pts) }
-        load(Project(w, h, out, active, layerCount, paper, g, ruler?.copy()?.also { it.map(m) }))
+        val gr = grid?.let { if (effectScale == 1f) it else it.scale(effectScale) }
+        load(Project(w, h, out, active, layerCount, paper, g, ruler?.copy()?.also { it.map(m) }, gr))
         onEdit()
     }
 
@@ -2480,7 +2514,7 @@ class PaintView(context: Context) : View(context) {
             }
         }
         if (forSave) savedPngs.keys.retainAll(layers.flatMap { l -> listOfNotNull(l.bitmap, l.mask?.bitmap) }.toSet())
-        return Project(docW, docH, copies, active, layerCount, paper, guide?.copy(), ruler?.copy())
+        return Project(docW, docH, copies, active, layerCount, paper, guide?.copy(), ruler?.copy(), grid)
     }
 
     // Starts over with one empty layer.
@@ -2521,6 +2555,7 @@ class PaintView(context: Context) : View(context) {
         layerCount = p.layerCount
         paper = p.paper
         guide = p.guide
+        grid = p.grid
         active = p.active
         editMask = false
         ruler = p.ruler
@@ -3585,6 +3620,7 @@ class PaintView(context: Context) : View(context) {
     private fun matrixChanged() {
         docToScreen.invert(screenToDoc)
         invalidate()
+        onViewChange()
     }
 
     private fun toDoc(x: Float, y: Float) {
@@ -3619,6 +3655,18 @@ class PaintView(context: Context) : View(context) {
                 pt[0] = startX + d.x * t
                 pt[1] = startY + d.y * t
             }
+        } else if (rulerLine == null && grid?.canSnap == true && current?.points?.isNotEmpty() == true) {
+            val dx = pt[0] - startX
+            val dy = pt[1] - startY
+            if (snapDir == null) {
+                if (hypot(dx, dy) * docToScreen.mapRadius(1f) < SNAP_DECIDE_PX) return
+                snapDir = if (kotlin.math.abs(dx) >= kotlin.math.abs(dy)) PointF(1f, 0f) else PointF(0f, 1f)
+            }
+            snapDir?.let { d ->
+                val t = dx * d.x + dy * d.y
+                pt[0] = startX + d.x * t
+                pt[1] = startY + d.y * t
+            }
         }
         smoothP += (p - smoothP) * PRESSURE_SMOOTHING
         val s = current ?: return
@@ -3636,10 +3684,16 @@ class PaintView(context: Context) : View(context) {
         pt[1] = y0 + d.y * t
     }
 
+    // Moves pt onto the horizontal or vertical axis through (x0, y0) closest to pt (square grid snapping).
+    private fun snapOrtho(x0: Float, y0: Float) {
+        if (kotlin.math.abs(pt[0] - x0) >= kotlin.math.abs(pt[1] - y0)) pt[1] = y0 else pt[0] = x0
+    }
+
     // Polygon corner at pt; with snapping on a guide, the edge from the corner before follows the guide.
     private fun polyCorner(pts: List<Point>): Point {
         val g = guide?.takeIf { snap }
         if (g != null && pts.size >= 2) pts[pts.size - 2].let { snapAlong(g, it.x, it.y) }
+        else if (grid?.canSnap == true && pts.size >= 2) pts[pts.size - 2].let { snapOrtho(it.x, it.y) }
         return Point(pt[0], pt[1], 1f)
     }
 

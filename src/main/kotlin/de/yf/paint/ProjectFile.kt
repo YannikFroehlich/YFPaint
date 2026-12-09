@@ -86,6 +86,14 @@ fun writeProject(out: OutputStream, p: PaintView.Project, encoded: (PaintView.La
             }))
         p.guide?.let { g -> json.put("guide", JSONObject().put("type", g.type.name).put("points", JSONArray(g.pts.map { it.toDouble() }))) }
         p.ruler?.let { r -> json.put("ruler", JSONObject().put("x", r.x.toDouble()).put("y", r.y.toDouble()).put("deg", r.deg.toDouble())) }
+        p.grid?.let { gr ->
+            json.put("grid", JSONObject()
+                .put("type", gr.type.name)
+                .put("spacing", gr.spacing.toDouble())
+                .put("opacity", gr.opacity.toDouble())
+                .put("color", gr.color)
+                .put("snap", gr.snap))
+        }
         zip.putNextEntry(ZipEntry("project.json"))
         zip.write(json.toString().toByteArray())
         zip.closeEntry()
@@ -223,5 +231,16 @@ fun readProject(input: InputStream): PaintView.Project {
     val ruler = json.optJSONObject("ruler")?.let { r ->
         runCatching { PaintView.Ruler(coord(r.getDouble("x")), coord(r.getDouble("y")), (r.getDouble("deg") % 360).toFloat().takeIf { it.isFinite() } ?: 0f) }.getOrNull()
     }
-    return PaintView.Project(w, h, layers, json.getInt("active").coerceIn(layers.indices), json.getInt("layerCount"), paper, guide, ruler)
+    val grid = json.optJSONObject("grid")?.let { gr ->
+        runCatching {
+            DrawingGrid(
+                type = GridType.valueOf(gr.getString("type")),
+                spacing = gr.optDouble("spacing", 80.0).toFloat().coerceIn(DrawingGrid.MIN_SPACING, DrawingGrid.MAX_SPACING),
+                opacity = gr.optDouble("opacity", 0.35).toFloat().coerceIn(0.05f, 1f),
+                color = gr.optInt("color", 0xFF3D7BFF.toInt()) or 0xFF000000.toInt(),
+                snap = gr.optBoolean("snap", false),
+            )
+        }.getOrNull()
+    }
+    return PaintView.Project(w, h, layers, json.getInt("active").coerceIn(layers.indices), json.getInt("layerCount"), paper, guide, ruler, grid)
 }

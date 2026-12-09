@@ -120,7 +120,7 @@ class Guide(val type: GuideType, val pts: FloatArray) {
         canvas.drawLine(pts[0] - dx / l * len, pts[1] - dy / l * len, pts[0] + dx / l * len, pts[1] + dy / l * len, paint)
     }
 
-    companion object {
+        companion object {
         fun default(type: GuideType, w: Int, h: Int): Guide {
             val y = h * 0.45f
             return Guide(type, when (type) {
@@ -130,6 +130,97 @@ class Guide(val type: GuideType, val pts: FloatArray) {
                 GuideType.ISO -> floatArrayOf(w / 2f, h / 2f)
             })
         }
+    }
+}
+
+enum class GridType(val label: String) {
+    SQUARE("Quadratraster"),
+    THIRDS("Drittelregel"),
+    GOLDEN("Goldener Schnitt"),
+    DIAGONAL("Diagonalen"),
+}
+
+// Drawing / composition grid overlay on the canvas. Pure line-segment geometry so it renders in one batched
+// Canvas.drawLines() call (< 0.1 ms) and is unit-testable on the JVM.
+data class DrawingGrid(
+    val type: GridType = GridType.SQUARE,
+    val spacing: Float = 80f,     // 16..512 px (SQUARE only)
+    val opacity: Float = 0.35f,   // 0.05..1f
+    val color: Int = 0xFF3D7BFF.toInt(),
+    val snap: Boolean = false,    // horizontal/vertical snapping (SQUARE only)
+) {
+    val canSnap: Boolean get() = type == GridType.SQUARE && snap
+
+    fun scale(k: Float): DrawingGrid = copy(spacing = (spacing * k).coerceIn(MIN_SPACING, MAX_SPACING))
+
+    // Computes batched line segments [x0, y0, x1, y1, ...] in document coordinates.
+    // Doubles visual spacing when zoomed far out so dense square grids stay crisp and fast.
+    fun lineSegments(w: Int, h: Int, zoom: Float = 1f): FloatArray {
+        val fw = w.toFloat()
+        val fh = h.toFloat()
+        return when (type) {
+            GridType.SQUARE -> {
+                var step = spacing.coerceIn(MIN_SPACING, MAX_SPACING)
+                val z = zoom.coerceAtLeast(0.05f)
+                while (step * z < 10f && step < maxOf(fw, fh)) step *= 2f
+                val nx = (fw / step).toInt()
+                val ny = (fh / step).toInt()
+                val out = FloatArray((nx + ny) * 4)
+                var k = 0
+                for (i in 1..nx) {
+                    val x = i * step
+                    if (x < fw) {
+                        out[k++] = x; out[k++] = 0f; out[k++] = x; out[k++] = fh
+                    }
+                }
+                for (j in 1..ny) {
+                    val y = j * step
+                    if (y < fh) {
+                        out[k++] = 0f; out[k++] = y; out[k++] = fw; out[k++] = y
+                    }
+                }
+                if (k == out.size) out else out.copyOf(k)
+            }
+            GridType.THIRDS -> floatArrayOf(
+                fw / 3f, 0f, fw / 3f, fh,
+                fw * 2f / 3f, 0f, fw * 2f / 3f, fh,
+                0f, fh / 3f, fw, fh / 3f,
+                0f, fh * 2f / 3f, fw, fh * 2f / 3f,
+            )
+            GridType.GOLDEN -> {
+                val a = 0.381966f
+                val b = 1f - a
+                floatArrayOf(
+                    fw * a, 0f, fw * a, fh,
+                    fw * b, 0f, fw * b, fh,
+                    0f, fh * a, fw, fh * a,
+                    0f, fh * b, fw, fh * b,
+                )
+            }
+            GridType.DIAGONAL -> floatArrayOf(
+                0f, 0f, fw, fh,
+                fw, 0f, 0f, fh,
+                fw / 2f, 0f, fw / 2f, fh,
+                0f, fh / 2f, fw, fh / 2f,
+            )
+        }
+    }
+
+    fun draw(canvas: Canvas, paint: Paint, w: Int, h: Int, zoom: Float) {
+        val prevColor = paint.color
+        val prevWidth = paint.strokeWidth
+        val a = (opacity.coerceIn(0.05f, 1f) * 255f).toInt()
+        paint.color = (a shl 24) or (color and 0x00FFFFFF)
+        paint.strokeWidth = 1f / zoom
+        val segs = lineSegments(w, h, zoom)
+        if (segs.isNotEmpty()) canvas.drawLines(segs, paint)
+        paint.color = prevColor
+        paint.strokeWidth = prevWidth
+    }
+
+    companion object {
+        const val MIN_SPACING = 16f
+        const val MAX_SPACING = 512f
     }
 }
 

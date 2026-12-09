@@ -256,6 +256,97 @@ private fun SeekBar.onChange(f: (Int) -> Unit) = setOnSeekBarChangeListener(obje
     override fun onStopTrackingTouch(sb: SeekBar) {}
 })
 
+// Floating Navigator preview canvas: draws the cached small bitmap of the whole picture plus the live viewport
+// polygon (from PaintView.viewportInDoc). Zero recompositing on pan/zoom/rotate (120 fps).
+private class NavigatorCanvas(
+    context: Context,
+    private val dp: Float,
+    private val accent: Int,
+) : View(context) {
+    var thumb: Bitmap? = null
+    var docW = 1
+    var docH = 1
+    var viewportProvider: ((FloatArray) -> Unit)? = null
+    var onPanToDoc: (Float, Float) -> Unit = { _, _ -> }
+    var onPinchWidth: (Float) -> Unit = {}
+    var onPinchEnd: () -> Unit = {}
+
+    private val vp = FloatArray(8)
+    private val path = android.graphics.Path()
+    private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xAA000000.toInt()
+        strokeWidth = 3.2f * dp
+    }
+    private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = accent
+        strokeWidth = 1.8f * dp
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = (accent and 0x00FFFFFF) or 0x1A000000
+    }
+    private val dst = RectF()
+    private var pinchSpan = 0f
+
+    private fun span(e: MotionEvent) = hypot(e.getRawX(0) - e.getRawX(1), e.getRawY(0) - e.getRawY(1))
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f || docW <= 0 || docH <= 0) return
+        dst.set(0f, 0f, w, h)
+        thumb?.let { canvas.drawBitmap(it, null, dst, bmpPaint) }
+        val prov = viewportProvider ?: return
+        prov(vp)
+        val sx = w / docW
+        val sy = h / docH
+        path.reset()
+        path.moveTo(vp[0] * sx, vp[1] * sy)
+        path.lineTo(vp[2] * sx, vp[3] * sy)
+        path.lineTo(vp[4] * sx, vp[5] * sy)
+        path.lineTo(vp[6] * sx, vp[7] * sy)
+        path.close()
+        canvas.drawPath(path, fillPaint)
+        canvas.drawPath(path, haloPaint)
+        canvas.drawPath(path, boxPaint)
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                pinchSpan = 0f
+                if (width > 0 && height > 0) {
+                    onPanToDoc((e.x / width).coerceIn(0f, 1f) * docW, (e.y / height).coerceIn(0f, 1f) * docH)
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> if (e.pointerCount == 2) {
+                pinchSpan = span(e)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (pinchSpan > 0f && e.pointerCount >= 2) {
+                    val s = span(e)
+                    if (s > 1f) {
+                        onPinchWidth(s / pinchSpan)
+                        pinchSpan = s
+                    }
+                } else if (pinchSpan == 0f && width > 0 && height > 0) {
+                    onPanToDoc((e.x / width).coerceIn(0f, 1f) * docW, (e.y / height).coerceIn(0f, 1f) * docH)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (pinchSpan > 0f) {
+                    pinchSpan = 0f
+                    onPinchEnd()
+                }
+            }
+        }
+        return true
+    }
+}
+
 // Interactive multi-stop gradient bar: renders checkerboard + live LinearGradient with draggable circular handles.
 // Tap empty space to insert a stop (interpolated color), drag a handle to move it, tap the selected handle to pick color.
 private class GradientBar(
@@ -997,6 +1088,13 @@ class MainActivity : Activity() {
     private lateinit var refView: ImageView
     private var refBitmap: Bitmap? = null
     private val refFile by lazy { File(filesDir, "reference.png") }
+    // Floating Navigator preview card: shows the whole picture + live viewport polygon, tap/drag to pan, pinch to resize.
+    private var navigatorOpen = false
+    private var navigatorCard: LinearLayout? = null
+    private var navigatorCanvas: NavigatorCanvas? = null
+    private var navigatorZoomLabel: TextView? = null
+    private var navigatorThumb: Bitmap? = null
+    private val refreshNavThumb = Runnable { updateNavigatorThumb() }
     // Camera photo target while the camera app is open.
     // ponytail: lost if Android kills the app while the camera is open; keep it in onSaveInstanceState if that happens.
     private var pendingPhoto: Uri? = null
@@ -1093,6 +1191,7 @@ class MainActivity : Activity() {
             }
         }
         paintView.onText = { x, y -> textDialog(x, y) }
+        navigatorOpen = prefs.getBoolean("navigatorOpen", false)
         wet = WetLayer(this)
         paintView.wet = wet
         refView = referenceView()
@@ -1435,7 +1534,7 @@ class MainActivity : Activity() {
             guideButton.contentDescription = if (pv.mode == PaintView.Mode.GUIDE) "Hilfslinien: Fertig" else pv.guide?.type?.label ?: "Hilfslinien und Referenzbild"
             val guideState = when {
                 pv.mode == PaintView.Mode.GUIDE -> 2
-                pv.guide != null || pv.ruler != null || refBitmap != null -> 1
+                pv.guide != null || pv.ruler != null || pv.grid != null || refBitmap != null || navigatorOpen -> 1
                 else -> 0
             }
             // One accent slides between the drawing tools (toolPill); a second one at the same time (guides being
@@ -1461,7 +1560,11 @@ class MainActivity : Activity() {
             setActive(layerButton, if (layersOpen) 1 else 0)
             refreshLayers()
         }
-        paintView.onChange = { refresh() }
+        paintView.onChange = {
+            refresh()
+            scheduleNavigatorThumb()
+        }
+        paintView.onViewChange = { updateNavigatorViewport() }
         // Three-finger drag: up = bigger, down = smaller (double or half every 150 dp); right = more opaque, left = less
         // (100 % over 400 dp). Measured from the values when the gesture started.
         var adjustFrom: Pair<Float, Float>? = null
@@ -1489,6 +1592,7 @@ class MainActivity : Activity() {
             paintView.postDelayed(autosaveSoon, AUTOSAVE_DELAY_MS)
             paintView.removeCallbacks(captureFrame)
             paintView.postDelayed(captureFrame, FRAME_DELAY_MS)
+            scheduleNavigatorThumb()
             refresh()
         }
 
@@ -1829,6 +1933,7 @@ class MainActivity : Activity() {
             if (animate) paintView.post { paintView.fit(animate = true) }
         }
         paintView.fitInsets.set(normalLeft, belowTop, margin, aboveBottom)
+        val nav = buildNavigatorCard()
         // A rebuild first takes the kept views out of the old layout.
         for (v in listOf(paintView, wet.view, refView)) (v.parent as? ViewGroup)?.removeView(v)
         setContentView(FrameLayout(this).apply {
@@ -1840,6 +1945,7 @@ class MainActivity : Activity() {
             // that far off the pen. In the frame its position is always 0,0.
             addView(FrameLayout(this@MainActivity).apply { addView(wet.view) })
             addView(refView, refView.layoutParams ?: FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START))
+            addView(nav, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
             // Under the toolbars, so a big brush doesn't cover them.
             addView(brushPreview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(rail, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL).apply {
@@ -4637,10 +4743,11 @@ class MainActivity : Activity() {
             .apply()
     }
 
-    // Perspective/isometric guides, snapping, reference picture.
+    // Perspective/isometric guides, drawing grid, snapping, Navigator preview, reference picture.
     private fun guideMenu(anchor: View) {
         val pv = paintView
         val g = pv.guide
+        val gr = pv.grid
         val guideIcons = mapOf(
             GuideType.ONE to R.drawable.ic_persp1, GuideType.TWO to R.drawable.ic_persp2,
             GuideType.THREE to R.drawable.ic_persp3, GuideType.ISO to R.drawable.ic_iso,
@@ -4659,8 +4766,19 @@ class MainActivity : Activity() {
                 Tile("Pinsel rastet ein", R.drawable.ic_magnet, selected = pv.snap) { pv.snap = !pv.snap },
                 Tile("Aus", R.drawable.ic_x) { pv.guide = null; pv.onEdit() },
             )).takeIf { g != null },
-            "Referenzbild" to listOfNotNull(
-                Tile("Öffnen", R.drawable.ic_image) {
+            "Zeichenraster" to GridType.entries.map { gt ->
+                Tile(gt.label.replace("Quadratraster", "Quadrat\u00ADraster"), R.drawable.ic_grid, selected = gr?.type == gt) {
+                    pv.grid = if (gr?.type == gt) null else (gr?.copy(type = gt) ?: DrawingGrid(type = gt))
+                    pv.onEdit()
+                }
+            } + listOfNotNull(
+                Tile("Raster-Optionen…", R.drawable.ic_sliders) { gridOptionsDialog() }.takeIf { gr != null },
+            ),
+            "Ansicht & Referenz" to listOfNotNull(
+                Tile("Navigator-Vorschau", R.drawable.ic_navigator, selected = navigatorOpen) {
+                    setNavigatorOpen(!navigatorOpen)
+                },
+                Tile("Referenzbild öffnen", R.drawable.ic_image) {
                     startActivityForResult(
                         Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
                         REQ_REFERENCE,
@@ -4668,13 +4786,231 @@ class MainActivity : Activity() {
                 },
                 // The reference picture itself, as the picture of the tile that closes it.
                 refBitmap?.let { b ->
-                    Tile("Schließen", picture = b) {
+                    Tile("Referenz schließen", picture = b) {
                         showReference(null)
                         refFile.delete()
                     }
                 },
             ),
         ))
+    }
+
+    // Settings dialog for the active drawing grid with live canvas preview.
+    private fun gridOptionsDialog() {
+        val pv = paintView
+        val start = pv.grid ?: DrawingGrid()
+        var cur = start
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        if (cur.type == GridType.SQUARE) {
+            val spVal = uiText("${cur.spacing.roundToInt()}${Typography.nbsp}px", 13f, TEXT, medium = true).apply {
+                gravity = Gravity.END
+                fontFeatureSettings = "tnum"
+            }
+            box.addView(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(uiText("Abstand", 14f, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(spVal, LinearLayout.LayoutParams((64 * dp).toInt(), WRAP_CONTENT))
+            })
+            box.addView(modernSlider(
+                min = DrawingGrid.MIN_SPACING.toInt(),
+                max = DrawingGrid.MAX_SPACING.toInt(),
+                progress = cur.spacing.roundToInt(),
+                label = "Raster-Abstand",
+            ) { v ->
+                spVal.text = "$v${Typography.nbsp}px"
+                cur = cur.copy(spacing = v.toFloat())
+                pv.grid = cur
+            })
+        }
+
+        val opVal = uiText("${(cur.opacity * 100).roundToInt()}${Typography.nbsp}%", 13f, TEXT, medium = true).apply {
+            gravity = Gravity.END
+            fontFeatureSettings = "tnum"
+        }
+        box.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (8 * dp).toInt(), 0, 0)
+            addView(uiText("Deckkraft", 14f, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(opVal, LinearLayout.LayoutParams((56 * dp).toInt(), WRAP_CONTENT))
+        })
+        box.addView(modernSlider(min = 5, max = 100, progress = (cur.opacity * 100).roundToInt(), label = "Raster-Deckkraft") { v ->
+            opVal.text = "$v${Typography.nbsp}%"
+            cur = cur.copy(opacity = v / 100f)
+            pv.grid = cur
+        })
+
+        val colorChip = View(this).apply {
+            background = rounded(cur.color, 8f, BORDER)
+            contentDescription = "Rasterfarbe"
+        }
+        box.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt())
+            addView(uiText("Farbe", 14f, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(colorChip, LinearLayout.LayoutParams((44 * dp).toInt(), (28 * dp).toInt()))
+            setOnClickListener {
+                pickColor(colorChip, cur.color) { picked ->
+                    cur = cur.copy(color = picked)
+                    colorChip.background = rounded(picked, 8f, BORDER)
+                    pv.grid = cur
+                }
+            }
+        })
+
+        if (cur.type == GridType.SQUARE) {
+            box.addView(switchRow("Einrasten (waagerecht / senkrecht)", cur.snap, "Pinsel und Linien folgen dem Quadratraster") { on ->
+                cur = cur.copy(snap = on)
+                pv.grid = cur
+            }.apply { setPadding(0, (4 * dp).toInt(), 0, 0) })
+        }
+
+        cardDialog(
+            title = "Raster · ${cur.type.label}",
+            body = box,
+            widthDp = 380,
+            dim = 0.14f,
+            scrollable = false,
+            onCancel = { pv.grid = start },
+        ) {
+            pv.grid = cur
+            pv.onEdit()
+            true
+        }
+    }
+
+    private fun setNavigatorOpen(open: Boolean) {
+        navigatorOpen = open
+        prefs.edit().putBoolean("navigatorOpen", open).apply()
+        navigatorCard?.visibility = if (open) View.VISIBLE else View.GONE
+        if (open) {
+            updateNavigatorThumb()
+            updateNavigatorViewport()
+        }
+        paintView.onChange()
+    }
+
+    private fun scheduleNavigatorThumb() {
+        if (!navigatorOpen || paintView.docW <= 0) return
+        paintView.removeCallbacks(refreshNavThumb)
+        paintView.postDelayed(refreshNavThumb, 180L)
+    }
+
+    private fun updateNavigatorThumb() {
+        if (!navigatorOpen || paintView.docW <= 0 || paintView.docH <= 0) return
+        val nc = navigatorCanvas ?: return
+        val next = runCatching { paintView.preview(320) }.getOrNull() ?: return
+        navigatorThumb?.recycle()
+        navigatorThumb = next
+        nc.thumb = next
+        nc.docW = paintView.docW
+        nc.docH = paintView.docH
+        sizeNavigatorPreview()
+        nc.invalidate()
+    }
+
+    private fun sizeNavigatorPreview() {
+        val nc = navigatorCanvas ?: return
+        val w = prefs.getInt("navW", (200 * dp).toInt()).coerceIn((130 * dp).toInt(), (360 * dp).toInt())
+        val h = if (paintView.docW > 0) (w * paintView.docH / paintView.docW).coerceIn((64 * dp).toInt(), (280 * dp).toInt()) else (130 * dp).toInt()
+        if (nc.layoutParams?.width != w || nc.layoutParams?.height != h) {
+            nc.layoutParams = LinearLayout.LayoutParams(w, h)
+        }
+    }
+
+    private fun updateNavigatorViewport() {
+        if (!navigatorOpen) return
+        navigatorZoomLabel?.text = "${(paintView.currentZoom * 100).roundToInt()}${Typography.nbsp}%"
+        navigatorCanvas?.invalidate()
+    }
+
+    // Floating Navigator preview card: header to drag/zoom-fit/close, preview below to inspect & pan/pinch-resize.
+    private fun buildNavigatorCard(): LinearLayout {
+        val dm = resources.displayMetrics
+        val defaultX = maxOf(16 * dp, dm.widthPixels - 236 * dp)
+        val defaultY = 76 * dp
+        val nc = NavigatorCanvas(this, dp, ACCENT).apply {
+            thumb = navigatorThumb
+            docW = paintView.docW.coerceAtLeast(1)
+            docH = paintView.docH.coerceAtLeast(1)
+            viewportProvider = { paintView.viewportInDoc(it) }
+            onPanToDoc = { dx, dy -> paintView.centerOnDoc(dx, dy) }
+            background = rounded(paintView.paper, 6f, BORDER)
+            clipToOutline = true
+        }
+        val zoomView = uiText("100${Typography.nbsp}%", 11f, ACCENT, medium = true).apply {
+            fontFeatureSettings = "tnum"
+            setPadding((6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt())
+            background = rounded(RAISED, 6f)
+            contentDescription = "Ansicht einpassen"
+            setOnClickListener { paintView.fit(animate = true) }
+        }
+        val closeBtn = ImageView(this).apply {
+            setImageResource(R.drawable.ic_x)
+            imageTintList = ColorStateList.valueOf(MUTED)
+            scaleType = ImageView.ScaleType.CENTER
+            scaleX = 0.72f
+            scaleY = 0.72f
+            contentDescription = "Navigator schließen"
+            setOnClickListener { setNavigatorOpen(false) }
+        }
+        val header = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((6 * dp).toInt(), (2 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt())
+            addView(uiText("Navigator", 11f, MUTED, medium = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(zoomView)
+            addView(closeBtn, LinearLayout.LayoutParams((26 * dp).toInt(), (26 * dp).toInt()).apply { marginStart = (2 * dp).toInt() })
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(SURFACE, 12f, BORDER)
+            elevation = 8 * dp
+            val p = (6 * dp).toInt()
+            setPadding(p, p, p, p)
+            visibility = if (navigatorOpen) View.VISIBLE else View.GONE
+            translationX = prefs.getFloat("navX", defaultX).coerceIn(0f, maxOf(0f, dm.widthPixels - 120 * dp))
+            translationY = prefs.getFloat("navY", defaultY).coerceIn(0f, maxOf(0f, dm.heightPixels - 120 * dp))
+            addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(nc, LinearLayout.LayoutParams(prefs.getInt("navW", (200 * dp).toInt()), (130 * dp).toInt()))
+        }
+        // Drag the header bar to reposition the Navigator card anywhere on screen.
+        var downX = 0f
+        var downY = 0f
+        var startTx = 0f
+        var startTy = 0f
+        header.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX; downY = e.rawY
+                    startTx = card.translationX; startTy = card.translationY
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    card.translationX = (startTx + e.rawX - downX).coerceIn(0f, maxOf(0f, dm.widthPixels - card.width.toFloat()))
+                    card.translationY = (startTy + e.rawY - downY).coerceIn(0f, maxOf(0f, dm.heightPixels - card.height.toFloat()))
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    prefs.edit().putFloat("navX", card.translationX).putFloat("navY", card.translationY).apply()
+                }
+            }
+            true
+        }
+        nc.onPinchWidth = { factor ->
+            val curW = nc.layoutParams?.width ?: (200 * dp).toInt()
+            val nextW = (curW * factor).toInt().coerceIn((130 * dp).toInt(), (360 * dp).toInt())
+            prefs.edit().putInt("navW", nextW).apply()
+            sizeNavigatorPreview()
+        }
+        nc.onPinchEnd = {
+            card.translationX = card.translationX.coerceIn(0f, maxOf(0f, dm.widthPixels - card.width.toFloat()))
+            card.translationY = card.translationY.coerceIn(0f, maxOf(0f, dm.heightPixels - card.height.toFloat()))
+            prefs.edit().putFloat("navX", card.translationX).putFloat("navY", card.translationY).apply()
+        }
+        navigatorCard = card
+        navigatorCanvas = nc
+        navigatorZoomLabel = zoomView
+        sizeNavigatorPreview()
+        if (navigatorOpen) paintView.post { updateNavigatorThumb(); updateNavigatorViewport() }
+        return card
     }
 
     private fun referenceView() = ImageView(this).apply {
