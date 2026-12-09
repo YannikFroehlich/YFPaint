@@ -37,6 +37,13 @@ fun writeProject(out: OutputStream, p: PaintView.Project, encoded: (PaintView.La
                 o.put("adjust", a.kind.name).put("adjustParams", JSONArray(a.params.map { it.toDouble() }))
             }
             l.group?.let { o.put("group", groups.indexOf(it)) }
+            l.text?.let { t ->
+                val m = FloatArray(9).also { t.matrix.getValues(it) }
+                o.put("text", JSONObject()
+                    .put("text", t.text).put("size", t.size.toDouble()).put("color", t.color).put("family", t.family)
+                    .put("bold", t.bold).put("pad", t.pad).put("w", t.w).put("h", t.h)
+                    .put("matrix", JSONArray(m.map { it.toDouble() })))
+            }
             layers.put(o)
             zip.putNextEntry(ZipEntry("layer$i.png"))
             zip.write(png(l))
@@ -81,16 +88,17 @@ fun readProject(input: InputStream): PaintView.Project {
     require(w in 1..MAX_SIDE && h in 1..MAX_SIDE) { "ungültige Bildgröße ${w}×$h" }
     val arr = json.getJSONArray("layers")
     require(arr.length() > 0) { "keine Ebenen" }
-    // A PNG of exactly the image size, as an editable layer with the loaded pixels as its base.
+    // A PNG of exactly the image size, as an editable layer that starts with the loaded pixels.
     fun layer(name: String, file: String): PaintView.Layer {
         val png = files[file] ?: error("$file fehlt")
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(png, 0, png.size, bounds)
         require(bounds.outWidth == w && bounds.outHeight == h) { "$file hat falsche Größe" }
-        val base = BitmapFactory.decodeByteArray(png, 0, png.size) ?: error("$file unlesbar")
-        // setHasAlpha: a PNG without alpha channel would otherwise turn erased pixels black.
-        val pixels = base.copy(Bitmap.Config.ARGB_8888, true).apply { setHasAlpha(true) }
-        return PaintView.Layer(name, pixels, base)
+        val read = BitmapFactory.decodeByteArray(png, 0, png.size, BitmapFactory.Options().apply { inMutable = true }) ?: error("$file unlesbar")
+        val pixels = if (read.isMutable && read.config == Bitmap.Config.ARGB_8888) read else read.copy(Bitmap.Config.ARGB_8888, true)
+        // A PNG without alpha channel would otherwise turn erased pixels black.
+        pixels.setHasAlpha(true)
+        return PaintView.Layer(name, pixels, filled = true)
     }
     // Optional (files from before groups have none).
     val groupArr = json.optJSONArray("groups") ?: JSONArray()
@@ -114,6 +122,20 @@ fun readProject(input: InputStream): PaintView.Project {
             clip = o.optBoolean("clip")
             if (o.optBoolean("mask")) mask = layer("Maske", "mask$i.png")
             group = groups.getOrNull(o.optInt("group", -1))
+            // Optional; a broken one only means the text can't be edited, the pixels are there.
+            text = o.optJSONObject("text")?.let { t ->
+                runCatching {
+                    val ms = t.getJSONArray("matrix")
+                    require(ms.length() == 9)
+                    val m = FloatArray(9) { k -> ms.getDouble(k).toFloat().also { require(it.isFinite()) } }
+                    TextSpec(
+                        t.getString("text"), t.getDouble("size").toFloat().coerceIn(1f, 1000f), t.getInt("color"),
+                        t.getString("family"), t.getBoolean("bold"), t.getInt("pad").coerceIn(0, 1000),
+                        t.getInt("w").coerceIn(1, MAX_SIDE), t.getInt("h").coerceIn(1, MAX_SIDE),
+                        android.graphics.Matrix().apply { setValues(m) },
+                    )
+                }.getOrNull()
+            }
             if (o.has("adjust")) {
                 val kind = FilterKind.valueOf(o.getString("adjust"))
                 require(kind.matrix) { "Einstellungsebene ${kind.name} gibt es nicht" }

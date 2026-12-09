@@ -5,20 +5,36 @@ plugins {
     id("com.android.application") version "9.2.1"
 }
 
+// Version = number of commits (CI checks out the full history), so every build installs over the previous one
+// and the app store sees a higher versionCode. Without git (e.g. ZIP download): 1.
+val commits = runCatching {
+    providers.exec { commandLine("git", "rev-list", "--count", "HEAD") }.standardOutput.asText.get().trim().toInt()
+}.getOrDefault(1)
+
 android {
     namespace = "de.yf.paint"
     compileSdk = 36
     defaultConfig {
-        applicationId = "de.yf.paint"
+        // Package name registered for Android developer verification (de.yf.paint was taken). Namespace stays.
+        applicationId = "de.yfserver.paint"
         minSdk = 30
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.0"
+        versionCode = commits
+        versionName = "1.0.$commits"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     // One key for debug and release builds, so either can be installed over the other without uninstalling
-    // (uninstalling deletes the gallery). keystore.properties is gitignored; without it the default debug key is used.
+    // (uninstalling deletes the gallery). Locally keystore.properties (gitignored), in the CI the same key from the
+    // ANDROID_KEYSTORE_* secrets (release.yml). Without either, debug uses the default debug key and release is unsigned.
     val keys = rootProject.file("keystore.properties").takeIf { it.exists() }?.let { f ->
         Properties().apply { f.inputStream().use { load(it) } }
+    } ?: System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }?.let { path ->
+        Properties().apply {
+            setProperty("storeFile", path)
+            setProperty("storePassword", System.getenv("ANDROID_KEYSTORE_PASSWORD"))
+            setProperty("keyAlias", System.getenv("ANDROID_KEY_ALIAS"))
+            setProperty("keyPassword", System.getenv("ANDROID_KEYSTORE_PASSWORD"))
+        }
     }
     signingConfigs {
         if (keys != null) create("yf") {
@@ -42,4 +58,7 @@ dependencies {
     implementation("androidx.input:input-motionprediction:1.0.1")
     // FileProvider for "Teilen". graphics-core already ships this version, declared only to compile against it.
     implementation("androidx.core:core:1.10.1")
+    testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("junit:junit:4.13.2")
 }

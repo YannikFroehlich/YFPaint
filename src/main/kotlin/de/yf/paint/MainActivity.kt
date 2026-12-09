@@ -6,6 +6,7 @@ import android.app.Dialog
 import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -21,6 +22,7 @@ import android.graphics.BitmapFactory
 import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.ImageDecoder
 import android.graphics.LinearGradient
 import android.graphics.Matrix
@@ -32,8 +34,8 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
@@ -51,6 +53,7 @@ import android.text.style.StyleSpan
 import android.view.MotionEvent
 import android.util.Log
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.PixelCopy
 import android.view.ViewConfiguration
@@ -58,6 +61,7 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.Window
+import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
@@ -106,7 +110,7 @@ private val BACKUP_NAME = Regex("""\d+(\.yfpaint|\.png|\.name|-frames/\d+\.jpg|-
 // VERSION_EVERY_MS while painting. The newest MAX_AUTO_VERSIONS automatic ones are kept, named ones until deleted.
 private const val VERSION_EVERY_MS = 10 * 60_000L
 private const val MAX_AUTO_VERSIONS = 20
-// Largest single file a restore writes; anything bigger is not from YF Paint.
+// Largest single file a restore writes; anything bigger is not from YFPaint.
 private const val MAX_BACKUP_ENTRY = 1L shl 30
 
 private fun pictures(n: Int) = if (n == 1) "1 Bild" else "$n Bilder"
@@ -179,34 +183,42 @@ private val TIPPED: (Brush) -> Boolean = { !it.smooth && it.smudge == 0f }
 private const val STAMP_SPACING = 0.05f
 private fun withStamps(b: Brush) = if (b.smooth) b.copy(spacing = STAMP_SPACING) else b
 
+// Tabs of the brush editor, each with cards: title and sliders.
 private val BRUSH_PARAMS = listOf(
-    "Kopf" to listOf(
+    "Kopf" to listOf("Form" to listOf(
         Param("Härte", 0f, 1f, { it.hardness }, "Nur bei Form Rund", applies = { !it.smooth && (it.tip == Tip.ROUND || it.smudge > 0f) }) { b, v -> b.copy(hardness = v) },
         Param("Rundheit", 0.05f, 1f, { it.roundness }, applies = TIPPED) { b, v -> b.copy(roundness = v) },
+    ), "Ausrichtung" to listOf(
         Param("Winkel", 0f, 180f, { it.angle }, degrees = true, applies = TIPPED) { b, v -> b.copy(angle = v) },
         Param("Winkel-Zufall", 0f, 1f, { it.angleJitter }, applies = TIPPED) { b, v -> b.copy(angleJitter = v) },
-    ),
-    "Strich" to listOf(
-        Param("Glättung", 0f, 1f, { it.smoothing }, "Die Linie folgt dem Stift ruhiger und zieht etwas nach") { b, v -> b.copy(smoothing = v) },
+    )),
+    "Strich" to listOf("Linie" to listOf(
+        Param("Glättung", 0f, 1f, { it.smoothing }, "Gleicht Zittern und Wackler aus") { b, v -> b.copy(smoothing = v) },
+        Param("Dünner Anfang", 0f, 1f, { it.taperIn }, "Der Strich beginnt spitz und wird bis zur eingestellten Größe dicker", applies = { it.smudge == 0f }) { b, v -> b.copy(taperIn = v) },
+        Param("Dünnes Ende", 0f, 1f, { it.taperOut }, "Der Strich läuft zum Stift hin spitz aus", applies = { it.smudge == 0f }) { b, v -> b.copy(taperOut = v) },
+    ), "Abdrücke" to listOf(
         Param("Abstand", 0f, 1f, { it.spacing }, "0 = glatte Linie ohne Kopf, am schnellsten") { b, v -> b.copy(spacing = v) },
         Param("Streuung", 0f, 2f, { it.scatter }, applies = STAMPED) { b, v -> b.copy(scatter = v) },
         Param("Größe-Zufall", 0f, 1f, { it.sizeJitter }, applies = STAMPED) { b, v -> b.copy(sizeJitter = v) },
-    ),
-    "Farbe" to listOf(
+    )),
+    "Farbe" to listOf("Auftrag" to listOf(
         Param("Deckkraft", 0.05f, 1f, { it.opacity }, "Des ganzen Strichs") { b, v -> b.copy(opacity = v) },
         Param("Fluss", 0.01f, 1f, { it.flow }, "Je Abdruck, baut sich auf", applies = TIPPED) { b, v -> b.copy(flow = v) },
         Param("Fluss-Zufall", 0f, 1f, { it.flowJitter }, applies = TIPPED) { b, v -> b.copy(flowJitter = v) },
+    ), "Wirkung" to listOf(
         Param("Körnung", 0f, 1f, { it.grain }, "Papierstruktur") { b, v -> b.copy(grain = v) },
         Param("Verwischen", 0f, 1f, { it.smudge }, "0 = malt Farbe") { b, v -> b.copy(smudge = v) },
-    ),
-    "Dynamik" to listOf(
-        // Dimmed while the brush ignores that input (the switches above them, Brush.usePressure …).
+    )),
+    // Dimmed while the brush ignores that input (the switch in the card's title, Brush.usePressure …).
+    "Dynamik" to listOf("Druck" to listOf(
         Param("Druck → Größe", 0f, 1f, { it.pressureSize }, applies = { it.usePressure }) { b, v -> b.copy(pressureSize = v) },
         Param("Mindestgröße", 0f, 1f, { it.minSize }, "Breite bei leichtestem Druck", applies = { it.usePressure && it.pressureSize > 0f }) { b, v -> b.copy(minSize = v) },
         Param("Druck → Fluss", 0f, 1f, { it.pressureFlow }, applies = { it.usePressure && TIPPED(it) }) { b, v -> b.copy(pressureFlow = v) },
+    ), "Neigung" to listOf(
         Param("Neigung → Größe", 0f, 3f, { it.tiltSize }, applies = { it.useTilt }) { b, v -> b.copy(tiltSize = v) },
+    ), "Tempo" to listOf(
         Param("Tempo → Größe", -1f, 1f, { it.velocitySize }, "Links dünner, rechts breiter", applies = { it.useSpeed }) { b, v -> b.copy(velocitySize = v) },
-    ),
+    )),
 )
 
 // One choice in a grid menu (gridMenu): an icon, or a small picture, above its name. selected = the current one
@@ -242,6 +254,35 @@ private fun SeekBar.onChange(f: (Int) -> Unit) = setOnSeekBarChangeListener(obje
     override fun onStartTrackingTouch(sb: SeekBar) {}
     override fun onStopTrackingTouch(sb: SeekBar) {}
 })
+
+// Track of a slider: a thick line, filled from `origin` (0..1, where the value is 0) to the thumb. It reaches `over` px
+// into the bar's padding, so it lines up with the text above and the thumb stays inside.
+private class SliderTrack(private val back: Int, private val fill: Int, private val origin: Float, private val height: Float, private val over: Float) : Drawable() {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onLevelChange(level: Int): Boolean {
+        invalidateSelf()
+        return true
+    }
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val top = b.exactCenterY() - height / 2
+        fun line(from: Float, to: Float, color: Int) {
+            paint.color = color
+            canvas.drawRoundRect(from, top, to, top + height, height / 2, height / 2, paint)
+        }
+        line(b.left - over, b.right + over, back)
+        val zero = if (origin <= 0f) b.left - over else b.left + b.width() * origin
+        val at = b.left + b.width() * level / 10000f
+        if (at != zero) line(minOf(zero, at), maxOf(zero, at), fill)
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(filter: ColorFilter?) {}
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity() = PixelFormat.TRANSLUCENT
+}
 
 // Size or opacity in the rail: a round button like the color chip that shows its value inside (level 0..1: size as
 // a dot that grows, opacity as a pie slice). Dragging up or down on it changes the value (onDrag: px moved down since
@@ -620,7 +661,10 @@ class MainActivity : Activity() {
     // Gallery: every picture is pictures/<id>.yfpaint with a thumbnail <id>.png and timelapse frames in <id>-frames/.
     // The current one is autosaved; its id is in the prefs.
     private val picturesDir by lazy { File(filesDir, "pictures").apply { mkdirs() } }
+    private val trashDir by lazy { File(filesDir, "trash").apply { mkdirs() } }
     private var currentId = ""
+    // An empty canvas that is no gallery picture yet (first start, open picture deleted): not saved or listed until edited.
+    private var blank = false
     private fun pictureFile(id: String) = File(picturesDir, "$id.yfpaint")
     private fun thumbFile(id: String) = File(picturesDir, "$id.png")
     // A picture's name, if it has one: a small text file next to it, so renaming never rewrites the picture.
@@ -635,6 +679,7 @@ class MainActivity : Activity() {
     private fun newId() = System.currentTimeMillis().toString()
     private fun setCurrent(id: String) {
         currentId = id
+        blank = false
         prefs.edit().putString("current", id).apply()
         changedSinceVersion = false
         lastVersionTime = System.currentTimeMillis()
@@ -661,7 +706,7 @@ class MainActivity : Activity() {
     // One thread, saves run in order: an older snapshot can never overwrite a newer one.
     private val autosaveQueue = Executors.newSingleThreadExecutor()
     private var restored = false
-    private var sharedUri: Uri? = null // shared to YF Paint, waiting for importShared()
+    private var sharedUri: Uri? = null // shared to YFPaint, waiting for importShared()
     private val prefs by lazy { getSharedPreferences("tools", MODE_PRIVATE) }
     // snapshot() commits a floating selection, so while one floats the save waits instead of interrupting it.
     private val autosaveSoon = object : Runnable {
@@ -695,6 +740,36 @@ class MainActivity : Activity() {
     private var textSize = 96f
     private var textFont = 0
     private var textBold = false
+    private var fullscreen = false
+    private var applyFullscreen: (Boolean) -> Unit = {}
+    private var fullscreenBackRegistered = false
+    private val fullscreenBackCallback by lazy {
+        if (Build.VERSION.SDK_INT >= 33) android.window.OnBackInvokedCallback { setFullscreen(false) } else null
+    }
+
+    private fun setFullscreen(on: Boolean) {
+        if (fullscreen == on) return
+        fullscreen = on
+        if (Build.VERSION.SDK_INT >= 33) {
+            fullscreenBackCallback?.let { cb ->
+                if (on && !fullscreenBackRegistered) {
+                    onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb
+                    )
+                    fullscreenBackRegistered = true
+                } else if (!on && fullscreenBackRegistered) {
+                    onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+                    fullscreenBackRegistered = false
+                }
+            }
+        }
+        applyFullscreen(true)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (fullscreen) setFullscreen(false) else super.onBackPressed()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -757,6 +832,7 @@ class MainActivity : Activity() {
         }
         showTitle()
         val startFile = pictureFile(currentId)
+        blank = !startFile.exists()
         thread {
             val result = runCatching { if (startFile.exists()) startFile.inputStream().use { readProject(it) } else null }
             runOnUiThread {
@@ -769,6 +845,7 @@ class MainActivity : Activity() {
                 importShared()
             }
         }
+        autosaveQueue.execute { runCatching { purgeExpiredTrash(trashDir) } }
         // Recreated, or reopened from recents with the share that started it: that picture came in already.
         if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) sharedUri = sharedImage(intent)
     }
@@ -786,7 +863,7 @@ class MainActivity : Activity() {
     private fun sharedImage(i: Intent?): Uri? =
         if (i?.action == Intent.ACTION_SEND) i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) else null
 
-    // A picture another app shared to YF Paint ("Teilen"): a new layer in the open picture, like "Bild importieren",
+    // A picture another app shared to YFPaint ("Teilen"): a new layer in the open picture, like "Bild importieren",
     // once the picture is restored (which calls this again) and laid out.
     private fun importShared() {
         val uri = sharedUri ?: return
@@ -824,6 +901,28 @@ class MainActivity : Activity() {
         }
     }
 
+    // Copied pixels also go to Android's clipboard, as a PNG in cache/share/ handed out by the FileProvider (the
+    // clipboard grants read access to the app that pastes). One file, overwritten by each copy.
+    private val clipFile get() = File(File(cacheDir, "share").apply { mkdirs() }, "Zwischenablage.png")
+    private val clipUri get() = FileProvider.getUriForFile(this, "$packageName.share", clipFile)
+    private val clipboard get() = getSystemService(ClipboardManager::class.java)
+
+    private fun copyToSystem(b: Bitmap) {
+        thread {
+            val ok = runCatching { clipFile.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) } }.isSuccess
+            runOnUiThread { if (ok) clipboard.setPrimaryClip(ClipData.newUri(contentResolver, "YFPaint", clipUri)) }
+        }
+    }
+
+    private fun clipHasImage() = clipboard.primaryClipDescription?.hasMimeType("image/*") == true
+
+    // Our own copy goes back where it was copied from; a picture another app copied is imported like a file.
+    private fun pasteClip() {
+        val uri = clipboard.primaryClip?.takeIf { it.description.hasMimeType("image/*") }?.getItemAt(0)?.uri
+        if (uri == null || (uri == clipUri && paintView.hasClipboard)) return paintView.paste()
+        importImage(uri, "Eingefügt")
+    }
+
     // Dark mode switched (system setting or the gallery's design menu): same picture and undo history, new toolbars.
     // A dark mode switch builds the UI again. The old look lies over the new one as a picture and fades out, so the
     // colors blend instead of jumping. The picture is a PixelCopy of the window as shown (a software draw of the views
@@ -832,15 +931,21 @@ class MainActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         if (night() == builtNight) return
         val decor = window.decorView
-        if (decor.width == 0 || !ValueAnimator.areAnimatorsEnabled()) return buildUi()
+        if (!hasWindowFocus() || decor.width == 0 || !ValueAnimator.areAnimatorsEnabled()) return buildUi()
         val old = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
-        PixelCopy.request(window, old, { result ->
-            // A second switch before the copy came back was built already.
-            if (night() == builtNight) return@request old.recycle()
+        try {
+            PixelCopy.request(window, old, { result ->
+                if (isFinishing || isDestroyed) return@request old.recycle()
+                // A second switch before the copy came back was built already.
+                if (night() == builtNight) return@request old.recycle()
+                buildUi()
+                if (result != PixelCopy.SUCCESS) return@request old.recycle()
+                fadeOut(old)
+            }, Handler(Looper.getMainLooper()))
+        } catch (_: Throwable) {
+            old.recycle()
             buildUi()
-            if (result != PixelCopy.SUCCESS) return@request old.recycle()
-            fadeOut(old)
-        }, Handler(Looper.getMainLooper()))
+        }
     }
 
     private fun fadeOut(old: Bitmap) {
@@ -932,6 +1037,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             val p = (6 * dp).toInt()
             setPadding(p, p, p, p)
+            clipToPadding = false // a lifted row is a bit wider (dragRow)
             layoutTransition = Motion.smoothLayout()
         }
         // Layer panel: a card over the right edge of the canvas; clickable, so touches on it never reach the canvas.
@@ -1022,13 +1128,13 @@ class MainActivity : Activity() {
             val pct = (pv.opacity * 100).roundToInt()
             opacityDial.level = pv.opacity
             // The slice in the current color, so it doesn't look like the size dot; the eraser has none.
-            opacityDial.ink = if (pv.eraser) TEXT else pv.color or 0xFF000000.toInt()
+            opacityDial.ink = if (pv.erasingActive) TEXT else pv.color or 0xFF000000.toInt()
             opacityLabel.text = "$pct %"
             opacityDial.contentDescription = "Deckkraft $pct %, nach oben oder unten ziehen, antippen für 100 %"
             refreshRecent()
             (colorChip.background as GradientDrawable).setColor(chipHeld ?: pv.color)
             for (k in 0 until swatchBar.childCount) {
-                setSwatch(swatchBar.getChildAt(k), palette[k], !pv.eraser && palette[k] == pv.color)
+                setSwatch(swatchBar.getChildAt(k), palette[k], !pv.erasingActive && palette[k] == pv.color)
             }
             if (!compact) brushChip.text = pv.brush.name
             brushChip.contentDescription = "Pinsel: ${pv.brush.name}"
@@ -1058,11 +1164,11 @@ class MainActivity : Activity() {
             // edited while a fill tool is on, say) sits on its own button. While selecting, the pen selects, so the
             // accent is on the selection button alone.
             val selecting = pv.mode == PaintView.Mode.SELECT
-            if (selecting && (selectBar.visibility != View.VISIBLE || barCombine != pv.selCombine)) fillSelectBar()
-            selectBar.reveal(selecting)
+            if (selecting && (selectBar.childCount == 0 || barCombine != pv.selCombine)) fillSelectBar()
+            selectBar.reveal(selecting && !fullscreen)
             val tools = listOf(
-                brushChip to if (!selecting && pv.tool == Tool.BRUSH && !pv.eraser && !pv.picking) 2 else 0,
-                eraserButton to if (!selecting && pv.eraser) 2 else 0,
+                brushChip to if (!selecting && pv.tool == Tool.BRUSH && !pv.erasingActive && !pv.picking) 2 else 0,
+                eraserButton to if (!selecting && pv.erasingActive) 2 else 0,
                 pipetteButton to if (!selecting && pv.picking) 2 else 0,
                 toolButton to if (!selecting && pv.tool != Tool.BRUSH) 2 else 0,
                 selectButton to selectState,
@@ -1092,13 +1198,14 @@ class MainActivity : Activity() {
             }
             if (axis != 0) {
                 hud.text = if (axis == 1) "Größe ${pv.size.roundToInt()} px" else "Deckkraft ${(pv.opacity * 100).roundToInt()} %"
-                brushPreview.show(pv.size, pv.viewLinear, pv.brush, if (pv.eraser) null else pv.color, pv.opacity * pv.brush.opacity)
+                brushPreview.show(pv.size, pv.viewLinear, pv.brush, if (pv.erasingActive) null else pv.color, pv.opacity * pv.brush.opacity)
             }
             hud.reveal(axis != 0)
             brushPreview.reveal(axis != 0)
             refresh()
         }
         paintView.onEdit = {
+            blank = false
             changedSinceVersion = true
             paintView.removeCallbacks(autosaveSoon)
             paintView.postDelayed(autosaveSoon, AUTOSAVE_DELAY_MS)
@@ -1149,7 +1256,7 @@ class MainActivity : Activity() {
             gridMenu(toolButton, listOf(
                 "Malen" to listOf(Tool.BRUSH, Tool.FILL, Tool.LIQUIFY, Tool.TEXT).map(::tile),
                 "Verläufe" to listOf(Tool.LINEAR, Tool.RADIAL, Tool.SWEEP).map(::tile),
-                "Formen" to listOf(Tool.LINE, Tool.RECT, Tool.ELLIPSE, Tool.LASSO).map(::tile),
+                "Formen" to listOf(Tool.LINE, Tool.RECT, Tool.ELLIPSE, Tool.POLYGON, Tool.LASSO).map(::tile),
             ), footer = listOf(Tile("Optionen…", R.drawable.ic_settings) { toolOptions() }))
         }
         symButton.setOnClickListener {
@@ -1187,17 +1294,20 @@ class MainActivity : Activity() {
         val undoButton = iconButton(R.drawable.ic_undo, "Rückgängig (lange drücken: Verlauf)") { paintView.undo(); refresh() }
         undoButton.setOnLongClickListener { historySlider(); true }
         val redoButton = iconButton(R.drawable.ic_redo, "Wiederholen") { paintView.redo(); refresh() }
-        val fitButton = iconButton(R.drawable.ic_fit, "Einpassen (lange drücken: Ansicht spiegeln)") { paintView.fit(animate = true) }
+        val fitButton = iconButton(R.drawable.ic_fit, "Einpassen (lange drücken: Ansicht spiegeln)") {
+            if (!paintView.fit(animate = true)) note("Bereits eingepasst")
+        }
         // Long press flips too; on a phone that is the only way, there is no room for the flip button.
         fitButton.setOnLongClickListener { paintView.flipView(); true }
         val flipButton = iconButton(R.drawable.ic_flip, "Ansicht spiegeln") { paintView.flipView() }
+        val fullscreenButton = iconButton(R.drawable.ic_fullscreen, "Vollbild") { setFullscreen(true) }
         // Logo = main menu (the gallery).
         val logoButton = ImageView(this).apply {
             setImageResource(R.drawable.logo)
             scaleType = ImageView.ScaleType.CENTER
             foreground = highlight(10f)
             springy()
-            contentDescription = "YF Paint: Galerie"
+            contentDescription = "YFPaint: Galerie"
             tooltipText = "Galerie"
             setOnClickListener { gallery() }
         }
@@ -1261,6 +1371,7 @@ class MainActivity : Activity() {
             addView(divider())
             addView(fitButton)
             if (!compact) addView(flipButton)
+            addView(fullscreenButton)
             addView(divider())
             addView(layerButton)
         }
@@ -1400,7 +1511,41 @@ class MainActivity : Activity() {
         // on a phone, the tools row at the bottom.
         val belowTop = rowH
         val aboveBottom = if (compact) rowH else margin
-        paintView.fitInsets.set(2 * margin + (56 * dp).toInt(), belowTop, margin, aboveBottom)
+        val normalLeft = 2 * margin + (56 * dp).toInt()
+        val exitFullscreen = island().apply {
+            background = rounded((SURFACE and 0xFFFFFF) or 0xCC000000.toInt(), 16f, BORDER)
+            visibility = View.GONE
+            addView(iconButton(R.drawable.ic_fullscreen_exit, "Vollbild beenden") { setFullscreen(false) })
+        }
+        applyFullscreen = { animate ->
+            val showBars = !fullscreen
+            if (fullscreen) paintView.fitInsets.set(0, 0, 0, 0) else paintView.fitInsets.set(normalLeft, belowTop, margin, aboveBottom)
+            if (animate) {
+                top.reveal(showBars)
+                rail.reveal(showBars)
+                bottom?.reveal(showBars)
+                exitFullscreen.reveal(fullscreen)
+                if (layersOpen) layerPanel.slideFromEnd(showBars, (288 + 16) * dp)
+                if (paintView.mode == PaintView.Mode.SELECT) selectBar.reveal(showBars)
+            } else {
+                val vis = if (showBars) View.VISIBLE else View.GONE
+                top.visibility = vis
+                rail.visibility = vis
+                bottom?.visibility = vis
+                exitFullscreen.visibility = if (fullscreen) View.VISIBLE else View.GONE
+                layerPanel.visibility = if (layersOpen && showBars) View.VISIBLE else View.GONE
+            }
+            window.insetsController?.let { ic ->
+                if (fullscreen) {
+                    ic.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    ic.hide(WindowInsets.Type.systemBars())
+                } else {
+                    ic.show(WindowInsets.Type.systemBars())
+                }
+            }
+            if (animate) paintView.post { paintView.fit(animate = true) }
+        }
+        paintView.fitInsets.set(normalLeft, belowTop, margin, aboveBottom)
         // A rebuild first takes the kept views out of the old layout.
         for (v in listOf(paintView, wet.view, refView)) (v.parent as? ViewGroup)?.removeView(v)
         setContentView(FrameLayout(this).apply {
@@ -1426,6 +1571,10 @@ class MainActivity : Activity() {
             })
             addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
             bottom?.let { addView(it, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)) }
+            addView(exitFullscreen, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                topMargin = gap
+                rightMargin = margin
+            })
             addView(selectBar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 bottomMargin = aboveBottom + margin
             })
@@ -1435,6 +1584,7 @@ class MainActivity : Activity() {
             // Over everything, so it stays visible over toolbars and panel.
             addView(loupe, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         })
+        if (fullscreen) applyFullscreen(false)
     }
 
     // Building blocks of the floating toolbars, layer panel and gallery.
@@ -1570,6 +1720,7 @@ class MainActivity : Activity() {
         Tool.LINE -> R.drawable.ic_line
         Tool.RECT -> R.drawable.ic_rect
         Tool.ELLIPSE -> R.drawable.ic_ellipse
+        Tool.POLYGON -> R.drawable.ic_polygon
         Tool.LASSO -> R.drawable.ic_lasso_fill
         Tool.LIQUIFY -> R.drawable.ic_liquify
         Tool.TEXT -> R.drawable.ic_text
@@ -1685,7 +1836,7 @@ class MainActivity : Activity() {
     }
 
     // Layers top to bottom, a group's row above its layers (left out while the group is folded). Tap = select (on a
-    // group: fold in or out), eye = show/hide, ⋯ or long press = options.
+    // group: fold in or out), eye = show/hide, ⋯ or long press = options, hold and drag = move (dragRow).
     // Every layer and group keeps its row (layerRows), so the list's layout transition animates rows that come and go,
     // and rows that move: they are put in order with bringChildToFront, which the transition sees as a layout change
     // (CHANGING, the rows slide) instead of a removal and an addition.
@@ -1693,7 +1844,7 @@ class MainActivity : Activity() {
     private val layerRows = HashMap<Any, LinearLayout>() // key: a Layer or a Group
 
     private fun refreshLayers() {
-        if (!::layerPanel.isInitialized || !layersOpen || paintView.docW == 0) return
+        if (!::layerPanel.isInitialized || !layersOpen || paintView.docW == 0 || draggingRow) return
         // A new list (first opening, or the UI was built again): fill it without animating every row in.
         val transition = layerList.layoutTransition
         if (layerList.childCount == 0) {
@@ -1721,6 +1872,160 @@ class MainActivity : Activity() {
         }
         if ((1 until layerList.childCount).map { layerList.getChildAt(it) } != rows) rows.forEach { layerList.bringChildToFront(it) }
         layerList.layoutTransition = transition
+    }
+
+    // Holding a row lifts it, a group's with the rows of its layers; dragging moves it past the others, which make room.
+    // Released where it was lifted, it opens its menu. A layer can go into an unfolded group and out again: below the
+    // group's last layer, a bit higher is inside and a bit lower outside, and the row is indented while inside. Nothing
+    // changes in the picture until the row is dropped, and that is one undo step. key: the row's Layer or Group.
+    private var draggingRow = false // the rows aren't refilled meanwhile
+
+    private fun dragRow(row: LinearLayout, key: Any, menu: () -> Unit) {
+        val pv = paintView
+        var fingerY = 0f
+        var touched = false
+        var onMove = {}
+        var onDrop = { _: Boolean -> }
+        var lifted = false
+        row.setOnTouchListener { _, e ->
+            fingerY = e.rawY
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> touched = true
+                MotionEvent.ACTION_MOVE -> if (lifted) onMove()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    touched = false
+                    if (lifted) {
+                        lifted = false
+                        onDrop(e.actionMasked == MotionEvent.ACTION_UP)
+                    }
+                }
+            }
+            lifted // else the row's own click and long press
+        }
+        row.setOnLongClickListener {
+            // Without a finger on it (accessibility) there is nothing to drag.
+            if (!touched) {
+                menu()
+                return@setOnLongClickListener true
+            }
+            if (draggingRow) return@setOnLongClickListener true
+            lifted = true
+            draggingRow = true
+            layerPanel.requestDisallowInterceptTouchEvent(true)
+
+            val rows = (1 until layerList.childCount).map { layerList.getChildAt(it) }
+            val keyOf = layerRows.entries.associate { (k, v) -> v to k }
+            val block = rows.filter { v -> v === row || (key is PaintView.Group && (keyOf[v] as? PaintView.Layer)?.group === key) }
+            val rest = rows - block.toSet()
+            val keys = rest.map { keyOf[it] }
+            val moved = pv.layers.filter { it === key || (key is PaintView.Group && it.group === key) }
+            val blockH = block.sumOf { it.height }
+            // Where the block's top would be in front of each of the other rows and after the last one.
+            val slots = rest.runningFold(rows.first().top) { y, v -> y + v.height }
+            // The group an unfolded group's header or layer above this place belongs to.
+            fun groupAbove(s: Int) = when (val k = keys.getOrNull(s - 1)) {
+                is PaintView.Layer -> k.group
+                is PaintView.Group -> k.takeIf { !it.collapsed }
+                else -> null
+            }
+            fun inside(s: Int) = groupAbove(s)?.let { (keys.getOrNull(s) as? PaintView.Layer)?.group === it } == true
+            val home = rows.indexOf(row)
+            val homeGroup = (key as? PaintView.Layer)?.group
+            val startY = fingerY
+            val startScroll = layerPanel.scrollY
+            var slot = home
+            var group = homeGroup
+            var dragged = false
+
+            fun track() {
+                val dy = fingerY - startY + layerPanel.scrollY - startScroll
+                if (abs(dy) > ViewConfiguration.get(this).scaledTouchSlop) dragged = true
+                if (!dragged) return
+                // At least half of the row stays in sight when the finger leaves the panel.
+                val y = (row.top + dy)
+                    .coerceAtMost(layerPanel.scrollY + layerPanel.height - row.height / 2f).coerceAtLeast(layerPanel.scrollY - row.height / 2f)
+                    .coerceIn(slots.first() - 4 * dp, slots.last() + row.height / 2f)
+                for (v in block) v.translationY = y - row.top
+                // A group can't go into another one.
+                val s = slots.indices.filter { key is PaintView.Layer || !inside(it) }.minBy { abs(slots[it] - y) }
+                if (key is PaintView.Layer) {
+                    // At its old place a layer only changes its group when moved clearly.
+                    val edge = if (s != home) 0f else if (homeGroup != null) row.height / 4f else -row.height / 4f
+                    val g = groupAbove(s)?.takeIf { inside(s) || y - slots[s] <= edge }
+                    if (g !== group) {
+                        group = g
+                        val shift = (if (g != null) 1 else 0) - (if (homeGroup != null) 1 else 0)
+                        row.animate().translationX(shift * 16 * dp).setDuration(Motion.FADE_MS).setInterpolator(Motion.EASE)
+                    }
+                }
+                if (s == slot) return
+                slot = s
+                row.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                rest.forEachIndexed { i, v ->
+                    val top = slots[i] + if (i >= s) blockH else 0
+                    v.animate().translationY((top - v.top).toFloat()).setDuration(Motion.FADE_MS).setInterpolator(Motion.EASE)
+                }
+            }
+            // Near the panel's edge a long list scrolls.
+            val scroller = object : Runnable {
+                override fun run() {
+                    if (!lifted) return
+                    val at = IntArray(2).also { layerPanel.getLocationOnScreen(it) }
+                    val edge = 40 * dp
+                    val over = minOf(0f, fingerY - at[1] - edge) + maxOf(0f, fingerY - at[1] - layerPanel.height + edge)
+                    if (dragged && over != 0f) {
+                        layerPanel.scrollBy(0, (over.coerceIn(-edge, edge) / 4).roundToInt())
+                        track()
+                    }
+                    layerPanel.postOnAnimation(this)
+                }
+            }
+            onMove = { track() }
+            onDrop = { keep ->
+                if (!keep) {
+                    slot = home
+                    group = homeGroup
+                }
+                fun settle() {
+                    val transition = layerList.layoutTransition
+                    layerList.layoutTransition = null // the rows already are where the new order puts them
+                    for (v in rows) {
+                        v.animate().cancel()
+                        v.translationX = 0f
+                        v.translationY = 0f
+                        v.translationZ = 0f
+                        v.scaleX = 1f
+                        v.scaleY = 1f
+                    }
+                    for (v in block) v.tag = null // rowBase sets the background again
+                    draggingRow = false
+                    if (dragged && keep) {
+                        // The topmost layer further down; a group's row stands for its layers.
+                        val below = keys.drop(slot).firstNotNullOfOrNull { k ->
+                            k as? PaintView.Layer ?: pv.layers.lastOrNull { it.group === k && it !in moved }
+                        }
+                        pv.placeLayers(moved, below, if (key is PaintView.Group) key else group)
+                    }
+                    refreshLayers()
+                    layerList.post { layerList.layoutTransition = transition }
+                    if (!dragged && keep) menu()
+                }
+                if (!dragged) settle()
+                else {
+                    for (v in block) v.animate().translationY((slots[slot] - row.top).toFloat()).scaleX(1f).scaleY(1f)
+                        .setDuration(Motion.EXIT_MS).setInterpolator(Motion.EASE)
+                    window.decorView.postDelayed({ settle() }, Motion.EXIT_MS) // runs even if the row is gone
+                }
+            }
+            for (v in block) {
+                (v.background as GradientDrawable).setColor(RAISED)
+                v.isPressed = false
+                v.translationZ = 8 * dp
+                v.animate().scaleX(1.03f).scaleY(1.03f).setDuration(Motion.FADE_MS).setInterpolator(Motion.EASE)
+            }
+            layerPanel.postOnAnimation(scroller)
+            true // with the usual vibration
+        }
     }
 
     // Empties a row for filling. It is raised while active; a change fades (tag = whether it was active).
@@ -1779,7 +2084,7 @@ class MainActivity : Activity() {
         val n = pv.layers.count { it.group === g }
         rowBase(row, g.collapsed && pv.layers.getOrNull(pv.active)?.group === g, indent = false)
         row.setOnClickListener { g.collapsed = !g.collapsed; pv.onEdit() }
-        row.setOnLongClickListener { groupMenu(it, g); true }
+        dragRow(row, g) { groupMenu(row, g) }
         // Chevron and folder together are as wide as a layer's thumbnail.
         row.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_chevron_down)
@@ -1811,7 +2116,7 @@ class MainActivity : Activity() {
             paintView.flashLayer(l)
             paintView.onChange()
         }
-        row.setOnLongClickListener { layerMenu(it, i); true }
+        dragRow(row, l) { layerMenu(row, i) }
         // Clipped layers are indented under their base with an arrow, like in other painting apps.
         if (l.clip) row.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_clip)
@@ -1981,72 +2286,328 @@ class MainActivity : Activity() {
 
     // Canvas size (presets or custom) and paper color. Replaces the current picture.
     private fun newPictureDialog() {
+        val dialog = Dialog(this, R.style.YF_Dialog)
+        val screenW = paintView.width.coerceAtLeast(16)
+        val screenH = paintView.height.coerceAtLeast(16)
+        data class CanvasPreset(val title: String, val w: Int, val h: Int, val kind: String)
         val presets = listOf(
-            "Bildschirm (${paintView.width} × ${paintView.height})" to (paintView.width to paintView.height),
-            "Quadrat (2048 × 2048)" to (2048 to 2048),
-            "A4 hoch, 300 dpi (2480 × 3508)" to (2480 to 3508),
-            "A4 quer, 300 dpi (3508 × 2480)" to (3508 to 2480),
-            "Full HD (1920 × 1080)" to (1920 to 1080),
-            "4K (3840 × 2160)" to (3840 to 2160),
+            CanvasPreset("Bildschirm", screenW, screenH, "screen"),
+            CanvasPreset("Quadrat", 2048, 2048, "square"),
+            CanvasPreset("A4 hoch", 2480, 3508, "paper"),
+            CanvasPreset("A4 quer", 3508, 2480, "paper"),
+            CanvasPreset("Full HD", 1920, 1080, "HD"),
+            CanvasPreset("4K", 3840, 2160, "4K"),
         )
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        box.addView(TextView(this).apply {
-            text = "Das aktuelle Bild bleibt in der Galerie."
-        })
-        val group = RadioGroup(this)
-        presets.forEachIndexed { i, (label, _) -> group.addView(RadioButton(this).apply { id = i + 1; text = label }) }
-        val customId = presets.size + 1
-        group.addView(RadioButton(this).apply { id = customId; text = "Eigene Größe" })
-        group.check(1)
-        box.addView(group)
-        fun number(hint: String) = EditText(this).apply {
-            this.hint = hint
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setOnFocusChangeListener { _, focused -> if (focused) group.check(customId) }
-        }
-        val wIn = number("Breite")
-        val hIn = number("Höhe")
-        box.addView(LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(wIn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(TextView(this@MainActivity).apply { text = " × " })
-            addView(hIn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        })
+        val paperPresets = listOf(
+            "Weiß" to 0xFFFFFFFF.toInt(),
+            "Creme" to 0xFFFAF6EE.toInt(),
+            "Hellgrau" to 0xFFE8E6E1.toInt(),
+            "Kraftpapier" to 0xFFD6C5A9.toInt(),
+            "Grau" to 0xFF4A4D52.toInt(),
+            "Anthrazit" to 0xFF1E2024.toInt(),
+            "Schwarz" to 0xFF000000.toInt(),
+        )
         var paper = paintView.paper
-        val paperButton = Button(this).apply { text = "Papierfarbe" }
-        fun showPaper() {
-            paperButton.setBackgroundColor(paper)
-            paperButton.setTextColor(if (Color.luminance(paper) > 0.5f) Color.BLACK else Color.WHITE)
-        }
-        showPaper()
-        paperButton.setOnClickListener { pickColor(paperButton, paper) { paper = it; showPaper() } }
-        box.addView(paperButton)
+        var syncingInputs = false
+        var selectedPreset = 0
 
-        AlertDialog.Builder(this)
-            .setTitle("Neues Bild")
-            .setView(ScrollView(this).apply { addView(padded(box)) })
-            .setPositiveButton("Erstellen") { _, _ ->
-                val (w, h) = if (group.checkedRadioButtonId == customId) {
-                    (wIn.text.toString().toIntOrNull() ?: 0) to (hIn.text.toString().toIntOrNull() ?: 0)
+        fun gap(top: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (top * dp).toInt() }
+        fun section(label: String) = uiText(label.uppercase(), 11f, MUTED, medium = true).apply { letterSpacing = 0.08f }
+        fun gcd(a: Int, b: Int): Int = if (b == 0) a else gcd(b, a % b)
+
+        // Proportional mini-canvas preview that updates with the chosen paper color and selection state.
+        class PresetPreview(val preset: CanvasPreset) : View(this@MainActivity) {
+            var chosen = false
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+            private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textAlign = Paint.Align.CENTER
+                typeface = MEDIUM
+            }
+            override fun onDraw(c: Canvas) {
+                val pad = 4 * dp
+                val maxW = (width - 2 * pad).coerceAtLeast(1f)
+                val maxH = (height - 2 * pad).coerceAtLeast(1f)
+                val ratio = preset.w.toFloat() / preset.h.toFloat()
+                val rw: Float
+                val rh: Float
+                if (maxW / maxH > ratio) {
+                    rh = maxH
+                    rw = (rh * ratio).coerceAtLeast(12 * dp)
                 } else {
-                    presets[group.checkedRadioButtonId - 1].second
+                    rw = maxW
+                    rh = (rw / ratio).coerceAtLeast(12 * dp)
                 }
-                if (w !in 16..MAX_SIDE || h !in 16..MAX_SIDE || w.toLong() * h > MAX_PIXELS) {
-                    note("Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", long = true)
-                    return@setPositiveButton
+                val l = (width - rw) / 2f
+                val t = (height - rh) / 2f
+                val r = l + rw
+                val b = t + rh
+                val rad = 3 * dp
+                if (preset.kind == "screen") {
+                    strokePaint.strokeWidth = 1.2f * dp
+                    strokePaint.color = if (chosen) ACCENT else MUTED
+                    strokePaint.alpha = if (chosen) 180 else 110
+                    val bezel = 2.5f * dp
+                    c.drawRoundRect(l - bezel, t - bezel, r + bezel, b + bezel, rad + bezel * 0.5f, rad + bezel * 0.5f, strokePaint)
+                    strokePaint.alpha = 255
                 }
-                try {
-                    saveAutosave(leaving = true)
-                    paintView.newPicture(w, h, paper)
-                    setCurrent(newId())
-                    paintView.onEdit()
-                    changedSinceVersion = false // no version of the empty canvas
-                } catch (e: OutOfMemoryError) {
-                    note("Nicht genug Speicher für $w × $h", long = true)
+                fillPaint.color = paper
+                c.drawRoundRect(l, t, r, b, rad, rad, fillPaint)
+                strokePaint.strokeWidth = (if (chosen) 2f else 1.2f) * dp
+                strokePaint.color = if (chosen) ACCENT else BORDER
+                c.drawRoundRect(l, t, r, b, rad, rad, strokePaint)
+                val ink = if (Color.luminance(paper) > 0.5f) 0x88202226.toInt() else 0xAAFFFFFF.toInt()
+                if (preset.kind == "paper") {
+                    val fold = 6 * dp
+                    strokePaint.strokeWidth = 1.1f * dp
+                    strokePaint.color = ink
+                    c.drawLine(r - fold, t, r - fold, t + fold, strokePaint)
+                    c.drawLine(r - fold, t + fold, r, t + fold, strokePaint)
+                } else if (preset.kind == "HD" || preset.kind == "4K") {
+                    badgePaint.textSize = 9.5f * dp
+                    badgePaint.color = ink
+                    val fm = badgePaint.fontMetrics
+                    c.drawText(preset.kind, width / 2f, height / 2f - (fm.ascent + fm.descent) / 2f, badgePaint)
                 }
             }
-            .setNegativeButton("Abbrechen", null)
-            .show()
+        }
+
+        val previews = ArrayList<PresetPreview>()
+        val presetCards = ArrayList<LinearLayout>()
+        val sizeInfo = uiText("", 12f, MUTED)
+
+        fun sizeInput(hintText: String) = EditText(this).apply {
+            hint = hintText
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine()
+            textSize = 14f
+            setTextColor(TEXT)
+            setHintTextColor(MUTED)
+            gravity = Gravity.CENTER
+            background = rounded(RAISED, 10f, BORDER)
+            setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+        }
+        val wIn = sizeInput("Breite")
+        val hIn = sizeInput("Höhe")
+
+        fun updatePresetCards() {
+            presetCards.forEachIndexed { i, card ->
+                val active = i == selectedPreset
+                previews[i].chosen = active
+                previews[i].invalidate()
+                card.background = if (active) rounded((ACCENT and 0xFFFFFF) or 0x1A000000, 12f).apply {
+                    setStroke((2 * dp).toInt().coerceAtLeast(1), ACCENT)
+                } else rounded(RAISED, 12f, BORDER)
+            }
+        }
+
+        fun updateSizeInfo() {
+            val w = wIn.text.toString().toIntOrNull() ?: 0
+            val h = hIn.text.toString().toIntOrNull() ?: 0
+            selectedPreset = presets.indexOfFirst { it.w == w && it.h == h }
+            updatePresetCards()
+            if (w in 16..MAX_SIDE && h in 16..MAX_SIDE && w.toLong() * h <= MAX_PIXELS) {
+                val mp = w.toLong() * h / 1_000_000.0
+                val mpText = if (mp < 0.1) "< 0,1 MP" else "%.1f MP".format(java.util.Locale.GERMANY, mp)
+                val g = gcd(w, h)
+                val ratioText = if (w / g <= 32 && h / g <= 32) " · ${w / g}:${h / g}" else ""
+                sizeInfo.setTextColor(MUTED)
+                sizeInfo.text = "$mpText$ratioText"
+            } else {
+                sizeInfo.setTextColor(DANGER)
+                sizeInfo.text = "Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel"
+            }
+        }
+
+        fun applyPreset(i: Int) {
+            val p = presets[i]
+            syncingInputs = true
+            wIn.setText(p.w.toString())
+            hIn.setText(p.h.toString())
+            syncingInputs = false
+            updateSizeInfo()
+        }
+
+        val inputWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (!syncingInputs) updateSizeInfo()
+            }
+        }
+        wIn.addTextChangedListener(inputWatcher)
+        hIn.addTextChangedListener(inputWatcher)
+
+        val cols = if (compact) 2 else 3
+        val presetGrid = GridLayout(this).apply { columnCount = cols }
+        val cardGap = (8 * dp).toInt()
+        presets.forEachIndexed { i, p ->
+            val preview = PresetPreview(p).also { previews += it }
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding((8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt())
+                foreground = highlight(12f)
+                springy(0.96f)
+                contentDescription = "${p.title} (${p.w} × ${p.h})"
+                addView(preview, LinearLayout.LayoutParams((52 * dp).toInt(), (36 * dp).toInt()))
+                addView(uiText(p.title, 13f, TEXT, medium = true).apply {
+                    setSingleLine()
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, (6 * dp).toInt(), 0, 0)
+                })
+                addView(uiText("${p.w} × ${p.h}", 11f, MUTED).apply { setSingleLine() })
+                setOnClickListener { applyPreset(i) }
+            }
+            presetCards += card
+            presetGrid.addView(card, GridLayout.LayoutParams(
+                GridLayout.spec(i / cols),
+                GridLayout.spec(i % cols, 1f),
+            ).apply {
+                width = 0
+                setMargins(if (i % cols == 0) 0 else cardGap / 2, if (i < cols) 0 else cardGap, if (i % cols == cols - 1) 0 else cardGap / 2, 0)
+            })
+        }
+
+        val paperSwatches = ArrayList<Pair<Int, View>>()
+        val customSwatchDot = View(this)
+        val customColorHex = uiText("", 12f, TEXT, medium = true)
+        lateinit var syncPaper: () -> Unit
+        syncPaper = {
+            paperSwatches.forEach { (c, v) -> setSwatch(v, c, c == paper) }
+            customSwatchDot.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(paper)
+                setStroke(dp.toInt().coerceAtLeast(1), BORDER)
+            }
+            customColorHex.text = "#%06X".format(paper and 0xFFFFFF)
+            previews.forEach { it.invalidate() }
+        }
+
+        val swatchRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            val sz = ((if (compact) 30 else 32) * dp).toInt()
+            val sp = ((if (compact) 8 else 10) * dp).toInt()
+            paperPresets.forEachIndexed { i, (label, c) ->
+                val sw = View(this@MainActivity).apply {
+                    springy()
+                    contentDescription = "Papierfarbe $label"
+                    setOnClickListener { paper = c; syncPaper() }
+                }
+                paperSwatches += c to sw
+                addView(sw, LinearLayout.LayoutParams(sz, sz).apply { if (i > 0) marginStart = sp })
+            }
+        }
+        val customColorBtn = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.TRANSPARENT, 10f, BORDER)
+            foreground = highlight(10f)
+            springy(0.95f)
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+            contentDescription = "Eigene Papierfarbe wählen"
+            addView(customSwatchDot, LinearLayout.LayoutParams((18 * dp).toInt(), (18 * dp).toInt()))
+            addView(customColorHex, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = (8 * dp).toInt() })
+            addView(ImageView(this@MainActivity).apply {
+                setImageDrawable(menuIcon(R.drawable.ic_pipette, ICON))
+            }, LinearLayout.LayoutParams((16 * dp).toInt(), (16 * dp).toInt()).apply { marginStart = (8 * dp).toInt() })
+            setOnClickListener { pickColor(it, paper) { paper = it; syncPaper() } }
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(section("Vorlagen"), gap(16))
+            addView(presetGrid, gap(8))
+
+            addView(section("Eigene Größe"), gap(18))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(ImageView(this@MainActivity).apply {
+                    setImageDrawable(menuIcon(R.drawable.ic_resize, MUTED))
+                }, LinearLayout.LayoutParams((18 * dp).toInt(), (18 * dp).toInt()).apply { marginEnd = (10 * dp).toInt() })
+                addView(wIn, LinearLayout.LayoutParams(0, (40 * dp).toInt(), 1f))
+                addView(uiText("×", 15f, MUTED, medium = true).apply {
+                    setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+                })
+                addView(hIn, LinearLayout.LayoutParams(0, (40 * dp).toInt(), 1f))
+                addView(iconButton(R.drawable.ic_swap, "Breite und Höhe tauschen", 40) {
+                    val w = wIn.text.toString()
+                    val h = hIn.text.toString()
+                    syncingInputs = true
+                    wIn.setText(h)
+                    hIn.setText(w)
+                    syncingInputs = false
+                    updateSizeInfo()
+                }.apply {
+                    background = rounded(Color.TRANSPARENT, 10f, BORDER)
+                    layoutParams = (layoutParams as LinearLayout.LayoutParams).apply { marginStart = (8 * dp).toInt(); marginEnd = 0 }
+                })
+            }, gap(8))
+            addView(sizeInfo, gap(6))
+
+            addView(section("Papierfarbe"), gap(18))
+            if (compact) {
+                addView(swatchRow, gap(10))
+                addView(LinearLayout(this@MainActivity).apply {
+                    addView(customColorBtn)
+                }, gap(10))
+            } else {
+                addView(LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(swatchRow, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(customColorBtn)
+                }, gap(10))
+            }
+            setPadding(0, 0, 0, (6 * dp).toInt())
+        }
+
+        applyPreset(0)
+        syncPaper()
+
+        showCard(dialog, LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = (20 * dp).toInt()
+            setPadding(p, p, p, (16 * dp).toInt())
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(FrameLayout(this@MainActivity).apply {
+                    background = rounded(RAISED, 10f, BORDER)
+                    addView(ImageView(this@MainActivity).apply {
+                        setImageDrawable(menuIcon(R.drawable.ic_file_plus, ACCENT))
+                    }, FrameLayout.LayoutParams((20 * dp).toInt(), (20 * dp).toInt(), Gravity.CENTER))
+                }, LinearLayout.LayoutParams((38 * dp).toInt(), (38 * dp).toInt()).apply { marginEnd = (12 * dp).toInt() })
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(uiText("Neues Bild", 18f, TEXT, medium = true))
+                    addView(uiText("Das aktuelle Bild bleibt in der Galerie.", 12f, MUTED))
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            })
+            addView(ScrollView(this@MainActivity).apply {
+                isVerticalScrollBarEnabled = false
+                addView(box)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.END
+                addView(pill("Abbrechen", 0, primary = false) { dialog.dismiss() })
+                addView(pill("Erstellen", R.drawable.ic_plus, primary = true) {
+                    val w = wIn.text.toString().toIntOrNull() ?: 0
+                    val h = hIn.text.toString().toIntOrNull() ?: 0
+                    if (w !in 16..MAX_SIDE || h !in 16..MAX_SIDE || w.toLong() * h > MAX_PIXELS) {
+                        note("Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", long = true)
+                        return@pill
+                    }
+                    try {
+                        saveAutosave(leaving = true)
+                        paintView.newPicture(w, h, paper)
+                        setCurrent(newId())
+                        paintView.onEdit()
+                        changedSinceVersion = false // no version of the empty canvas
+                        dialog.dismiss()
+                    } catch (e: OutOfMemoryError) {
+                        note("Nicht genug Speicher für $w × $h", long = true)
+                    }
+                })
+            }, gap(14))
+        }, 560)
     }
 
     private val customBrushes = ArrayList<Brush>()
@@ -2170,29 +2731,31 @@ class MainActivity : Activity() {
     private fun popover(anchor: View, content: View, widthDp: Int, beside: Boolean = false): PopupWindow {
         val gap = (8 * dp).toInt()
         val margin = (16 * dp).toInt()
-        val windowW = anchor.rootView.width
-        val windowH = anchor.rootView.height
+        val frame = android.graphics.Rect().also { window.decorView.getWindowVisibleDisplayFrame(it) }
+        val windowW = frame.width().coerceAtLeast(1)
+        val windowH = frame.height().coerceAtLeast(1)
         // Never wider than the window (phone).
-        val w = minOf((widthDp * dp).toInt(), windowW - 2 * margin)
+        val w = minOf((widthDp * dp).toInt(), (windowW - 2 * margin).coerceAtLeast(1))
         content.measure(
             View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
-        val at = IntArray(2).also { anchor.getLocationInWindow(it) }
+        val at = IntArray(2).also { anchor.getLocationOnScreen(it) }
         // Below the button it starts at its left edge; either way moved left if it would leave the window.
-        val x = (if (beside) at[0] + anchor.width + gap else at[0]).coerceAtMost(windowW - w - margin).coerceAtLeast(margin)
+        val x = (if (beside) at[0] + anchor.width + gap else at[0])
+            .coerceAtMost(frame.right - w - margin).coerceAtLeast(frame.left + margin)
         val below = at[1] + anchor.height + gap
-        val roomBelow = windowH - below - margin
-        val roomAbove = at[1] - gap - margin
+        val roomBelow = frame.bottom - below - margin
+        val roomAbove = at[1] - frame.top - gap - margin
         // A button near the bottom (phone tool row) opens it above when there is more room there.
         val above = !beside && content.measuredHeight > roomBelow && roomAbove > roomBelow
         val h = when {
             beside -> minOf(content.measuredHeight, windowH - 2 * margin)
             above -> minOf(content.measuredHeight, roomAbove)
             else -> minOf(content.measuredHeight, roomBelow)
-        }
+        }.coerceAtLeast(1)
         val y = when {
-            beside -> at[1].coerceAtMost(windowH - h - margin).coerceAtLeast(margin)
+            beside -> at[1].coerceAtMost(frame.bottom - h - margin).coerceAtLeast(frame.top + margin)
             above -> at[1] - gap - h
             else -> below
         }
@@ -2208,18 +2771,20 @@ class MainActivity : Activity() {
     }
 
     // Editing a built-in brush saves a new own brush; editing an own brush overwrites it.
-    // A card: name and live preview on top, the settings in tabs below, buttons at the bottom. All tab pages are
-    // built at once and the hidden ones are only INVISIBLE, so the card keeps the height of the tallest page.
+    // A card: name and live preview, the settings in tabs, each tab a few boxes of sliders, buttons at the bottom. In a
+    // wide window name and preview (the brush in three sizes) stand left of the settings, else above them. All tab pages
+    // are built at once and the hidden ones are only INVISIBLE, so the card keeps the height of the tallest page.
     // Stamp settings (head, flow, scatter) do nothing on a smooth line, so changing one there switches it to stamps
     // (withStamps) and the change shows at once; those rows look normal. Only rows that do nothing either way
     // (Param.applies false even with stamps) are dimmed, not disabled.
     private fun brushEditor(original: Brush) {
         var edited = original
         val dialog = Dialog(this, R.style.YF_Dialog)
-        // On a phone as wide as the card leaves (window minus card margins and padding).
-        val pw = minOf((456 * dp).toInt(), resources.displayMetrics.widthPixels - (96 * dp).toInt())
-        val ph = (80 * dp).toInt()
-        val preview = ImageView(this)
+        val wide = resources.configuration.screenWidthDp >= 760
+        // Above the settings as wide as the card leaves (window minus card margins and padding).
+        val pw = if (wide) (264 * dp).toInt() else minOf((456 * dp).toInt(), resources.displayMetrics.widthPixels - (96 * dp).toInt())
+        val previews = (if (wide && resources.configuration.screenHeightDp >= 600) listOf(40, 80, 128) else listOf(80))
+            .map { ImageView(this) to (it * dp).toInt() }
         val rows = ArrayList<Pair<View, (Brush) -> Boolean>>()
         // Bring each slider to the brush, after a change elsewhere (the spacing after withStamps).
         val refreshers = ArrayList<() -> Unit>()
@@ -2227,7 +2792,7 @@ class MainActivity : Activity() {
         // Once shown it stays and only changes its text, so the card doesn't jump while a slider is being dragged.
         val smoothNote = uiText("", 12f, MUTED).apply { visibility = View.GONE }
         fun update() {
-            preview.setImageBitmap(brushPreview(edited, paintView.curves, pw, ph, TEXT))
+            for ((v, h) in previews) v.setImageBitmap(brushPreview(edited, paintView.curves, pw, h, TEXT))
             syncing = true
             for (r in refreshers) r()
             syncing = false
@@ -2258,11 +2823,34 @@ class MainActivity : Activity() {
             setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
         }
 
-        val tipRow = column().apply {
-            addView(uiText("Form", 14f, TEXT))
-            addView(segmented(Tip.entries.map { it.label }, edited.tip.ordinal) {
-                change(edited.copy(tip = Tip.entries[it]), TIPPED)
-            }, gap(8))
+        // The tips as small sample strokes.
+        val tipRow = LinearLayout(this).apply {
+            val tiles = Tip.entries.map { tip ->
+                column().apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    setPadding(0, (8 * dp).toInt(), 0, (6 * dp).toInt())
+                    foreground = highlight(10f)
+                    springy()
+                    contentDescription = "Form ${tip.label}"
+                    val sample = Brush("", tip = tip, spacing = if (tip == Tip.SPLATTER) 0.4f else 0.08f, followStroke = tip == Tip.BRISTLE, pressureSize = 0f)
+                    addView(ImageView(context).apply {
+                        setImageBitmap(brushPreview(sample, Curves(), (44 * dp).toInt(), (30 * dp).toInt(), TEXT))
+                    }, LinearLayout.LayoutParams((44 * dp).toInt(), (30 * dp).toInt()))
+                    addView(uiText(tip.label, 12f, TEXT).apply { setSingleLine() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = (4 * dp).toInt() })
+                }
+            }
+            fun mark() = tiles.forEachIndexed { i, v ->
+                v.isSelected = i == edited.tip.ordinal
+                v.background = rounded(SURFACE, 10f).apply { if (v.isSelected) setStroke((2 * dp).toInt(), ACCENT) }
+            }
+            tiles.forEachIndexed { i, v ->
+                v.setOnClickListener {
+                    change(edited.copy(tip = Tip.entries[i]), TIPPED)
+                    mark()
+                }
+                addView(v, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (i > 0) marginStart = (6 * dp).toInt() })
+            }
+            mark()
         }
         rows += tipRow to TIPPED
         val followRow = switchRow("Winkel folgt der Strichrichtung", edited.followStroke) {
@@ -2273,7 +2861,7 @@ class MainActivity : Activity() {
         // Name and value on one line, the hint below, then the slider. Steps of 1 % or 1°.
         fun sliderRow(p: Param) = column().apply {
             val scale = if (p.degrees) 1f else 100f
-            val value = uiText("", 13f, MUTED)
+            val value = uiText("", 13f, TEXT, medium = true)
             fun show() {
                 val v = p.get(edited)
                 value.text = if (p.degrees) "${v.roundToInt()}°" else "${(v * 100).roundToInt()} %"
@@ -2285,15 +2873,23 @@ class MainActivity : Activity() {
             })
             if (p.hint.isNotEmpty()) addView(uiText(p.hint, 12f, MUTED))
             val bar = SeekBar(this@MainActivity).apply {
+                val r = (10 * dp).toInt()
+                // Before max and progress: setting it resets the level it draws.
+                progressDrawable = SliderTrack((MUTED and 0xFFFFFF) or 0x4D000000, ACCENT, -p.min / (p.max - p.min), 6 * dp, r.toFloat())
+                thumb = rounded(ACCENT, 10f).apply {
+                    setSize(2 * r, 2 * r)
+                    setStroke((3 * dp).toInt(), RAISED) // a gap between thumb and track
+                }
+                thumbOffset = r
+                splitTrack = false
+                background = null
+                setPadding(r, 0, r, 0)
                 max = ((p.max - p.min) * scale).roundToInt()
                 progress = ((p.get(edited) - p.min) * scale).roundToInt()
-                progressTintList = ColorStateList.valueOf(ACCENT)
-                thumbTintList = ColorStateList.valueOf(ACCENT)
-                progressBackgroundTintList = ColorStateList.valueOf(BORDER)
                 contentDescription = p.label
                 onChange { if (!syncing) change(p.set(edited, p.min + it / scale), p.applies) }
             }
-            addView(bar, gap(4))
+            addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, (36 * dp).toInt()))
             refreshers += {
                 show()
                 bar.progress = ((p.get(edited) - p.min) * scale).roundToInt()
@@ -2301,62 +2897,41 @@ class MainActivity : Activity() {
             rows += this to p.applies
         }
 
-        // Which pen input the brush reacts to, on top of "Dynamik". Off = as if constant: full pressure, an upright
-        // pen, no speed; the amounts below stay for when it's on again.
-        val inputRows = listOf(
-            switchRow("Druck", edited.usePressure, "Aus: jeder Strich wie mit vollem Druck") {
-                edited = edited.copy(usePressure = it)
-                update()
-            },
-            switchRow("Neigung", edited.useTilt, "Aus: wie mit aufrecht gehaltenem Stift") {
-                edited = edited.copy(useTilt = it)
-                update()
-            },
-            switchRow("Tempo", edited.useSpeed, "Aus: schnelle und langsame Striche gleich") {
-                edited = edited.copy(useSpeed = it)
-                update()
-            },
-        )
+        // Which pen input the brush reacts to: a switch in the title of its box under "Dynamik". Off = as if constant:
+        // full pressure, an upright pen, no speed; the amounts below stay for when it's on again.
+        fun inputSwitch(label: String, on: Boolean, hint: String, set: (Boolean) -> Brush) = switchRow(label, on, hint) {
+            edited = set(it)
+            update()
+        }
+        fun title(card: String) = when (card) {
+            "Druck" -> inputSwitch(card, edited.usePressure, "Aus: jeder Strich wie mit vollem Druck") { edited.copy(usePressure = it) }
+            "Neigung" -> inputSwitch(card, edited.useTilt, "Aus: wie mit aufrecht gehaltenem Stift") { edited.copy(useTilt = it) }
+            "Tempo" -> inputSwitch(card, edited.useSpeed, "Aus: schnelle und langsame Striche gleich") { edited.copy(useSpeed = it) }
+            else -> uiText(card, 12f, MUTED, medium = true)
+        }
 
-        val pages = BRUSH_PARAMS.mapIndexed { i, (name, params) ->
+        val pages = BRUSH_PARAMS.mapIndexed { i, (_, cards) ->
             column().apply {
-                if (i == 0) {
-                    addView(smoothNote, gap(12))
-                    addView(tipRow, gap(12))
-                }
-                if (name == "Dynamik") for (row in inputRows) addView(row, gap(10))
-                for (p in params) addView(sliderRow(p), gap(14))
-                if (i == 0) addView(followRow, gap(10))
-                setPadding(0, 0, 0, (8 * dp).toInt())
+                if (i == 0) addView(smoothNote, gap(12))
+                for ((name, params) in cards) addView(column().apply {
+                    background = rounded(RAISED, 14f)
+                    setPadding((16 * dp).toInt(), (12 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
+                    addView(title(name))
+                    if (name == "Form") addView(tipRow, gap(8))
+                    for (p in params) addView(sliderRow(p), gap(10))
+                    if (name == "Ausrichtung") addView(followRow, gap(4))
+                }, gap(12))
             }
         }
         val scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             addView(FrameLayout(this@MainActivity).apply { pages.forEach { addView(it) } })
         }
-        val tabs = ArrayList<TextView>()
         fun showTab(n: Int) {
             pages.forEachIndexed { i, v -> v.visibility = if (i == n) View.VISIBLE else View.INVISIBLE }
-            tabs.forEachIndexed { i, t ->
-                t.setTextColor(if (i == n) TEXT else MUTED)
-                t.background = if (i != n) null else LayerDrawable(arrayOf(rounded(ACCENT, 1f))).apply {
-                    setLayerGravity(0, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
-                    setLayerHeight(0, (2 * dp).toInt())
-                }
-            }
             scroll.scrollTo(0, 0)
         }
-        val tabBar = LinearLayout(this).apply {
-            BRUSH_PARAMS.forEachIndexed { i, (name, _) ->
-                addView(uiText(name, 14f, MUTED, medium = true).apply {
-                    gravity = Gravity.CENTER
-                    setPadding((14 * dp).toInt(), 0, (14 * dp).toInt(), 0)
-                    foreground = highlight(8f)
-                    setOnClickListener { showTab(i) }
-                    tabs += this
-                }, LinearLayout.LayoutParams(WRAP_CONTENT, (40 * dp).toInt()))
-            }
-        }
+        val tabBar = segmented(BRUSH_PARAMS.map { it.first }, 0) { showTab(it) }
 
         fun save() {
             val name = uniqueBrushName(nameIn.text.toString().trim().ifEmpty { "Eigener Pinsel" }, original.takeIf { it.custom })
@@ -2378,27 +2953,38 @@ class MainActivity : Activity() {
         val card = column().apply {
             val p = (20 * dp).toInt()
             setPadding(p, p, p, (16 * dp).toInt())
-            addView(LinearLayout(this@MainActivity).apply {
-                gravity = Gravity.CENTER_VERTICAL
+            val look = column().apply {
+                addView(uiText(if (original.custom) "Pinsel bearbeiten" else "Neuer Pinsel", 18f, TEXT, medium = true))
+                addView(uiText(
+                    if (original.custom) "Bisherige Striche behalten ihre Einstellungen."
+                    else "Aus der Vorlage „${original.name}“, die bleibt unverändert.",
+                    12f, MUTED,
+                ), gap(2))
+                addView(nameIn, LinearLayout.LayoutParams(MATCH_PARENT, (44 * dp).toInt()).apply { topMargin = (14 * dp).toInt() })
                 addView(column().apply {
-                    addView(uiText(if (original.custom) "Pinsel bearbeiten" else "Neuer Pinsel", 18f, TEXT, medium = true))
-                    addView(uiText(
-                        if (original.custom) "Bisherige Striche behalten ihre Einstellungen."
-                        else "Aus der Vorlage „${original.name}“, die bleibt unverändert.",
-                        12f, MUTED,
-                    ), gap(2))
-                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                addView(nameIn, LinearLayout.LayoutParams((200 * dp).toInt(), (44 * dp).toInt()).apply { marginStart = (12 * dp).toInt() })
-            })
-            addView(FrameLayout(this@MainActivity).apply {
-                background = rounded(RAISED, 12f)
-                setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt())
-                addView(preview, FrameLayout.LayoutParams(pw, ph, Gravity.CENTER))
-            }, gap(16))
-            addView(tabBar, gap(12))
-            addView(View(this@MainActivity).apply { setBackgroundColor(BORDER) }, LinearLayout.LayoutParams(MATCH_PARENT, dp.toInt().coerceAtLeast(1)))
-            // Shrinks and scrolls when the window is too low for the tallest page.
-            addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+                    gravity = Gravity.CENTER
+                    background = rounded(RAISED, 14f)
+                    setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt())
+                    previews.forEachIndexed { i, (v, h) ->
+                        addView(v, LinearLayout.LayoutParams(pw, h).apply { if (i > 0) topMargin = (36 * dp).toInt() })
+                    }
+                }, if (wide) LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = (12 * dp).toInt() } else gap(12))
+            }
+            // The pages shrink and scroll when the window is too low for the tallest one.
+            val settings = column().apply {
+                addView(tabBar)
+                addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            }
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                if (wide) {
+                    addView(look, LinearLayout.LayoutParams((288 * dp).toInt(), MATCH_PARENT))
+                    addView(settings, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { marginStart = (20 * dp).toInt() })
+                } else {
+                    addView(look)
+                    addView(settings, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = (12 * dp).toInt() })
+                }
+            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(LinearLayout(this@MainActivity).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 if (original.custom) addView(pill("Löschen", R.drawable.ic_trash, primary = false) { dialog.dismiss(); delete() }.apply {
@@ -2413,7 +2999,7 @@ class MainActivity : Activity() {
         }
         showTab(0)
         update()
-        showCard(dialog, card, 560)
+        showCard(dialog, card, if (wide) 860 else 560)
     }
 
     // App settings: what fingers and the pen's side button do, pen calibration, light or dark. Every change applies
@@ -2598,13 +3184,20 @@ class MainActivity : Activity() {
                 Tile("Ausschneiden", R.drawable.ic_scissors) { pv.selectionToLayer(cut = true) },
                 Tile("Alle Ebenen kopieren", R.drawable.ic_layers) { pv.selectionToLayer(merged = true) },
             )).takeIf { sel },
+            // Which layers transform, distort and warp lift (copy and cut stay with the active layer).
+            ("Transformieren für" to listOfNotNull(
+                Tile(TransformScope.LAYER.label, R.drawable.ic_image,selected = pv.transformScope == TransformScope.LAYER) { pv.transformScope = TransformScope.LAYER },
+                Tile(TransformScope.GROUP.label, R.drawable.ic_folder, selected = pv.transformScope == TransformScope.GROUP) { pv.transformScope = TransformScope.GROUP }
+                    .takeIf { pv.layers[pv.active].group != null },
+                Tile(TransformScope.ALL.label, R.drawable.ic_layers, selected = pv.transformScope == TransformScope.ALL) { pv.transformScope = TransformScope.ALL },
+            )).takeIf { pv.layers.size > 1 },
             ("Bearbeiten" + what) to listOfNotNull(
                 Tile(TransformKind.FREE.label, R.drawable.ic_move) { pv.startTransform(TransformKind.FREE) },
                 Tile(TransformKind.DISTORT.label, R.drawable.ic_distort) { pv.startTransform(TransformKind.DISTORT) },
                 Tile(TransformKind.WARP.label, R.drawable.ic_warp) { pv.startTransform(TransformKind.WARP) },
-                Tile("Kopieren", R.drawable.ic_copy) { pv.copySelection() },
-                Tile("Ausschneiden", R.drawable.ic_scissors) { pv.cutSelection() },
-                Tile("Einfügen (neue Ebene)", R.drawable.ic_clipboard) { pv.paste() }.takeIf { pv.hasClipboard },
+                Tile("Kopieren", R.drawable.ic_copy) { pv.copySelection()?.let { copyToSystem(it) } },
+                Tile("Ausschneiden", R.drawable.ic_scissors) { pv.cutSelection()?.let { copyToSystem(it) } },
+                Tile("Einfügen (neue Ebene)", R.drawable.ic_clipboard) { pasteClip() }.takeIf { pv.hasClipboard || clipHasImage() },
             ),
         ))
     }
@@ -2766,7 +3359,8 @@ class MainActivity : Activity() {
             .setCancelable(false)
             .show()
         paintView.applyFilter(kind, params) { error ->
-            wait.dismiss()
+            runCatching { if (wait.isShowing) wait.dismiss() }
+            if (isFinishing || isDestroyed) return@applyFilter
             if (error != null) note("${kind.label} fehlgeschlagen: ${error.message ?: error.javaClass.simpleName}", long = true)
             paintView.onChange()
         }
@@ -2970,13 +3564,13 @@ class MainActivity : Activity() {
             while (recentBar.childCount > shown.size) recentBar.removeViewAt(shown.size)
             recentDivider.visibility = if (shown.isEmpty()) View.GONE else View.VISIBLE
         }
-        shown.forEachIndexed { i, c -> setSwatch(recentBar.getChildAt(i), c, !paintView.eraser && c == paintView.color) }
+        shown.forEachIndexed { i, c -> setSwatch(recentBar.getChildAt(i), c, !paintView.erasingActive && c == paintView.color) }
     }
 
     // Every brush, and the eraser, keeps its own size and opacity: when the current one changes, the values it had
     // last come back (a brush without any keeps the current ones).
     private fun followBrush() {
-        val key = if (paintView.eraser) ERASER_SIZE_KEY else paintView.brush.name
+        val key = if (paintView.erasingActive) ERASER_SIZE_KEY else paintView.brush.name
         if (key == sizeKey) return
         brushSizes[sizeKey] = paintView.size
         brushOpacities[sizeKey] = paintView.opacity
@@ -3105,12 +3699,23 @@ class MainActivity : Activity() {
         paintView.onChange()
     }
 
-    // Text at document point (x, y): it becomes a new layer in free transform.
+    // Text at document point (x, y): it becomes a new layer in free transform. On a text layer that is still text,
+    // its text is edited instead, in its place.
     private fun textDialog(x: Float, y: Float) {
+        val editing = paintView.textAt(x, y)
+        val old = editing?.let { paintView.textOf(it) }
+        if (old != null) {
+            textSize = old.size
+            textFont = FONTS.indexOfFirst { it.second == old.family }.coerceAtLeast(0)
+            textBold = old.bold
+        }
         val input = EditText(this).apply {
             hint = "Text"
             minLines = 2
+            old?.let { setText(it.text) }
         }
+        // Editing keeps the text's color unless asked; the color may have changed since it was placed.
+        val recolor = CheckBox(this).apply { text = "Aktuelle Farbe nehmen" }.takeIf { old != null && old.color != paintView.color }
         val sizeLabel = TextView(this)
         fun showSize() { sizeLabel.text = "Größe: ${textSize.roundToInt()} px" }
         showSize()
@@ -3139,12 +3744,14 @@ class MainActivity : Activity() {
             })
             addView(HorizontalScrollView(this@MainActivity).apply { addView(fonts) })
             addView(bold)
-            addView(TextView(this@MainActivity).apply {
-                text = "Danach mit dem Stift verschieben, mit zwei Fingern drehen und skalieren, Auswahl ▸ Fertig."
+            recolor?.let { addView(it) }
+            if (old == null) addView(TextView(this@MainActivity).apply {
+                text = "Danach mit dem Stift verschieben, mit zwei Fingern drehen und skalieren, Auswahl ▸ Fertig. " +
+                    "Später mit dem Text-Werkzeug darauf tippen, um ihn zu ändern."
             })
         }
         AlertDialog.Builder(this)
-            .setTitle("Text")
+            .setTitle(if (old != null) "Text ändern" else "Text")
             .setView(ScrollView(this).apply { addView(padded(box)) })
             .setPositiveButton("OK") { _, _ ->
                 val text = input.text.toString().trimEnd()
@@ -3152,9 +3759,11 @@ class MainActivity : Activity() {
                 textBold = bold.isChecked
                 if (text.isBlank()) return@setPositiveButton
                 try {
-                    val face = Typeface.create(FONTS[textFont].second, if (textBold) Typeface.BOLD else Typeface.NORMAL)
-                    val (b, pad) = textBitmap(text, textSize, paintView.color, face)
-                    paintView.placeImage(b, x - pad, y - pad, "Text: ${text.lines().first().take(16)}")
+                    val family = FONTS[textFont].second
+                    val color = if (old != null && recolor?.isChecked != true) old.color else paintView.color
+                    val (b, pad) = textBitmap(text, textSize, color, Typeface.create(family, if (textBold) Typeface.BOLD else Typeface.NORMAL))
+                    val spec = TextSpec(text, textSize, color, family, textBold, pad, b.width, b.height, Matrix())
+                    if (editing != null) paintView.editText(editing, spec, b) else paintView.placeImage(b, x - pad, y - pad, textName(text), spec)
                     b.recycle()
                 } catch (e: Throwable) {
                     note("Text geht nicht: ${e.message ?: e.javaClass.simpleName}", long = true)
@@ -3217,11 +3826,19 @@ class MainActivity : Activity() {
     // Also save when the app leaves the screen; Android may kill it any time after onStop.
     override fun onStop() {
         super.onStop()
+        if (sizeKey.isNotEmpty()) {
+            brushSizes[sizeKey] = paintView.size
+            brushOpacities[sizeKey] = paintView.opacity
+        }
+        val brushSize = brushSizes[paintView.brush.name] ?: paintView.size
+        val brushOpacity = brushOpacities[paintView.brush.name] ?: paintView.opacity
         prefs.edit()
             .putInt("color", paintView.color)
-            .putFloat("size", paintView.size)
-            .putFloat("opacity", paintView.opacity)
+            .putFloat("size", brushSize)
+            .putFloat("opacity", brushOpacity)
             .putString("brush", paintView.brush.name)
+            .putString("brushSizes", JSONObject(brushSizes as Map<*, *>).toString())
+            .putString("brushOpacities", JSONObject(brushOpacities as Map<*, *>).toString())
             .putFloat("curvePressure", paintView.curves.pressure)
             .putFloat("curveTilt", paintView.curves.tilt)
             .putFloat("curveVelocity", paintView.curves.velocity)
@@ -3239,7 +3856,8 @@ class MainActivity : Activity() {
     // leaving: the picture is left (another one opens, the app goes to the background), so a change since the
     // last version becomes a version. versionName: a save point the user asked for; it is always made and kept.
     private fun saveAutosave(leaving: Boolean = false, versionName: String? = null) {
-        if (!restored || paintView.layers.isEmpty()) return
+        if (versionName != null) blank = false
+        if (!restored || blank || paintView.layers.isEmpty()) return
         val project = paintView.snapshot(forSave = true)
         val thumb = paintView.preview(THUMB_SIDE)
         val id = currentId
@@ -3272,14 +3890,19 @@ class MainActivity : Activity() {
     }
 
     // Save queue: copies the saved picture into its versions, then drops the oldest automatic ones.
-    private fun addVersion(id: String, time: Long, name: String?) {
+    // preserve: optional version file being restored right now that must not be pruned.
+    private fun addVersion(id: String, time: Long, name: String?, preserve: File? = null) {
         val dir = versionsDir(id).apply { mkdirs() }
         val tmp = File(dir, "$time.tmp")
         pictureFile(id).copyTo(tmp, overwrite = true)
         thumbFile(id).takeIf { it.exists() }?.copyTo(File(dir, "$time.png"), overwrite = true)
         if (name != null) File(dir, "$time.name").writeText(name.take(100))
         tmp.renameTo(File(dir, "$time.yfpaint"))
-        versionList(id).filter { !File(dir, "${it.nameWithoutExtension}.name").exists() }.drop(MAX_AUTO_VERSIONS).forEach { deleteVersion(it) }
+        versionList(id)
+            .filter { !File(dir, "${it.nameWithoutExtension}.name").exists() }
+            .drop(MAX_AUTO_VERSIONS)
+            .filter { preserve == null || it.name != preserve.name }
+            .forEach { deleteVersion(it) }
     }
 
     // A picture's versions, newest first.
@@ -3293,12 +3916,12 @@ class MainActivity : Activity() {
     // Save queue: keeps the picture's saved state as a version unless the newest version was made after the
     // last save (so it is that state), so restoring an older version never loses the current one.
     // (Comparing bytes doesn't work: every save writes new zip timestamps.)
-    private fun keepCurrentAsVersion(id: String) {
+    private fun keepCurrentAsVersion(id: String, preserve: File? = null) {
         val file = pictureFile(id)
         if (!file.exists()) return
         val newest = versionList(id).firstOrNull()
         if (newest != null && newest.lastModified() >= file.lastModified()) return
-        addVersion(id, System.currentTimeMillis(), null)
+        addVersion(id, System.currentTimeMillis(), null, preserve)
     }
 
     // Versions of a gallery picture: tap one to restore it (the current state becomes a version first, so this
@@ -3308,7 +3931,7 @@ class MainActivity : Activity() {
         val format = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.GERMANY)
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         lateinit var dialog: AlertDialog
-        fun reopen() = autosaveQueue.execute { runOnUiThread { versionsDialog(id) } }
+        fun reopen() = autosaveQueue.execute { runOnUiThread { if (!isFinishing && !isDestroyed) versionsDialog(id) } }
         for (v in versions) {
             val time = v.nameWithoutExtension.toLongOrNull() ?: 0L
             val nameFile = File(v.parentFile, "${v.nameWithoutExtension}.name")
@@ -3459,7 +4082,7 @@ class MainActivity : Activity() {
         }
         autosaveQueue.execute {
             val result = runCatching {
-                keepCurrentAsVersion(id)
+                keepCurrentAsVersion(id, preserve = v)
                 if (open) {
                     v.inputStream().use { readProject(it) }
                 } else {
@@ -3474,6 +4097,7 @@ class MainActivity : Activity() {
                 result.onSuccess { p ->
                     if (p != null && id == currentId) {
                         paintView.load(p)
+                        blank = false
                         saveAutosave()
                         changedSinceVersion = false
                     }
@@ -3486,47 +4110,147 @@ class MainActivity : Activity() {
     }
 
     // Main menu: all pictures, newest change first, full screen. Tap = open (the open one: back to it),
-    // ⋯ or long press = rename, versions, duplicate, delete. Back closes it.
+    // ⋯ or long press = rename, versions, duplicate, delete (moves to trash for TRASH_RETENTION_DAYS). Back closes it
+    // (or leaves the trash view back to the gallery).
     private fun gallery() {
-        val dialog = Dialog(this, R.style.YF_Gallery)
+        var showingTrash = false
+        var trashCount = 0
+        lateinit var setTrashMode: (Boolean) -> Unit
+        val dialog = object : Dialog(this, R.style.YF_Gallery) {
+            @Suppress("DEPRECATION")
+            override fun onBackPressed() {
+                if (showingTrash) setTrashMode(false) else super.onBackPressed()
+            }
+        }
+        val backCallback = if (Build.VERSION.SDK_INT >= 33) android.window.OnBackInvokedCallback { setTrashMode(false) } else null
+        var backRegistered = false
+        fun syncBackCallback() {
+            if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
+                if (showingTrash && !backRegistered) {
+                    dialog.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback
+                    )
+                    backRegistered = true
+                } else if (!showingTrash && backRegistered) {
+                    dialog.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
+                    backRegistered = false
+                }
+            }
+        }
+        dialog.setOnDismissListener {
+            if (Build.VERSION.SDK_INT >= 33 && backCallback != null && backRegistered) {
+                runCatching { dialog.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback) }
+                backRegistered = false
+            }
+        }
         val metrics = resources.displayMetrics
-        val cols = if (metrics.widthPixels / dp >= 900) 3 else 2
+        val wideHeader = metrics.widthPixels / dp >= 900
+        val cols = if (wideHeader) 3 else 2
         val side = ((if (compact) 16 else 40) * dp).toInt()
         val gap = ((if (compact) 16 else 24) * dp).toInt()
         val cellW = (metrics.widthPixels - 2 * side - (cols - 1) * gap) / cols
         // All cards are children of one grid (half the gap as margin on each side), so its layout transition lets
         // them come, go and move up into a gap.
         val grid = GridLayout(this).apply { columnCount = cols }
-        val count = uiText("", 13f, MUTED).apply { setPadding((14 * dp).toInt(), 0, 0, 0) }
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(grid)
+        }
+        val title = uiText("Galerie", 28f, TEXT, medium = true).apply { letterSpacing = -0.02f }
+        val count = uiText("", 13f, MUTED).apply {
+            if (!wideHeader) setPadding(0, (2 * dp).toInt(), 0, 0) else setPadding((14 * dp).toInt(), 0, 0, 0)
+        }
         val cards = HashMap<String, View>()
         lateinit var fill: (String?) -> Unit
-        // The pictures, the open one first, then the newest. Cards of pictures that stay are kept; renamed: that card
-        // is made again in place, without animation.
+        val trashBtn = pill("Papierkorb", R.drawable.ic_trash, primary = false) { setTrashMode(true) }
+        val galleryBtn = pill("Galerie", R.drawable.ic_image, primary = false) { setTrashMode(false) }.apply { visibility = View.GONE }
+        val emptyBtn = pill(if (!wideHeader) "Papierkorb leeren" else "Leeren", R.drawable.ic_trash, primary = false) {
+            AlertDialog.Builder(this@MainActivity)
+                .setMessage("Alle ${pictures(trashCount)} im Papierkorb endgültig löschen? Das lässt sich nicht rückgängig machen.")
+                .setPositiveButton("Leeren") { _, _ ->
+                    autosaveQueue.execute {
+                        emptyTrash(trashDir)
+                        runOnUiThread {
+                            if (dialog.isShowing) fill(null)
+                            note("Papierkorb geleert")
+                        }
+                    }
+                }
+                .setNegativeButton("Abbrechen", null)
+                .show()
+        }.apply {
+            setTextColor(DANGER)
+            compoundDrawableTintList = ColorStateList.valueOf(DANGER)
+            background = rounded(Color.TRANSPARENT, 10f, DANGER)
+            visibility = View.GONE
+            if (!wideHeader) layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, (40 * dp).toInt()).apply { topMargin = (10 * dp).toInt() }
+        }
+        setTrashMode = { trash ->
+            if (showingTrash != trash) {
+                showingTrash = trash
+                syncBackCallback()
+                val transition = grid.layoutTransition
+                grid.layoutTransition = null
+                cards.clear()
+                grid.removeAllViews()
+                scroll.scrollTo(0, 0)
+                fill(null)
+                grid.post { grid.layoutTransition = transition ?: Motion.smoothLayout() }
+            }
+        }
+        // The pictures, the open one first, then the newest (or trashed pictures, newest deleted first).
+        // Cards of pictures that stay are kept; renamed: that card is made again in place, without animation.
         fill = { renamed ->
-            val ids = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
-                .sortedByDescending { if (it.nameWithoutExtension == currentId) Long.MAX_VALUE else it.lastModified() }
-                .map { it.nameWithoutExtension }
-                .ifEmpty { listOf(currentId) }
-            fun newCard(id: String) = pictureCard(id, cellW * 10 / 16, dialog, fill).also { cards[id] = it }
+            val trashed = listTrash(trashDir)
+            trashCount = trashed.size
+            trashBtn.text = if (trashCount > 0) "Papierkorb ($trashCount)" else "Papierkorb"
+            trashBtn.visibility = if (showingTrash) View.GONE else View.VISIBLE
+            galleryBtn.visibility = if (showingTrash) View.VISIBLE else View.GONE
+            emptyBtn.visibility = if (showingTrash && trashCount > 0) View.VISIBLE else View.GONE
+            title.text = if (showingTrash) "Papierkorb" else "Galerie"
             fun params() = GridLayout.LayoutParams().apply {
                 width = cellW
                 setMargins(gap / 2, 0, gap / 2, (28 * dp).toInt())
             }
-            renamed?.let { cards.remove(it) }?.let { old ->
-                val transition = grid.layoutTransition
-                grid.layoutTransition = null
-                val i = grid.indexOfChild(old)
-                grid.removeViewAt(i)
-                grid.addView(newCard(renamed), i, params())
-                grid.layoutTransition = transition
+            if (!showingTrash) {
+                val saved = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
+                    .sortedByDescending { it.lastModified() }.map { it.nameWithoutExtension }
+                // A new picture may not be saved yet.
+                val ids = if (blank) saved else (listOf(currentId) + saved).distinct()
+                fun newCard(id: String) = pictureCard(id, cellW * 10 / 16, dialog, fill).also { cards[id] = it }
+                renamed?.let { cards.remove(it) }?.let { old ->
+                    val transition = grid.layoutTransition
+                    grid.layoutTransition = null
+                    val i = grid.indexOfChild(old)
+                    grid.removeViewAt(i)
+                    grid.addView(newCard(renamed), i, params())
+                    grid.layoutTransition = transition
+                }
+                cards.keys.filter { it !in ids }.forEach { grid.removeView(cards.remove(it)) }
+                val order = ids.mapIndexed { k, id -> cards[id] ?: newCard(id).also { grid.addView(it, minOf(k, grid.childCount), params()) } }
+                if ((0 until grid.childCount).map { grid.getChildAt(it) } != order) order.forEach { grid.bringChildToFront(it) }
+                count.text = if (ids.isEmpty()) "Keine Bilder" else "${pictures(ids.size)} · alles automatisch gespeichert"
+            } else {
+                val ids = trashed.map { it.id }
+                val byId = trashed.associateBy { it.id }
+                fun newCard(id: String) = trashedCard(byId.getValue(id), cellW * 10 / 16, fill).also { cards[id] = it }
+                cards.keys.filter { it !in ids }.forEach { grid.removeView(cards.remove(it)) }
+                val order = ids.mapIndexed { k, id -> cards[id] ?: newCard(id).also { grid.addView(it, minOf(k, grid.childCount), params()) } }
+                if ((0 until grid.childCount).map { grid.getChildAt(it) } != order) order.forEach { grid.bringChildToFront(it) }
+                count.text = if (trashed.isEmpty()) {
+                    "Papierkorb ist leer · gelöschte Bilder bleiben $TRASH_RETENTION_DAYS Tage"
+                } else {
+                    "${pictures(trashed.size)} · nach $TRASH_RETENTION_DAYS Tagen automatisch gelöscht"
+                }
             }
-            cards.keys.filter { it !in ids }.forEach { grid.removeView(cards.remove(it)) }
-            val order = ids.mapIndexed { k, id -> cards[id] ?: newCard(id).also { grid.addView(it, minOf(k, grid.childCount), params()) } }
-            if ((0 until grid.childCount).map { grid.getChildAt(it) } != order) order.forEach { grid.bringChildToFront(it) }
-            count.text = "${pictures(ids.size)} · alles automatisch gespeichert"
         }
         fill(null)
-        val wordmark = SpannableString("YF Paint").apply { setSpan(StyleSpan(Typeface.BOLD), 0, 2, 0) }
+        autosaveQueue.execute {
+            if (runCatching { purgeExpiredTrash(trashDir) }.getOrDefault(0) > 0) {
+                runOnUiThread { if (dialog.isShowing) fill(null) }
+            }
+        }
+        val wordmark = SpannableString("YFPaint").apply { setSpan(StyleSpan(Typeface.BOLD), 0, 2, 0) }
         // fitsSystemWindows replaces a view's padding with the insets, so it sits on a wrapper around the padded column.
         dialog.setContentView(FrameLayout(this).apply { fitsSystemWindows = true }.also { it.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3536,7 +4260,7 @@ class MainActivity : Activity() {
                 addView(ImageView(this@MainActivity).apply {
                     setImageResource(R.drawable.logo)
                     scaleType = ImageView.ScaleType.FIT_CENTER
-                    contentDescription = "YF Paint"
+                    contentDescription = "YFPaint"
                 }, LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt()))
                 // Phone: no room for the wordmark, and "Öffnen" is an icon.
                 addView(uiText("", 22f, TEXT).apply {
@@ -3563,16 +4287,34 @@ class MainActivity : Activity() {
                 })
                 addView(pill("Neues Bild", R.drawable.ic_plus, primary = true) { dialog.dismiss(); newPictureDialog() })
             })
-            // Title and count share a baseline (LinearLayout aligns baselines by default).
-            addView(LinearLayout(this@MainActivity).apply {
-                setPadding(0, (28 * dp).toInt(), 0, (20 * dp).toInt())
-                addView(uiText("Galerie", 28f, TEXT, medium = true).apply { letterSpacing = -0.02f })
-                addView(count)
-            })
-            addView(ScrollView(this@MainActivity).apply {
-                isVerticalScrollBarEnabled = false
-                addView(grid)
-            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply {
+            if (!wideHeader) {
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, ((if (compact) 20 else 28) * dp).toInt(), 0, (16 * dp).toInt())
+                    addView(LinearLayout(this@MainActivity).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(title, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                        addView(trashBtn)
+                        addView(galleryBtn)
+                    })
+                    addView(count)
+                    addView(emptyBtn)
+                })
+            } else {
+                addView(LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, (28 * dp).toInt(), 0, (20 * dp).toInt())
+                    // Title and count share a baseline (LinearLayout aligns baselines by default).
+                    addView(LinearLayout(this@MainActivity).apply {
+                        addView(title)
+                        addView(count)
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(trashBtn)
+                    addView(galleryBtn)
+                    addView(emptyBtn)
+                })
+            }
+            addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply {
                 // The cards' half-gap margins reach into the side padding.
                 marginStart = -gap / 2
                 marginEnd = -gap / 2
@@ -3728,25 +4470,103 @@ class MainActivity : Activity() {
         },
         Tile("Löschen", R.drawable.ic_trash, danger = true) {
             if (id == currentId) {
-                note("Das geöffnete Bild lässt sich nicht löschen. Erst ein anderes öffnen.", long = true)
-            } else {
-                AlertDialog.Builder(this@MainActivity)
-                    .setMessage("Dieses Bild endgültig löschen? Das lässt sich nicht rückgängig machen.")
-                    .setPositiveButton("Löschen") { _, _ ->
-                        autosaveQueue.execute {
-                            pictureFile(id).delete()
-                            thumbFile(id).delete()
-                            nameFile(id).delete()
-                            framesDir(id).deleteRecursively()
-                            versionsDir(id).deleteRecursively()
-                            runOnUiThread { refill(null) }
-                        }
-                    }
-                    .setNegativeButton("Abbrechen", null)
-                    .show()
+                saveAutosave()
+                if (!blankCanvas()) return@Tile
+            }
+            autosaveQueue.execute {
+                val moved = movePictureToTrash(picturesDir, trashDir, id)
+                runOnUiThread {
+                    refill(null)
+                    if (moved) note("In den Papierkorb verschoben")
+                }
             }
         },
     )))
+
+    // One trashed picture: thumbnail, name and days remaining before automatic permanent deletion.
+    private fun trashedCard(item: TrashedPicture, thumbH: Int, refill: (String?) -> Unit): View {
+        val name = trashNameOf(trashDir, item.id)
+        val daysText = if (item.daysLeft <= 1) "Noch 1 Tag" else "Noch ${item.daysLeft} Tage"
+        val image = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageBitmap(BitmapFactory.decodeFile(trashThumbFile(trashDir, item.id).path))
+        }
+        val thumb = FrameLayout(this).apply {
+            background = rounded(Color.WHITE, 14f, BORDER)
+            clipToOutline = true
+            foreground = highlight(14f)
+            addView(image, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            contentDescription = "Optionen für gelöschtes Bild ${name ?: "ohne Namen"}"
+            setOnClickListener { trashPictureMenu(it, item.id, refill) }
+            setOnLongClickListener { trashPictureMenu(it, item.id, refill); true }
+            springy(0.97f)
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(thumb, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (10 * dp).toInt(), 0, 0)
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(uiText(name ?: "Ohne Namen", 14f, if (name != null) TEXT else MUTED, medium = true).apply {
+                        setSingleLine()
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    addView(uiText(daysText, 12f, MUTED))
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(iconButton(R.drawable.ic_more, "Optionen für ${name ?: "Bild"}", 36) { trashPictureMenu(it, item.id, refill) }.apply {
+                    imageTintList = ColorStateList.valueOf(MUTED)
+                })
+            })
+        }
+    }
+
+    private fun trashPictureMenu(anchor: View, id: String, refill: (String?) -> Unit) = gridMenu(anchor, listOf("Papierkorb" to listOf(
+        Tile("Wieder\u00ADherstellen", R.drawable.ic_archive_restore) {
+            autosaveQueue.execute {
+                val restoredId = restorePictureFromTrash(picturesDir, trashDir, id)
+                runOnUiThread {
+                    if (restoredId != null) {
+                        refill(null)
+                        note("Bild wiederhergestellt")
+                    } else {
+                        note("Wiederherstellen fehlgeschlagen")
+                    }
+                }
+            }
+        },
+        Tile("Endgültig löschen", R.drawable.ic_trash, danger = true) {
+            AlertDialog.Builder(this@MainActivity)
+                .setMessage("Dieses Bild endgültig löschen? Das lässt sich nicht rückgängig machen.")
+                .setPositiveButton("Löschen") { _, _ ->
+                    autosaveQueue.execute {
+                        deleteTrashedPicture(trashDir, id)
+                        runOnUiThread {
+                            refill(null)
+                            note("Bild endgültig gelöscht")
+                        }
+                    }
+                }
+                .setNegativeButton("Abbrechen", null)
+                .show()
+        },
+    )), columns = 2)
+
+    // The open picture is being deleted: an empty canvas takes its place, without saving the picture again.
+    private fun blankCanvas(): Boolean {
+        try {
+            paintView.newPicture(paintView.width, paintView.height, Color.WHITE)
+        } catch (e: OutOfMemoryError) {
+            note("Nicht genug Speicher")
+            return false
+        }
+        paintView.removeCallbacks(autosaveSoon)
+        paintView.removeCallbacks(captureFrame)
+        setCurrent(newId())
+        blank = true
+        return true
+    }
 
     // The name is written on the save queue, after any pending save of that picture.
     private fun renamePicture(id: String, after: () -> Unit) {
@@ -3761,6 +4581,11 @@ class MainActivity : Activity() {
             .setView(padded(input))
             .setPositiveButton("OK") { _, _ ->
                 val name = input.text.toString()
+                // A named canvas is a picture.
+                if (id == currentId && blank) {
+                    blank = false
+                    saveAutosave()
+                }
                 autosaveQueue.execute {
                     runCatching { setName(id, name) }
                     runOnUiThread {
@@ -3812,6 +4637,8 @@ class MainActivity : Activity() {
             val result = runCatching { pictureFile(id).inputStream().use { readProject(it) } }
             runOnUiThread {
                 result.onSuccess { p ->
+                    paintView.removeCallbacks(autosaveSoon)
+                    paintView.removeCallbacks(captureFrame)
                     saveAutosave(leaving = true)
                     setCurrent(id)
                     paintView.load(p)
@@ -3858,7 +4685,8 @@ class MainActivity : Activity() {
     private fun restoreGallery(uri: Uri) {
         autosaveQueue.execute {
             val message = try {
-                val existing = picturesDir.list().orEmpty().map { it.takeWhile { c -> c.isDigit() } }.toSet()
+                val existing = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
+                    .map { it.nameWithoutExtension }.toSet()
                 var added = 0
                 var skipped = 0
                 contentResolver.openInputStream(uri)?.use { input ->
@@ -3997,7 +4825,10 @@ class MainActivity : Activity() {
                     setCurrent(id)
                     paintView.load(project)
                     paintView.onEdit()
-                    autosaveQueue.execute { runCatching { setName(id, title) } }
+                    autosaveQueue.execute {
+                        runCatching { setName(id, title) }
+                        runOnUiThread { if (id == currentId) showTitle() }
+                    }
                 }
             }
             REQ_PSD, REQ_ZIP -> {
