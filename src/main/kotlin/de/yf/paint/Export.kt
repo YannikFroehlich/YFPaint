@@ -343,7 +343,7 @@ fun readPsd(input: InputStream): PaintView.Project {
                 require(layers.size < MAX_LAYERS) { "mehr als $MAX_LAYERS Ebenen" }
                 val full = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 px?.let { Canvas(full).drawBitmap(Bitmap.createBitmap(it, rw, rh, Bitmap.Config.ARGB_8888), rec.r.left.toFloat(), rec.r.top.toFloat(), null) }
-                layers += PaintView.Layer(rec.name.ifBlank { "Ebene ${layers.size + 1}" }, full, full.copy(Bitmap.Config.ARGB_8888, false)).apply {
+                layers += PaintView.Layer(rec.name.ifBlank { "Ebene ${layers.size + 1}" }, full, filled = true).apply {
                     opacity = rec.opacity / 255f
                     blend = blends[rec.blend] ?: BlendMode.SRC_OVER
                     clip = rec.clip
@@ -364,8 +364,9 @@ fun readPsd(input: InputStream): PaintView.Project {
             val a = if (planes.size > 3) planes[3][k].toInt() and 255 else 255
             Color.argb(a, planes[0][k].toInt() and 255, planes.getOrNull(1)?.get(k)?.toInt()?.and(255) ?: 0, planes.getOrNull(2)?.get(k)?.toInt()?.and(255) ?: 0)
         }
-        val b = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
-        layers += PaintView.Layer("Ebene 1", b.copy(Bitmap.Config.ARGB_8888, true), b)
+        val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        b.setPixels(px, 0, w, 0, 0, w, h)
+        layers += PaintView.Layer("Ebene 1", b, filled = true)
     }
     return PaintView.Project(w, h, layers, layers.lastIndex, layers.size)
 }
@@ -380,77 +381,82 @@ fun encodeTimelapse(frames: List<File>, out: FileDescriptor) {
     val w = maxOf(16, (first.width * s).toInt() / 16 * 16)
     val h = maxOf(16, (first.height * s).toInt() / 16 * 16)
     first.recycle()
-    val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-    codec.configure(MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-        setInteger(MediaFormat.KEY_BIT_RATE, w * h * 4)
-        setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-    }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-    codec.start()
-    val muxer = MediaMuxer(out, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+    var codec: MediaCodec? = null
+    var codecStarted = false
+    var muxer: MediaMuxer? = null
     var track = -1
-    val info = MediaCodec.BufferInfo()
-    // Hands finished video data to the muxer; returns true at the end of the stream.
-    fun drain(): Boolean {
-        while (true) {
-            val i = codec.dequeueOutputBuffer(info, 10_000)
-            when {
-                i == MediaCodec.INFO_TRY_AGAIN_LATER -> return false
-                i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    track = muxer.addTrack(codec.outputFormat)
-                    muxer.start()
-                }
-                i >= 0 -> {
-                    val buf = codec.getOutputBuffer(i)!!
-                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0 && track >= 0) {
-                        muxer.writeSampleData(track, buf, info)
+    val frame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    try {
+        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).also { codec = it }
+        enc.configure(MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            setInteger(MediaFormat.KEY_BIT_RATE, w * h * 4)
+            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        enc.start()
+        codecStarted = true
+        val mux = MediaMuxer(out, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).also { muxer = it }
+        val info = MediaCodec.BufferInfo()
+        // Hands finished video data to the muxer; returns true at the end of the stream.
+        fun drain(): Boolean {
+            while (true) {
+                val i = enc.dequeueOutputBuffer(info, 10_000)
+                when {
+                    i == MediaCodec.INFO_TRY_AGAIN_LATER -> return false
+                    i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        track = mux.addTrack(enc.outputFormat)
+                        mux.start()
                     }
-                    codec.releaseOutputBuffer(i, false)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return true
+                    i >= 0 -> {
+                        val buf = enc.getOutputBuffer(i)!!
+                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0 && track >= 0) {
+                            mux.writeSampleData(track, buf, info)
+                        }
+                        enc.releaseOutputBuffer(i, false)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return true
+                    }
                 }
             }
         }
-    }
-    val frame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(frame)
-    val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-    val px = IntArray(w * h)
-    var n = 0L
-    fun queue(eos: Boolean) {
-        while (true) {
-            val i = codec.dequeueInputBuffer(10_000)
-            if (i < 0) {
+        val canvas = Canvas(frame)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        val px = IntArray(w * h)
+        var n = 0L
+        fun queue(eos: Boolean) {
+            while (true) {
+                val i = enc.dequeueInputBuffer(10_000)
+                if (i < 0) {
+                    drain()
+                    continue
+                }
+                val pts = n * 1_000_000 / 30
+                if (eos) {
+                    enc.queueInputBuffer(i, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    return
+                }
+                val img = enc.getInputImage(i)!!
+                val (yp, up, vp) = img.planes
+                for (y in 0 until h) for (x in 0 until w) {
+                    val c = px[y * w + x]
+                    val r = c shr 16 and 255
+                    val g = c shr 8 and 255
+                    val b = c and 255
+                    yp.buffer.put(y * yp.rowStride + x * yp.pixelStride, (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).toByte())
+                    if (y % 2 == 0 && x % 2 == 0) {
+                        val o = y / 2
+                        val p = x / 2
+                        up.buffer.put(o * up.rowStride + p * up.pixelStride, (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).toByte())
+                        vp.buffer.put(o * vp.rowStride + p * vp.pixelStride, (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).toByte())
+                    }
+                }
+                val bufSize = enc.getInputBuffer(i)?.capacity() ?: (w * h * 3 / 2)
+                enc.queueInputBuffer(i, 0, bufSize, pts, 0)
+                n++
                 drain()
-                continue
-            }
-            val pts = n * 1_000_000 / 30
-            if (eos) {
-                codec.queueInputBuffer(i, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                 return
             }
-            val img = codec.getInputImage(i)!!
-            val (yp, up, vp) = img.planes
-            for (y in 0 until h) for (x in 0 until w) {
-                val c = px[y * w + x]
-                val r = c shr 16 and 255
-                val g = c shr 8 and 255
-                val b = c and 255
-                yp.buffer.put(y * yp.rowStride + x * yp.pixelStride, (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).toByte())
-                if (y % 2 == 0 && x % 2 == 0) {
-                    val o = y / 2
-                    val p = x / 2
-                    up.buffer.put(o * up.rowStride + p * up.pixelStride, (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).toByte())
-                    vp.buffer.put(o * vp.rowStride + p * vp.pixelStride, (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).toByte())
-                }
-            }
-            codec.queueInputBuffer(i, 0, w * h * 3 / 2, pts, 0)
-            n++
-            drain()
-            return
         }
-    }
-    try {
         var last = false
         for ((k, f) in frames.withIndex()) {
             val b = BitmapFactory.decodeFile(f.path) ?: continue
@@ -464,14 +470,15 @@ fun encodeTimelapse(frames: List<File>, out: FileDescriptor) {
             last = k == frames.lastIndex
             repeat(if (last) 60 else 1) { queue(false) }
         }
+        if (n == 0L) error("keine Bilder")
         if (!last) repeat(60) { queue(false) }
         queue(true)
         while (!drain()) { /* until end of stream */ }
     } finally {
-        codec.stop()
-        codec.release()
-        if (track >= 0) muxer.stop()
-        muxer.release()
+        if (codecStarted) runCatching { codec?.stop() }
+        runCatching { codec?.release() }
+        if (track >= 0) runCatching { muxer?.stop() }
+        runCatching { muxer?.release() }
         frame.recycle()
     }
 }
