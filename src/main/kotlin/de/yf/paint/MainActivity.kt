@@ -785,6 +785,8 @@ class MainActivity : Activity() {
         )
         paintView.fillTolerance = prefs.getFloat("fillTolerance", paintView.fillTolerance)
         paintView.fillAll = prefs.getBoolean("fillAll", paintView.fillAll)
+        paintView.cloneAll = prefs.getBoolean("cloneAll", paintView.cloneAll)
+        paintView.cloneAligned = prefs.getBoolean("cloneAligned", paintView.cloneAligned)
         paintView.shapeFill = prefs.getBoolean("shapeFill", paintView.shapeFill)
         paintView.snap = prefs.getBoolean("snap", true)
         paintView.fingerDrag = FingerDrag.entries.find { it.name == prefs.getString("fingerDrag", null) } ?: paintView.fingerDrag
@@ -3450,7 +3452,7 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // Settings for fill, shapes and liquify (smoothing is per brush, in the brush editor).
+    // Settings for fill, clone stamp, shapes and liquify (smoothing is per brush, in the brush editor).
     private fun toolOptions() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fun slider(label: String, value: Float, set: (Float) -> Unit) {
@@ -3469,6 +3471,16 @@ class MainActivity : Activity() {
             text = "Füllen, Zauberstab, Farbbereich: Bild als Ganzes (alle sichtbaren Ebenen)"
             isChecked = paintView.fillAll
             setOnCheckedChangeListener { _, on -> paintView.fillAll = on }
+        })
+        box.addView(CheckBox(this).apply {
+            text = "Klonstempel: Bild als Ganzes (alle sichtbaren Ebenen)"
+            isChecked = paintView.cloneAll
+            setOnCheckedChangeListener { _, on -> paintView.cloneAll = on }
+        })
+        box.addView(CheckBox(this).apply {
+            text = "Klonstempel: Abstand zur Quelle beibehalten (aus: jeder Strich beginnt wieder an der Quelle)"
+            isChecked = paintView.cloneAligned
+            setOnCheckedChangeListener { _, on -> paintView.cloneAligned = on }
         })
         box.addView(CheckBox(this).apply {
             text = "Rechteck und Ellipse gefüllt"
@@ -3846,6 +3858,8 @@ class MainActivity : Activity() {
             .putFloat("curveVelocity", paintView.curves.velocity)
             .putFloat("fillTolerance", paintView.fillTolerance)
             .putBoolean("fillAll", paintView.fillAll)
+            .putBoolean("cloneAll", paintView.cloneAll)
+            .putBoolean("cloneAligned", paintView.cloneAligned)
             .putBoolean("shapeFill", paintView.shapeFill)
             .putBoolean("snap", paintView.snap)
             .apply()

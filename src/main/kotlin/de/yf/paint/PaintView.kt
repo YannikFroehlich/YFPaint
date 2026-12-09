@@ -523,6 +523,10 @@ class PaintView(context: Context) : View(context) {
     private var cloneSrc: PointF? = null
     private var cloneOffset: IntArray? = null
     private var cloneEnd: PointF? = null // where the last clone stroke ended, for the source mark
+    // Clone stamp options (tool options): read the picture as seen (all visible layers, no paper) instead of the
+    // active layer; keep the offset for later strokes (false: every stroke starts reading at the source again).
+    var cloneAll = false
+    var cloneAligned = true
     // Selection being drawn: lasso or polygon points (polygon: the last one follows the pen), rect/ellipse corner.
     private var selPts: ArrayList<Point>? = null
     private var selEndX = 0f
@@ -2813,9 +2817,18 @@ class PaintView(context: Context) : View(context) {
             return
         }
         val o = cloneOffset ?: intArrayOf((src.x - startX).roundToInt(), (src.y - startY).roundToInt()).also { cloneOffset = it }
-        // The layer as the stroke starts, so the stroke never reads what it paints itself. Immutable: the view
-        // uploads it once while the stroke is shown live.
-        startBrush(e, i, l, erase = false, clone = Clone(l.bitmap.copy(Bitmap.Config.ARGB_8888, false), -o[0], -o[1]))
+        // The layer (or the picture) as the stroke starts, so the stroke never reads what it paints itself.
+        // Immutable: the view uploads it once while the stroke is shown live.
+        // ponytail: cloneAll composites every layer at pen down (tens of ms on big pictures); crop to the reach of
+        // the brush around the source if that lags.
+        val px = if (cloneAll) {
+            val all = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
+            composite(Canvas(all), live = false, withPaper = false)
+            all.copy(Bitmap.Config.ARGB_8888, false).also { all.recycle() }
+        } else {
+            l.bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        }
+        startBrush(e, i, l, erase = false, clone = Clone(px, -o[0], -o[1]))
     }
 
     private fun setCloneSource(x: Float, y: Float) {
@@ -2957,6 +2970,7 @@ class PaintView(context: Context) : View(context) {
         s.clone?.let { c ->
             s.clone = cropClone(s, c)
             s.points.lastOrNull()?.let { cloneEnd = PointF(it.x, it.y) }
+            if (!cloneAligned) cloneOffset = null // the next stroke reads from the source again
         }
         val d = direct
         if (d == null) {
