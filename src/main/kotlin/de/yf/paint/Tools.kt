@@ -779,15 +779,16 @@ fun textBitmap(text: String, size: Float, color: Int, typeface: Typeface): Pair<
     return b to pad
 }
 
-// Gradient from color to transparent: linear along the drag, radial around the start, or sweep around the start
-// beginning in the drag direction.
-fun gradientShader(tool: Tool, x0: Float, y0: Float, x1: Float, y1: Float, color: Int): Shader {
-    val clear = color and 0x00FFFFFF
+// Gradient from color to transparent (spec == null) or multi-stop gradient (spec != null):
+// linear along the drag, radial around the start, or sweep around the start beginning in the drag direction.
+fun gradientShader(tool: Tool, x0: Float, y0: Float, x1: Float, y1: Float, color: Int, spec: GradSpec? = null): Shader {
+    val colors = spec?.colorsArray() ?: intArrayOf(color, color and 0x00FFFFFF)
+    val positions = spec?.positionsArray()
     return when (tool) {
-        Tool.RADIAL -> RadialGradient(x0, y0, maxOf(1f, hypot(x1 - x0, y1 - y0)), color, clear, Shader.TileMode.CLAMP)
-        Tool.SWEEP -> SweepGradient(x0, y0, intArrayOf(color, clear), null).apply {
+        Tool.RADIAL -> RadialGradient(x0, y0, maxOf(1f, hypot(x1 - x0, y1 - y0)), colors, positions, Shader.TileMode.CLAMP)
+        Tool.SWEEP -> SweepGradient(x0, y0, colors, positions).apply {
             setLocalMatrix(Matrix().apply { setRotate(Math.toDegrees(atan2(y1 - y0, x1 - x0).toDouble()).toFloat(), x0, y0) })
         }
-        else -> LinearGradient(x0, y0, x1, y1, color, clear, Shader.TileMode.CLAMP)
+        else -> LinearGradient(x0, y0, x1, y1, colors, positions, Shader.TileMode.CLAMP)
     }
 }

@@ -28,6 +28,7 @@ enum class FilterKind(val label: String, val matrix: Boolean, val params: List<F
     LEVELS("Tonwerte", false, listOf(FParam("Schwarzpunkt", 0f, 254f, 0f), FParam("Weißpunkt", 1f, 255f, 255f), FParam("Gamma", 0.1f, 3f, 1f))),
     CURVES("Kurven", false, listOf(FParam("Tiefen", -64f, 64f, 0f), FParam("Mitten", -64f, 64f, 0f), FParam("Lichter", -64f, 64f, 0f))),
     POSTERIZE("Posterisieren", false, listOf(FParam("Stufen", 2f, 16f, 4f))),
+    GRADIENT_MAP("Verlaufsumsetzung", false, emptyList()),
     BLUR("Weichzeichnen", false, listOf(FParam("Radius", 1f, 100f, 8f, spatial = true))),
     SHARPEN("Schärfen", false, listOf(FParam("Radius", 1f, 20f, 3f, spatial = true), FParam("Stärke", 0f, 3f, 1f))),
     MOTION("Bewegungsunschärfe", false, listOf(FParam("Länge", 2f, 200f, 30f, spatial = true), FParam("Winkel °", 0f, 180f, 0f))),
@@ -35,7 +36,9 @@ enum class FilterKind(val label: String, val matrix: Boolean, val params: List<F
     PIXELATE("Pixel", false, listOf(FParam("Größe", 2f, 100f, 12f, spatial = true))),
     ;
 
-    fun defaults() = FloatArray(params.size) { params[it].default }
+    fun defaults(): FloatArray =
+        if (this == GRADIENT_MAP) Gradients.encodeParams(Gradients.PRESETS[0].spec)
+        else FloatArray(params.size) { params[it].default }
 }
 
 object Filters {
@@ -94,6 +97,7 @@ object Filters {
         src.getPixels(px, 0, w, 0, 0, w, h)
         when (kind) {
             FilterKind.LEVELS, FilterKind.CURVES, FilterKind.POSTERIZE -> lut(px, table(kind, p)!!)
+            FilterKind.GRADIENT_MAP -> Gradients.applyLut(px, Gradients.buildLut256(Gradients.decodeParams(p)))
             FilterKind.BLUR -> premultiplied(px) { boxBlur(it, w, h, p[0].roundToInt()) }
             FilterKind.SHARPEN -> {
                 val orig = px.copyOf()
@@ -157,6 +161,18 @@ object Filters {
         val px = IntArray(b.width * b.height)
         b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
         lut(px, t)
+        b.setPixels(px, 0, b.width, 0, 0, b.width, b.height)
+    }
+
+    // 256-entry RGB color LUT for Gradient Map (maps luminance 0..255 to an ARGB color), null for other kinds.
+    fun colorLut(kind: FilterKind, p: FloatArray): IntArray? =
+        if (kind == FilterKind.GRADIENT_MAP) Gradients.buildLut256(Gradients.decodeParams(p)) else null
+
+    // Applies a 256-entry luminance-to-RGB LUT to a mutable bitmap in place.
+    fun applyColorLut(b: Bitmap, lut: IntArray) {
+        val px = IntArray(b.width * b.height)
+        b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+        Gradients.applyLut(px, lut)
         b.setPixels(px, 0, b.width, 0, 0, b.width, b.height)
     }
 

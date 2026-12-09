@@ -124,6 +124,20 @@ half4 main(float2 xy) {
     return half4(half3(r, g, b) * c.a, c.a);
 }
 """
+
+// Gradient Map adjustment on the GPU: maps Rec. 709 luminance (0..255) through a 256 × 1 RGB LUT, preserving alpha.
+private const val GRAD_MAP_SHADER = """
+uniform shader content;
+uniform shader lut;
+half4 main(float2 xy) {
+    half4 c = content.eval(xy);
+    if (c.a == 0.0) return c;
+    float3 u = clamp(float3(c.rgb) / float(c.a), 0.0, 1.0);
+    float lum = dot(u, float3(0.2126, 0.7152, 0.0722));
+    half3 m = lut.eval(float2(floor(lum * 255.0 + 0.5) + 0.5, 0.5)).rgb;
+    return half4(m * c.a, c.a);
+}
+"""
 // Layer flash (flashLayer): how long, the glow's color, width (screen px) and strength, and how far the rest of the
 // picture fades back meanwhile.
 private const val FLASH_MS = 1000L
@@ -302,6 +316,7 @@ class PaintView(context: Context) : View(context) {
     class Gradient(
         layer: Layer, val type: Tool, val x0: Float, val y0: Float, val x1: Float, val y1: Float,
         val color: Int, val erase: Boolean, val lockAlpha: Boolean, val mask: Bitmap? = null,
+        val stops: GradSpec? = null,
     ) : Op(layer)
     // A filter applied to the layer's pixels (inside mask, if any). Recomputed from the pixels on replay.
     // result: computed in the background when the filter is first applied, used once by that first render.
@@ -485,6 +500,8 @@ class PaintView(context: Context) : View(context) {
     private val redoStack = ArrayList<Op>()
     private var current: Stroke? = null
     // Gradient being dragged; drawn live, recorded on pen up.
+    // gradientSpec == null means active color -> transparent; non-null draws a multi-stop gradient.
+    var gradientSpec: GradSpec? = null
     private var preview: Gradient? = null
     private var startX = 0f
     private var startY = 0f
@@ -1178,7 +1195,7 @@ class PaintView(context: Context) : View(context) {
                                 fillAt(pt[0], pt[1], erase, l)
                                 pointerId = -1 // the rest of this touch does nothing
                             }
-                            t.gradient -> preview = Gradient(l, t, startX, startY, startX, startY, color, erase, l.lockAlpha, selMask)
+                            t.gradient -> preview = Gradient(l, t, startX, startY, startX, startY, color, erase, l.lockAlpha, selMask, if (erase) null else gradientSpec)
                             t.shape -> {
                                 // A line that starts on or near the ruler runs along its edge, like a brush stroke.
                                 if (t == Tool.LINE) {
@@ -1255,7 +1272,7 @@ class PaintView(context: Context) : View(context) {
                         }
                         tool.gradient -> {
                             toDoc(e.getX(i), e.getY(i))
-                            preview =preview?.let { Gradient(it.layer, it.type, startX, startY, pt[0], pt[1], it.color, it.erase, it.lockAlpha, it.mask) }
+                            preview = preview?.let { Gradient(it.layer, it.type, startX, startY, pt[0], pt[1], it.color, it.erase, it.lockAlpha, it.mask, it.stops) }
                         }
                         tool.shape -> {
                             toDoc(e.getX(i), e.getY(i))
@@ -3068,11 +3085,17 @@ class PaintView(context: Context) : View(context) {
     ): Pair<Canvas, () -> Canvas> {
         val adj = a.adjust!!
         val table = Filters.table(adj.kind, adj.params)
+        val colorLut = Filters.colorLut(adj.kind, adj.params)
+        val isLut = table != null || colorLut != null
         val liveMaskOp = cur?.takeIf { live && a.mask != null && it.layer === a.mask }
         val needsComp = a.opacity < 1f || a.blend != BlendMode.SRC_OVER || a.mask != null || clipBase != null
-        if (table == null && !adj.kind.matrix) return openFilter(parent, a, list, g, live, withPaper, clipBase, liveMaskOp, needsComp)
+        if (!isLut && !adj.kind.matrix) return openFilter(parent, a, list, g, live, withPaper, clipBase, liveMaskOp, needsComp)
+        fun gpuLut(): RenderEffect = if (table != null) lutEffect(adj, table) else gradMapEffect(adj, colorLut!!)
+        fun applyCpuLut(b: Bitmap) {
+            if (table != null) Filters.applyTable(b, table) else Filters.applyColorLut(b, colorLut!!)
+        }
         if (!needsComp) {
-            if (table == null) {
+            if (!isLut) {
                 parent.saveLayer(docRect, Paint().apply { colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params)) })
                 return parent to { parent.restore(); parent }
             }
@@ -3080,7 +3103,7 @@ class PaintView(context: Context) : View(context) {
                 val node = RenderNode("adjust").apply { setPosition(0, 0, docW, docH) }
                 return node.beginRecording(docW, docH) to {
                     node.endRecording()
-                    node.setRenderEffect(lutEffect(adj, table))
+                    node.setRenderEffect(gpuLut())
                     parent.drawRenderNode(node)
                     parent
                 }
@@ -3093,13 +3116,13 @@ class PaintView(context: Context) : View(context) {
             hwFrame = false
             return Canvas(b).apply { scale(k, k); translate(-r.left.toFloat(), -r.top.toFloat()) } to {
                 hwFrame = wasHw
-                Filters.applyTable(b, table)
+                applyCpuLut(b)
                 parent.drawBitmap(b, null, RectF(r), bitmapPaint)
                 parent
             }
         }
         // Composited GPU path: record below-content ONCE into a compositing RenderNode, then draw raw + filtered.
-        if (parent.isHardwareAccelerated && (table == null || Build.VERSION.SDK_INT >= 33)) {
+        if (parent.isHardwareAccelerated && (!isLut || Build.VERSION.SDK_INT >= 33)) {
             val srcNode = RenderNode("adjSrc").apply { setPosition(0, 0, docW, docH) }
             return srcNode.beginRecording(docW, docH) to {
                 srcNode.endRecording()
@@ -3109,7 +3132,7 @@ class PaintView(context: Context) : View(context) {
                     alpha = (a.opacity * 255).toInt()
                     blendMode = a.blend
                 })
-                if (table == null) {
+                if (!isLut) {
                     parent.saveLayer(docRect, Paint().apply {
                         colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params))
                     })
@@ -3118,7 +3141,7 @@ class PaintView(context: Context) : View(context) {
                 } else {
                     val fxNode = RenderNode("adjLut").apply {
                         setPosition(0, 0, docW, docH)
-                        setRenderEffect(lutEffect(adj, table))
+                        setRenderEffect(gpuLut())
                     }
                     val fc = fxNode.beginRecording(docW, docH)
                     try {
@@ -3133,7 +3156,7 @@ class PaintView(context: Context) : View(context) {
                 parent
             }
         }
-        // Composited CPU path (export, previews, color pick, or table adjustment on Android < 13).
+        // Composited CPU path (export, previews, color pick, or table/gradient-map adjustment on Android < 13).
         val r = Rect()
         if (!parent.getClipBounds(r) || !r.intersect(0, 0, docW, docH)) r.setEmpty()
         val k = if (smallFrame) minOf(1f, SMALL_SIDE.toFloat() / maxOf(docW, docH)) else 1f
@@ -3150,12 +3173,12 @@ class PaintView(context: Context) : View(context) {
                 alpha = (a.opacity * 255).toInt()
                 blendMode = a.blend
             })
-            if (table == null) {
+            if (!isLut) {
                 parent.drawBitmap(b, null, dst, Paint(Paint.FILTER_BITMAP_FLAG).apply {
                     colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params))
                 })
             } else {
-                Filters.applyTable(b, table)
+                applyCpuLut(b)
                 parent.drawBitmap(b, null, dst, bitmapPaint)
             }
             applyAdjustMasks(parent, a, clipBase, liveMaskOp)
@@ -3309,6 +3332,16 @@ class PaintView(context: Context) : View(context) {
     private fun lutEffect(adj: Adjust, table: IntArray): RenderEffect = lutEffects.getOrPut(adj) {
         val lut = Bitmap.createBitmap(IntArray(256) { Color.rgb(table[it], table[it], table[it]) }, 256, 1, Bitmap.Config.ARGB_8888)
         val shader = RuntimeShader(LUT_SHADER).apply {
+            setInputShader("lut", BitmapShader(lut, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+                filterMode = BitmapShader.FILTER_MODE_NEAREST
+            })
+        }
+        RenderEffect.createRuntimeShaderEffect(shader, "content")
+    }
+
+    private fun gradMapEffect(adj: Adjust, colors: IntArray): RenderEffect = lutEffects.getOrPut(adj) {
+        val lut = Bitmap.createBitmap(colors, 256, 1, Bitmap.Config.ARGB_8888)
+        val shader = RuntimeShader(GRAD_MAP_SHADER).apply {
             setInputShader("lut", BitmapShader(lut, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
                 filterMode = BitmapShader.FILTER_MODE_NEAREST
             })
@@ -3954,7 +3987,7 @@ class PaintView(context: Context) : View(context) {
                 if (atop) canvas.restore()
             }
             is Gradient -> {
-                opPaint.shader = gradientShader(op.type, op.x0, op.y0, op.x1, op.y1, op.color)
+                opPaint.shader = gradientShader(op.type, op.x0, op.y0, op.x1, op.y1, op.color, op.stops)
                 opPaint.blendMode = if (op.erase && !plain) BlendMode.DST_OUT else BlendMode.SRC_OVER
                 val atop = op.lockAlpha && !op.erase && !plain
                 if (atop) canvas.saveLayer(null, atopPaint)

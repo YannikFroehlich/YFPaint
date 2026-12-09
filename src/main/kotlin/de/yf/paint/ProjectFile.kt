@@ -153,11 +153,20 @@ fun readProject(input: InputStream): PaintView.Project {
             if (o.has("adjust")) {
                 val kind = FilterKind.valueOf(o.getString("adjust"))
                 val ps = o.getJSONArray("adjustParams")
-                require(ps.length() == kind.params.size) { "Einstellungsebene $i: falsche Werte" }
-                adjust = PaintView.Adjust(kind, FloatArray(ps.length()) { k ->
-                    val p = kind.params[k]
-                    ps.getDouble(k).toFloat().coerceIn(p.min, p.max)
-                })
+                if (kind == FilterKind.GRADIENT_MAP) {
+                    require(ps.length() in 8..(Gradients.MAX_STOPS * 4) && ps.length() % 4 == 0) { "Einstellungsebene $i: falsche Verlaufswerte" }
+                    val raw = FloatArray(ps.length()) { k ->
+                        val v = ps.getDouble(k).toFloat()
+                        if (k % 4 == 0) v.coerceIn(0f, 1f) else v.coerceIn(0f, 255f)
+                    }
+                    adjust = PaintView.Adjust(kind, raw)
+                } else {
+                    require(ps.length() == kind.params.size) { "Einstellungsebene $i: falsche Werte" }
+                    adjust = PaintView.Adjust(kind, FloatArray(ps.length()) { k ->
+                        val p = kind.params[k]
+                        ps.getDouble(k).toFloat().coerceIn(p.min, p.max)
+                    })
+                }
             }
             o.optJSONObject("effects")?.let { eo ->
                 effects = runCatching {

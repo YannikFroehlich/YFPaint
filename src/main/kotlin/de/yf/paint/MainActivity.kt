@@ -256,7 +256,164 @@ private fun SeekBar.onChange(f: (Int) -> Unit) = setOnSeekBarChangeListener(obje
     override fun onStopTrackingTouch(sb: SeekBar) {}
 })
 
-// Modern pill track for sliders: thick rounded capsule with subtle border, active accent fill from `origin` (0..1)
+// Interactive multi-stop gradient bar: renders checkerboard + live LinearGradient with draggable circular handles.
+// Tap empty space to insert a stop (interpolated color), drag a handle to move it, tap the selected handle to pick color.
+private class GradientBar(
+    context: Context,
+    private val dp: Float,
+    private val border: Int,
+    private val accent: Int,
+    private val opaqueOnly: Boolean,
+) : View(context) {
+    var stops: MutableList<GradStop> = mutableListOf(
+        GradStop(0f, 0xFF000000.toInt()),
+        GradStop(1f, 0xFFFFFFFF.toInt()),
+    )
+    var selected = 0
+    var onChanged: () -> Unit = {}
+    var onPickColor: (Int) -> Unit = {}
+
+    private val padX = 14f * dp
+    private val barH = 26f * dp
+    private val handleR = 11f * dp
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val checkDark = Paint().apply { color = 0x22888888 }
+    private val checkLight = Paint().apply { color = 0x11FFFFFF }
+    private val rect = RectF()
+    private val clipPath = android.graphics.Path()
+    private var dragging = -1
+    private var downX = 0f
+    private var moved = false
+    private var wasSelected = false
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+
+    private fun barLeft() = padX
+    private fun barRight() = maxOf(padX + 1f, width - padX)
+    private fun xOf(pos: Float) = barLeft() + (barRight() - barLeft()) * pos.coerceIn(0f, 1f)
+    private fun posOf(x: Float) = ((x - barLeft()) / (barRight() - barLeft())).coerceIn(0f, 1f)
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), (56 * dp).toInt())
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val left = barLeft()
+        val right = barRight()
+        val top = 4f * dp
+        val bottom = top + barH
+        rect.set(left, top, right, bottom)
+        val r = 8f * dp
+
+        canvas.save()
+        clipPath.reset()
+        clipPath.addRoundRect(rect, r, r, android.graphics.Path.Direction.CW)
+        canvas.clipPath(clipPath)
+        val cell = 6f * dp
+        var y = top
+        var row = 0
+        while (y < bottom) {
+            var x = left
+            var col = row and 1
+            while (x < right) {
+                canvas.drawRect(x, y, x + cell, y + cell, if ((col and 1) == 0) checkDark else checkLight)
+                x += cell; col++
+            }
+            y += cell; row++
+        }
+        val spec = GradSpec(stops)
+        paint.shader = LinearGradient(left, 0f, right, 0f, spec.colorsArray(), spec.positionsArray(), Shader.TileMode.CLAMP)
+        paint.color = Color.WHITE
+        canvas.drawRect(rect, paint)
+        paint.shader = null
+        canvas.restore()
+
+        strokePaint.color = border
+        strokePaint.strokeWidth = 1f * dp
+        canvas.drawRoundRect(rect, r, r, strokePaint)
+
+        // Draw handles along the bottom edge of the bar (selected handle last, on top).
+        val hy = bottom + 11f * dp
+        fun drawHandle(idx: Int) {
+            val st = stops[idx]
+            val hx = xOf(st.pos)
+            val isSel = idx == selected
+            // Connector stem up to the bar.
+            paint.color = if (isSel) accent else border
+            canvas.drawRect(hx - 1f * dp, bottom, hx + 1f * dp, hy - handleR + 2f * dp, paint)
+            // Soft shadow.
+            paint.color = 0x33000000
+            canvas.drawCircle(hx, hy + 1.2f * dp, handleR, paint)
+            // Fill with stop color (opaque preview).
+            paint.color = st.color or 0xFF000000.toInt()
+            canvas.drawCircle(hx, hy, handleR - 1.5f * dp, paint)
+            // Outer ring.
+            strokePaint.color = if (isSel) accent else Color.WHITE
+            strokePaint.strokeWidth = (if (isSel) 2.8f else 2f) * dp
+            canvas.drawCircle(hx, hy, handleR - strokePaint.strokeWidth / 2f, strokePaint)
+        }
+        for (i in stops.indices) if (i != selected) drawHandle(i)
+        if (selected in stops.indices) drawHandle(selected)
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                downX = e.x
+                moved = false
+                // Find closest handle within generous touch radius (22 dp).
+                var best = -1
+                var bestD = 22f * dp
+                stops.forEachIndexed { i, st ->
+                    val d = kotlin.math.abs(e.x - xOf(st.pos))
+                    if (d < bestD) { bestD = d; best = i }
+                }
+                if (best >= 0) {
+                    wasSelected = best == selected
+                    selected = best
+                    dragging = best
+                    invalidate()
+                    onChanged()
+                } else if (stops.size < Gradients.MAX_STOPS) {
+                    val p = posOf(e.x)
+                    var c = Gradients.sample(GradSpec(stops), p)
+                    if (opaqueOnly) c = c or 0xFF000000.toInt()
+                    stops.add(GradStop(p, c))
+                    selected = stops.lastIndex
+                    dragging = selected
+                    wasSelected = false
+                    invalidate()
+                    onChanged()
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (dragging in stops.indices) {
+                    if (!moved && kotlin.math.abs(e.x - downX) > slop * 0.5f) moved = true
+                    if (moved) {
+                        val st = stops[dragging]
+                        stops[dragging] = st.copy(pos = posOf(e.x))
+                        invalidate()
+                        onChanged()
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                if (e.actionMasked == MotionEvent.ACTION_UP && !moved && wasSelected && dragging in stops.indices) {
+                    onPickColor(dragging)
+                }
+                dragging = -1
+                return true
+            }
+        }
+        return super.onTouchEvent(e)
+    }
+}
+
+// Track of a slider: modern pill track...
 // to the thumb, optional center zero-tick for bipolar ranges, and optional gradient (color picker brightness).
 private class SliderTrack(
     private val back: Int,
@@ -821,6 +978,7 @@ class MainActivity : Activity() {
     private var activePalette = 0
     private var harmonyKind = HarmonyKind.COMPLEMENT
     private val palette: MutableList<Int> get() = palettes[activePalette].colors
+    private val customGradients = ArrayList<NamedGradient>()
     private lateinit var swatchBar: LinearLayout
     // Colors last painted with, newest first (prefs "recentColors"); recentBar shows recentShown of them.
     private val recentColors = ArrayList<Int>()
@@ -912,6 +1070,10 @@ class MainActivity : Activity() {
         palettes += loadedPalettes
         activePalette = prefs.getInt("activePalette", 0).coerceIn(0, palettes.lastIndex)
         harmonyKind = HarmonyKind.entries.find { it.name == prefs.getString("harmonyKind", null) } ?: HarmonyKind.COMPLEMENT
+        runCatching {
+            prefs.getString("customGradients", null)?.let { customGradients += Gradients.decodeCustom(it) }
+            prefs.getString("gradientSpec", null)?.let { paintView.gradientSpec = Gradients.decodeSpecJson(JSONArray(it)) }
+        }
         runCatching {
             val arr = JSONArray(prefs.getString("recentColors", "[]"))
             for (i in 0 until arr.length()) recentColors += arr.getInt(i) or 0xFF000000.toInt()
@@ -1372,7 +1534,11 @@ class MainActivity : Activity() {
             }
             gridMenu(toolButton, listOf(
                 "Malen" to listOf(Tool.BRUSH, Tool.FILL, Tool.CLONE, Tool.LIQUIFY, Tool.TEXT).map(::tile),
-                "Verläufe" to listOf(Tool.LINEAR, Tool.RADIAL, Tool.SWEEP).map(::tile),
+                "Verläufe" to listOf(Tool.LINEAR, Tool.RADIAL, Tool.SWEEP).map(::tile) + listOf(
+                    Tile("Verlauf wählen", picture = gradientPreview(pv.gradientSpec, pv.color), selected = pv.gradientSpec != null) {
+                        gradientToolDialog()
+                    },
+                ),
                 "Formen" to listOf(Tool.LINE, Tool.RECT, Tool.ELLIPSE, Tool.POLYGON, Tool.LASSO).map(::tile),
             ), footer = listOf(Tile("Optionen…", R.drawable.ic_settings) { toolOptions() }))
         }
@@ -2540,9 +2706,15 @@ class MainActivity : Activity() {
                     layerSetting(l, if (l.clip) "Schnittmaske aus" else "Schnittmaske an", l.clip, !l.clip) { l.clip = it }
                 },
             ),
-            l.adjust?.takeIf { it.kind.params.isNotEmpty() }?.let { a ->
+            l.adjust?.takeIf { it.kind.params.isNotEmpty() || it.kind == FilterKind.GRADIENT_MAP }?.let { a ->
                 "Einstellung" to listOf(Tile("Einstellung bearbeiten", R.drawable.ic_sliders) {
-                    filterDialog(a.kind, whole = true, start = a.params) { pv.setAdjust(l, it) }
+                    if (a.kind == FilterKind.GRADIENT_MAP) {
+                        gradientMapDialog(whole = true, start = Gradients.decodeParams(a.params)) {
+                            pv.setAdjust(l, Gradients.encodeParams(it))
+                        }
+                    } else {
+                        filterDialog(a.kind, whole = true, start = a.params) { pv.setAdjust(l, it) }
+                    }
                 })
             },
             "Maske" to maskTiles(l),
@@ -3785,9 +3957,18 @@ class MainActivity : Activity() {
     // tile shows what it does to a small sample picture.
     private fun imageMenu(anchor: View) {
         val pv = paintView
-        // Soft hyphen: the automatic one splits "Bewegungsun-schärfe".
-        fun filterTile(k: FilterKind) = Tile(k.label.replace("Bewegungsunschärfe", "Bewegungs\u00ADunschärfe"), picture = filterSample(k)) {
-            if (k.params.isEmpty()) runFilter(k, FloatArray(0)) else filterDialog(k, whole = false, start = k.defaults()) { runFilter(k, it) }
+        // Soft hyphens for long German names so tiles break cleanly.
+        fun filterLabel(k: FilterKind) = k.label
+            .replace("Bewegungsunschärfe", "Bewegungs\u00ADunschärfe")
+            .replace("Verlaufsumsetzung", "Verlaufs\u00ADumsetzung")
+        fun filterTile(k: FilterKind) = Tile(filterLabel(k), picture = filterSample(k)) {
+            when {
+                k == FilterKind.GRADIENT_MAP -> gradientMapDialog(whole = false, start = Gradients.PRESETS[0].spec) {
+                    runFilter(k, Gradients.encodeParams(it))
+                }
+                k.params.isEmpty() -> runFilter(k, FloatArray(0))
+                else -> filterDialog(k, whole = false, start = k.defaults()) { runFilter(k, it) }
+            }
         }
         gridMenu(anchor, listOf(
             "Anpassungen" to FilterKind.entries.filter { it !in FILTER_EFFECTS }.map(::filterTile),
@@ -3795,9 +3976,14 @@ class MainActivity : Activity() {
             "Bild" to listOf(
                 Tile("Einstellungs\u00ADebene", R.drawable.ic_layers) { // soft hyphen: breaks there in the tile
                     gridMenu(anchor, listOf("Neue Einstellungsebene" to FilterKind.entries.map { k ->
-                        Tile(k.label.replace("Bewegungsunschärfe", "Bewegungs\u00ADunschärfe"), picture = filterSample(k)) {
-                            if (k.params.isEmpty()) pv.addAdjustment(k, FloatArray(0))
-                            else filterDialog(k, whole = true, start = k.defaults()) { pv.addAdjustment(k, it) }
+                        Tile(filterLabel(k), picture = filterSample(k)) {
+                            when {
+                                k == FilterKind.GRADIENT_MAP -> gradientMapDialog(whole = true, start = Gradients.PRESETS[0].spec) {
+                                    pv.addAdjustment(k, Gradients.encodeParams(it))
+                                }
+                                k.params.isEmpty() -> pv.addAdjustment(k, FloatArray(0))
+                                else -> filterDialog(k, whole = true, start = k.defaults()) { pv.addAdjustment(k, it) }
+                            }
                         }
                     }))
                 },
@@ -3924,6 +4110,315 @@ class MainActivity : Activity() {
         update()
         cardDialog(title = kind.label, body = box, widthDp = 420) {
             onOk(values)
+            true
+        }
+    }
+
+    private fun storeGradients() {
+        prefs.edit().apply {
+            putString("customGradients", Gradients.encodeCustom(customGradients))
+            val spec = paintView.gradientSpec
+            if (spec != null) putString("gradientSpec", Gradients.encodeSpecJson(spec).toString())
+            else remove("gradientSpec")
+        }.apply()
+    }
+
+    // Small horizontal gradient strip preview (for menu tiles and preset buttons).
+    private fun gradientPreview(spec: GradSpec?, activeColor: Int = paintView.color, wDp: Int = 56, hDp: Int = 26): Bitmap {
+        val w = (wDp * dp).toInt().coerceAtLeast(16)
+        val h = (hDp * dp).toInt().coerceAtLeast(10)
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
+            val c = Canvas(bmp)
+            val cell = (5 * dp).toInt().coerceAtLeast(3)
+            val p = Paint()
+            var y = 0
+            var row = 0
+            while (y < h) {
+                var x = 0
+                var col = row and 1
+                while (x < w) {
+                    p.color = if ((col and 1) == 0) 0x33888888 else 0x18FFFFFF
+                    c.drawRect(x.toFloat(), y.toFloat(), (x + cell).toFloat(), (y + cell).toFloat(), p)
+                    x += cell; col++
+                }
+                y += cell; row++
+            }
+            val colors = spec?.colorsArray() ?: intArrayOf(activeColor, activeColor and 0x00FFFFFF)
+            val pos = spec?.positionsArray()
+            p.shader = LinearGradient(0f, 0f, w.toFloat(), 0f, colors, pos, Shader.TileMode.CLAMP)
+            p.color = Color.WHITE
+            c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
+        }
+    }
+
+    private fun gradientToolDialog() {
+        val pv = paintView
+        gradientEditorDialog(
+            title = "Verlauf wählen",
+            initial = pv.gradientSpec,
+            allowColorFade = true,
+            previewWhole = null,
+        ) { picked ->
+            pv.gradientSpec = picked
+            storeGradients()
+            if (!pv.tool.gradient) pv.tool = Tool.LINEAR
+            pv.cancelSelect()
+            pv.onChange()
+        }
+    }
+
+    private fun gradientMapDialog(whole: Boolean, start: GradSpec, onOk: (GradSpec) -> Unit) {
+        gradientEditorDialog(
+            title = "Verlaufsumsetzung",
+            initial = start,
+            allowColorFade = false,
+            previewWhole = whole,
+        ) { picked ->
+            if (picked != null) onOk(picked)
+        }
+    }
+
+    // Modern multi-stop gradient editor used both for the gradient tool (with optional color->transparent mode)
+    // and for Gradient Map (with live filtered preview of the layer or whole canvas).
+    private fun gradientEditorDialog(
+        title: String,
+        initial: GradSpec?,
+        allowColorFade: Boolean,
+        previewWhole: Boolean?,
+        onOk: (GradSpec?) -> Unit,
+    ) {
+        val opaqueOnly = previewWhole != null
+        var colorFade = allowColorFade && initial == null
+        val startSpec = (initial ?: Gradients.PRESETS[0].spec).normalized.map { st ->
+            if (opaqueOnly) st.copy(color = st.color or 0xFF000000.toInt()) else st
+        }
+
+        val bar = GradientBar(this, dp, BORDER, ACCENT, opaqueOnly).apply {
+            stops = startSpec.toMutableList()
+            selected = 0
+        }
+
+        val previewSrc = previewWhole?.let { paintView.previewSource(it, (300 * dp).toInt()) }
+        val previewView = previewSrc?.let {
+            ImageView(this).apply {
+                adjustViewBounds = true
+                background = rounded(if (previewWhole == true) RAISED else paintView.paper, 10f, BORDER)
+                clipToOutline = true
+            }
+        }
+
+        val stopColorChip = View(this).apply {
+            background = rounded(bar.stops[0].color or 0xFF000000.toInt(), 8f, BORDER)
+            contentDescription = "Stop-Farbe wählen"
+        }
+        val stopPosLabel = uiText("", 13f, MUTED, medium = true).apply { fontFeatureSettings = "tnum" }
+        val alphaLabel = uiText("", 13f, TEXT, medium = true).apply {
+            gravity = Gravity.END
+            fontFeatureSettings = "tnum"
+        }
+        var syncingAlpha = false
+        val alphaSlider = modernSlider(max = 100, progress = 100, label = "Stop-Deckkraft") { p ->
+            if (!syncingAlpha && bar.selected in bar.stops.indices) {
+                val st = bar.stops[bar.selected]
+                val a = (p * 255 / 100f).roundToInt().coerceIn(0, 255)
+                bar.stops[bar.selected] = st.copy(color = (a shl 24) or (st.color and 0x00FFFFFF))
+                alphaLabel.text = "$p${Typography.nbsp}%"
+                bar.invalidate()
+            }
+        }
+        val deleteStopBtn = iconButton(R.drawable.ic_trash, "Stop löschen", 36) {}
+        val reverseBtn = iconButton(R.drawable.ic_swap, "Verlauf umkehren", 36) {}
+        val savePresetBtn = iconButton(R.drawable.ic_plus, "Als Vorlage speichern", 36) {}
+
+        fun currentSpec(): GradSpec = GradSpec(bar.stops.map { st ->
+            if (opaqueOnly) st.copy(color = st.color or 0xFF000000.toInt()) else st
+        })
+
+        fun updatePreview() {
+            val src = previewSrc ?: return
+            val pv = previewView ?: return
+            val lut = Gradients.buildLut256(currentSpec())
+            val out = src.copy(Bitmap.Config.ARGB_8888, true)
+            Filters.applyColorLut(out, lut)
+            pv.setImageBitmap(out)
+        }
+
+        fun syncStopUi() {
+            val idx = bar.selected.coerceIn(0, bar.stops.lastIndex)
+            bar.selected = idx
+            val st = bar.stops[idx]
+            stopColorChip.background = rounded(st.color or 0xFF000000.toInt(), 8f, BORDER)
+            stopPosLabel.text = "Stop ${idx + 1}/${bar.stops.size} · ${(st.pos * 100).roundToInt()}${Typography.nbsp}%"
+            deleteStopBtn.isEnabled = bar.stops.size > 2
+            deleteStopBtn.alpha = if (bar.stops.size > 2) 1f else 0.35f
+            if (!opaqueOnly) {
+                val pct = ((st.color ushr 24) * 100 / 255f).roundToInt().coerceIn(0, 100)
+                syncingAlpha = true
+                alphaSlider.progress = pct
+                alphaLabel.text = "$pct${Typography.nbsp}%"
+                syncingAlpha = false
+            }
+            updatePreview()
+        }
+
+        fun pickSelectedColor(anchor: View) {
+            val idx = bar.selected.takeIf { it in bar.stops.indices } ?: return
+            val st = bar.stops[idx]
+            val keepAlpha = if (opaqueOnly) 0xFF000000.toInt() else (st.color and 0xFF000000.toInt())
+            pickColor(anchor, st.color or 0xFF000000.toInt()) { c ->
+                bar.stops[idx] = bar.stops[idx].copy(color = keepAlpha or (c and 0x00FFFFFF))
+                bar.invalidate()
+                syncStopUi()
+            }
+        }
+
+        val presetGrid = GridLayout(this).apply { columnCount = 2 }
+        val editorSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var fadeSwitch: Switch? = null
+        fun syncModeVisibility() {
+            editorSection.alpha = if (colorFade) 0.45f else 1f
+            fadeSwitch?.let { if (it.isChecked != colorFade) it.isChecked = colorFade }
+        }
+
+        bar.onChanged = {
+            if (colorFade) {
+                colorFade = false
+                syncModeVisibility()
+            }
+            syncStopUi()
+        }
+        bar.onPickColor = { pickSelectedColor(stopColorChip) }
+        stopColorChip.setOnClickListener { pickSelectedColor(it) }
+        deleteStopBtn.setOnClickListener {
+            if (bar.stops.size > 2 && bar.selected in bar.stops.indices) {
+                bar.stops.removeAt(bar.selected)
+                bar.selected = bar.selected.coerceAtMost(bar.stops.lastIndex)
+                bar.invalidate()
+                syncStopUi()
+            }
+        }
+        reverseBtn.setOnClickListener {
+            bar.stops = currentSpec().reversed().normalized.toMutableList()
+            bar.selected = bar.selected.coerceIn(0, bar.stops.lastIndex)
+            bar.invalidate()
+            syncStopUi()
+        }
+
+        lateinit var fillPresets: () -> Unit
+        fillPresets = {
+            presetGrid.removeAllViews()
+            val all = Gradients.PRESETS + customGradients
+            val pad = (4 * dp).toInt()
+            for (g in all) {
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = rounded(RAISED, 10f, BORDER)
+                    foreground = highlight(10f)
+                    springy(0.96f)
+                    val p = (6 * dp).toInt()
+                    setPadding(p, p, p, p)
+                    addView(ImageView(this@MainActivity).apply {
+                        setImageBitmap(gradientPreview(g.spec, wDp = 140, hDp = 22))
+                        scaleType = ImageView.ScaleType.FIT_XY
+                        background = rounded(Color.TRANSPARENT, 6f)
+                        clipToOutline = true
+                    }, LinearLayout.LayoutParams(MATCH_PARENT, (22 * dp).toInt()))
+                    addView(uiText(g.name, 12f, TEXT, medium = true).apply {
+                        setSingleLine()
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding((2 * dp).toInt(), (4 * dp).toInt(), 0, 0)
+                    })
+                    setOnClickListener {
+                        colorFade = false
+                        bar.stops = g.spec.normalized.map { st ->
+                            if (opaqueOnly) st.copy(color = st.color or 0xFF000000.toInt()) else st
+                        }.toMutableList()
+                        bar.selected = 0
+                        bar.invalidate()
+                        syncModeVisibility()
+                        syncStopUi()
+                    }
+                    if (g.custom) {
+                        setOnLongClickListener {
+                            confirmCard("Vorlage löschen", "Verlauf „${g.name}“ löschen?", "Löschen") {
+                                customGradients.remove(g)
+                                storeGradients()
+                                fillPresets()
+                            }
+                            true
+                        }
+                    }
+                }
+                presetGrid.addView(card, GridLayout.LayoutParams().apply {
+                    width = 0
+                    height = WRAP_CONTENT
+                    columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                    setMargins(pad, pad, pad, pad)
+                })
+            }
+        }
+
+        savePresetBtn.setOnClickListener {
+            promptCard("Verlauf speichern", hint = "Name der Vorlage") { name ->
+                customGradients += NamedGradient(name, currentSpec(), custom = true)
+                storeGradients()
+                fillPresets()
+                note("Verlauf „$name“ gespeichert")
+            }
+        }
+
+        val stopControls = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(stopColorChip, LinearLayout.LayoutParams((36 * dp).toInt(), (28 * dp).toInt()))
+            addView(stopPosLabel, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = (10 * dp).toInt() })
+            addView(reverseBtn)
+            addView(savePresetBtn)
+            addView(deleteStopBtn)
+        }
+        editorSection.apply {
+            addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(uiText("Tippen fügt Stop hinzu · Ziehen verschiebt · Gewählten Stop tippen für Farbe", 11f, MUTED).apply {
+                setPadding(0, (2 * dp).toInt(), 0, (8 * dp).toInt())
+            })
+            addView(stopControls)
+            if (!opaqueOnly) {
+                addView(LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, (6 * dp).toInt(), 0, 0)
+                    addView(uiText("Stop-Deckkraft", 13f, MUTED), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(alphaLabel, LinearLayout.LayoutParams((52 * dp).toInt(), WRAP_CONTENT))
+                })
+                addView(alphaSlider, LinearLayout.LayoutParams(MATCH_PARENT, (40 * dp).toInt()))
+            }
+        }
+
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        previewView?.let { pv ->
+            box.addView(pv, LinearLayout.LayoutParams(previewSrc!!.width, previewSrc.height).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = (10 * dp).toInt()
+            })
+        }
+        if (allowColorFade) {
+            val fadeRow = switchRow("Aktuelle Farbe → Transparent", colorFade, "Aus: mehrfarbiger Verlauf unten") { on ->
+                colorFade = on
+                syncModeVisibility()
+            }.apply { setPadding(0, 0, 0, (10 * dp).toInt()) }
+            fadeSwitch = fadeRow.getChildAt(1) as? Switch
+            box.addView(fadeRow)
+        }
+        box.addView(editorSection)
+        box.addView(uiText("Vorlagen (eigene lange drücken zum Löschen)", 12f, MUTED).apply {
+            setPadding(0, (12 * dp).toInt(), 0, (4 * dp).toInt())
+        })
+        box.addView(presetGrid)
+
+        fillPresets()
+        syncModeVisibility()
+        syncStopUi()
+
+        cardDialog(title = title, body = box, widthDp = 420) {
+            onOk(if (colorFade) null else currentSpec())
             true
         }
     }
