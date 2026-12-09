@@ -26,12 +26,13 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Kopieren, Ausschneiden, Einfügen:** Einfügen legt eine neue Ebene an derselben Stelle an.
 - **Anpassungen:** Helligkeit/Kontrast, Farbton/Sättigung, Tonwerte, Kurven, Invertieren, Graustufen, Sepia, Posterisieren, jeweils mit Vorschau und innerhalb der Auswahl
 - **Filter:** Weichzeichnen, Schärfen, Bewegungsunschärfe, Rauschen, Pixel
-- **Einstellungsebenen:** jede Anpassung und jeder Filter (auch Weichzeichnen, Schärfen, Bewegungsunschärfe, Rauschen, Pixel) als eigene Ebene, die alles darunter verändert und sich später bearbeiten lässt
+- **Einstellungsebenen:** jede Anpassung und jeder Filter (auch Weichzeichnen, Schärfen, Bewegungsunschärfe, Rauschen, Pixel) als eigene Ebene, mit Deckkraft, Mischmodus, Ebenenmaske und Schnittmaske (wirkt dann nur auf die Ebene bzw. Schnittgruppe darunter) – lässt sich jederzeit bearbeiten
+- **Ebenen-Effekte:** nicht-destruktiver Schlagschatten, Kontur (Umriss) und Schein nach außen pro Ebene (u. a. ideal für Text, Lettering und Sticker), mit Live-Vorschau auf der Leinwand, eigenem Farbwähler, GPU-Caching und Speicherung im Projekt
 - **Ebenenmasken:** neu oder aus der Auswahl; Malen zeigt, Radierer verbirgt; anwenden oder löschen
 - **Verflüssigen:** Schieben, Aufblähen, Zusammenziehen, Wirbeln
 - **Leinwand:** auf die Auswahl zuschneiden, Größe ändern (mit oder ohne Seitenverhältnis)
-- **Farbwähler:** Farbrad (Farbton, Sättigung), Helligkeit, Hex-Eingabe (`#RRGGBB`), alte und neue Farbe nebeneinander, Pipette
-- **Palette:** eigene Farben sammeln und entfernen, die ersten acht stehen als Schnellfarben in der Farbleiste links
+- **Farbwähler:** Farbrad (Farbton, Sättigung), Helligkeit mit Live-Farbverlauf, Hex-Eingabe (`#RRGGBB`), alte und neue Farbe nebeneinander, Pipette und **Farbharmonien** (Komplementär, Analog, Triade, Split-Komplementär, Tetradisch – antippen wählt die Farbe, „+“ übernimmt alle Harmonie-Farben in die aktive Palette)
+- **Benannte Paletten:** mehrere eigene Farbpaletten (inkl. Standard, Pastell und Hauttöne) anlegen, wechseln, umbenennen, löschen oder automatisch 8 Farben aus dem offenen Bild bzw. dem Referenzbild extrahieren; die ersten acht Farben der aktiven Palette stehen als Schnellfarben in der Farbleiste links
 - **Zuletzt benutzte Farben:** die letzten vier Farben, mit denen gemalt, gefüllt oder ein Verlauf gezogen wurde, stehen kleiner über der Palette in der Farbleiste (ohne die, die schon Schnellfarben sind)
 - **Größe und Deckkraft pro Pinsel:** jeder Pinsel und der Radierer merken sich Größe und Deckkraft; beim Wechseln kommen die zuletzt benutzten zurück. Die Deckkraft wirkt auf Striche und Formen (zusätzlich zur Deckkraft des Pinsels), nicht auf Füllen und Verläufe.
 - **Hilfslinien:** 1-, 2- und 3-Punkt-Perspektive und isometrisches Raster. Fluchtpunkte lassen sich verschieben, auch außerhalb der Leinwand. Pinselstriche rasten an den Linien ein (abschaltbar). Die Hilfslinien werden mit dem Bild gespeichert und wandern beim Zuschneiden und Größe ändern mit.
@@ -103,7 +104,7 @@ Die APKs landen in `build/outputs/apk/debug/` und `build/outputs/apk/release/`.
 
 **Signatur:** Debug- und Release-Build werden mit demselben Schlüssel signiert, damit sich jeder Build über jeden anderen installieren lässt, ohne die App (und damit die Galerie) zu löschen. Der Schlüssel liegt unter `%USERPROFILE%\.android\yfpaint-release.jks`, das Passwort in `keystore.properties` im Projektordner (nicht in Git). **Beide Dateien sichern:** Ohne sie lässt sich kein Update mehr über die installierte App spielen. Fehlt `keystore.properties` (anderer Rechner), signiert Gradle Debug-Builds mit dem Standard-Debug-Schlüssel, und der Release-Build bleibt unsigniert.
 
-**Releases:** Bei jedem Push auf `main` baut GitHub Actions die Release-APK mit demselben Schlüssel und legt sie als Release „latest“ ab (`https://github.com/YannikFroehlich/YFPaint/releases/latest/download/YFPaint.apk`, nur mit Zugriff aufs Repo). Die Versionsnummer ist die Anzahl der Commits, jede APK ist also höher als die vorige. Der Schlüssel kommt aus zwei Repository-Secrets (Alias `yfpaint`, PKCS12, ein Passwort für Schlüssel und Store). Einmalig in PowerShell:
+**Releases (Semantic Versioning):** `versionName` folgt Semantic Versioning aus dem letzten `v*`-Git-Tag (z. B. `v1.1.0` → `1.1.0`, ungetaggte Commits danach `1.1.0-dev.N`), `versionCode` ist die fortlaufende Commit-Anzahl (damit Android und der App-Store jedes Update sauber erkennen). Ein Push auf `main` prüft den Build; ein neuer Versions-Tag (`git tag v1.1.0 && git push origin v1.1.0`) lässt GitHub Actions die signierte `YFPaint.apk` bauen und als neuestes GitHub-Release veröffentlichen (`https://github.com/YannikFroehlich/YFPaint/releases/latest/download/YFPaint.apk`). Der Schlüssel kommt aus zwei Repository-Secrets (Alias `yfpaint`, PKCS12, ein Passwort für Schlüssel und Store). Einmalig in PowerShell:
 
 ```powershell
 keytool -genkeypair -v -keystore "$env:USERPROFILE\.android\yfpaint-release.jks" -storetype PKCS12 -keyalg RSA -keysize 4096 -validity 10000 -alias yfpaint -dname "CN=YFPaint"
@@ -134,6 +135,8 @@ Die Bilder der Galerie liegen im App-Speicher unter `files/pictures/`. Wird die 
 | `Trash.kt` | Papierkorb-Speicher für gelöschte Galeriebilder und automatisches Löschen nach 30 Tagen |
 | `Guides.kt` | Perspektive- und Isometrie-Hilfslinien, Farbrad |
 | `Export.kt` | PSD lesen und schreiben, Ebenen als ZIP, Zeitraffer-Video |
+| `Effects.kt` | Nicht-destruktive Ebenen-Effekte (Schlagschatten, Kontur, Schein) auf GPU und CPU |
+| `Palettes.kt` | Benannte Farbpaletten, Farbharmonien (HSV) und automatische Farb-Extraktion aus Bildern |
 | `Motion.kt` | Feder-Kurve, Auf-/Zu-Animation von Menüs und Popovern, federnde Knöpfe, gleitende Markierung |
 
 Wie es funktioniert:
@@ -172,7 +175,8 @@ Gespeichert werden nur die Pixel, nicht die Undo-Historie. Beim Öffnen wird die
 - Zuschneiden und Größe ändern beginnen einen neuen Undo-Verlauf.
 - Jede Version ist eine volle Kopie des Bildes (meist einige 100 KB bis wenige MB). Viele benannte Versionen großer Bilder brauchen entsprechend Platz.
 - Der Verlauf-Schieberegler rechnet jeden Schritt sofort; mit vielen Filtern im Verlauf kann er ruckeln.
-- Einstellungsebenen ignorieren Deckkraft und Mischmodus. Tonwerte, Kurven, Posterisieren und die Filter als Einstellungsebene rechnet auf dem Bildschirm die Grafikkarte (Weichzeichnen ab Android 12, die anderen ab Android 13), davor der Prozessor: Malen unter so einer Ebene ruckelt dort. Schärfen, Pixel und Rauschen sehen auf dem Bildschirm etwas anders aus als im Export (Rauschen hat ein anderes Muster). Ein Filter als Einstellungsebene behält sein Ergebnis für Export, Vorschau und Farbaufnahme als Kopie des ganzen Bildes im Speicher; nach Änderungen darunter rechnet er es neu, die Galerie-Vorschau braucht dann einen Moment (rund 0,2 s bei Weichzeichnen), die erste Farbaufnahme länger.
+- Einstellungsebenen unterstützen Deckkraft, Mischmodus, Ebenenmaske und Schnittmaske. Tonwerte, Kurven, Posterisieren und die Filter als Einstellungsebene rechnet auf dem Bildschirm die Grafikkarte (Weichzeichnen ab Android 12, die anderen ab Android 13), davor der Prozessor: Malen unter so einer Ebene ruckelt dort. Schärfen, Pixel und Rauschen sehen auf dem Bildschirm etwas anders aus als im Export (Rauschen hat ein anderes Muster). Ein Filter als Einstellungsebene behält sein Ergebnis für Export, Vorschau und Farbaufnahme als Kopie des ganzen Bildes im Speicher; nach Änderungen darunter rechnet er es neu, die Galerie-Vorschau braucht dann einen Moment (rund 0,2 s bei Weichzeichnen), die erste Farbaufnahme länger.
+- Ebenen-Effekte (Schlagschatten, Kontur, Schein) werden auf dem Bildschirm auf der Grafikkarte berechnet und pro Ebene gecacht (Schatten/Schein ab Android 12, Kontur ab Android 13; ältere Versionen nutzen den CPU-Cache). Beim Export als PNG-ZIP oder PSD werden Effekte in die Ebenen-Pixel eingerechnet.
 - Symmetrie, gefüllte Formen, Verläufe und Füllen laufen ohne den Front-Buffer.
 - Füllen und Zauberstab rechnen im Hintergrund, auf großen Leinwänden dauert das spürbar (Hinweis „Wird berechnet…“, bei 3840 × 2160 etwa eine halbe Sekunde). Bis das Ergebnis da ist, nehmen sie keinen weiteren Tipp an.
 - Jede Füllung behält ihre Maske für Undo im Speicher (ein Byte pro Pixel der gefüllten Fläche).

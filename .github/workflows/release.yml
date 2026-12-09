@@ -1,15 +1,17 @@
 name: Release
 
+# Pushes to main and pull requests build and verify the APK. A GitHub release (picked up by yf-apps) is published
+# for Semantic Version tags (e.g. git tag v1.1.0 && git push origin v1.1.0) or via "Run workflow".
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# Two quick pushes would race on replacing the "latest" release; only the newest build counts.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -26,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # Full history: versionCode is the commit count (build.gradle.kts).
+          # Full history + tags: versionCode is the commit count and versionName is the SemVer tag (build.gradle.kts).
           fetch-depth: 0
       - uses: actions/setup-java@v4
         with:
@@ -45,13 +47,24 @@ jobs:
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
       # Without the key (pull requests from forks) only the debug build is checked.
       - run: bash gradlew ${{ env.KEYSTORE_BASE64 != '' && 'assembleRelease' || 'assembleDebug' }}
-      - name: Replace release "latest"
-        if: github.event_name != 'pull_request'
+      - name: Publish SemVer release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           rm -f "$RUNNER_TEMP/release.jks"
           cp build/outputs/apk/release/*-release.apk YFPaint.apk
-          gh release delete latest --cleanup-tag --yes || true
-          gh release create latest YFPaint.apk --target "$GITHUB_SHA" --latest \
-            --title "Neueste Version" --notes "Wird bei jedem Push auf main neu gebaut: $GITHUB_SHA"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" YFPaint.apk --clobber
+              gh release edit "$TAG" --latest
+            else
+              gh release create "$TAG" YFPaint.apk --target "$GITHUB_SHA" --latest \
+                --title "YFPaint $TAG" --generate-notes
+            fi
+          else
+            gh release delete latest --cleanup-tag --yes || true
+            gh release create latest YFPaint.apk --target "$GITHUB_SHA" --latest \
+              --title "Neueste Version" --notes "Manueller Release: $GITHUB_SHA"
+          fi

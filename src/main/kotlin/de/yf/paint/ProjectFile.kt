@@ -36,6 +36,20 @@ fun writeProject(out: OutputStream, p: PaintView.Project, encoded: (PaintView.La
             l.adjust?.let { a ->
                 o.put("adjust", a.kind.name).put("adjustParams", JSONArray(a.params.map { it.toDouble() }))
             }
+            l.effects?.takeIf { it.active }?.let { fx ->
+                val eo = JSONObject()
+                if (fx.shadow.enabled) eo.put("shadow", JSONObject()
+                    .put("color", fx.shadow.color).put("opacity", fx.shadow.opacity.toDouble())
+                    .put("blur", fx.shadow.blur.toDouble())
+                    .put("offsetX", fx.shadow.offsetX.toDouble()).put("offsetY", fx.shadow.offsetY.toDouble()))
+                if (fx.stroke.enabled) eo.put("stroke", JSONObject()
+                    .put("color", fx.stroke.color).put("opacity", fx.stroke.opacity.toDouble())
+                    .put("width", fx.stroke.width.toDouble()))
+                if (fx.glow.enabled) eo.put("glow", JSONObject()
+                    .put("color", fx.glow.color).put("opacity", fx.glow.opacity.toDouble())
+                    .put("blur", fx.glow.blur.toDouble()))
+                o.put("effects", eo)
+            }
             l.group?.let { o.put("group", groups.indexOf(it)) }
             l.text?.let { t ->
                 val m = FloatArray(9).also { t.matrix.getValues(it) }
@@ -144,6 +158,37 @@ fun readProject(input: InputStream): PaintView.Project {
                     val p = kind.params[k]
                     ps.getDouble(k).toFloat().coerceIn(p.min, p.max)
                 })
+            }
+            o.optJSONObject("effects")?.let { eo ->
+                effects = runCatching {
+                    val sh = eo.optJSONObject("shadow")?.let { s ->
+                        DropShadow(
+                            enabled = true,
+                            color = s.optInt("color", 0xFF000000.toInt()) or 0xFF000000.toInt(),
+                            opacity = s.optDouble("opacity", 0.45).toFloat().coerceIn(0f, 1f),
+                            blur = s.optDouble("blur", 16.0).toFloat().coerceIn(0f, LayerEffects.MAX_SHADOW_BLUR),
+                            offsetX = s.optDouble("offsetX", 8.0).toFloat().coerceIn(-LayerEffects.MAX_SHADOW_OFFSET, LayerEffects.MAX_SHADOW_OFFSET),
+                            offsetY = s.optDouble("offsetY", 12.0).toFloat().coerceIn(-LayerEffects.MAX_SHADOW_OFFSET, LayerEffects.MAX_SHADOW_OFFSET),
+                        )
+                    } ?: DropShadow()
+                    val st = eo.optJSONObject("stroke")?.let { s ->
+                        LayerStroke(
+                            enabled = true,
+                            color = s.optInt("color", 0xFFFFFFFF.toInt()) or 0xFF000000.toInt(),
+                            opacity = s.optDouble("opacity", 1.0).toFloat().coerceIn(0f, 1f),
+                            width = s.optDouble("width", 8.0).toFloat().coerceIn(1f, LayerEffects.MAX_STROKE_WIDTH),
+                        )
+                    } ?: LayerStroke()
+                    val gl = eo.optJSONObject("glow")?.let { s ->
+                        OuterGlow(
+                            enabled = true,
+                            color = s.optInt("color", 0xFFFFD54F.toInt()) or 0xFF000000.toInt(),
+                            opacity = s.optDouble("opacity", 0.7).toFloat().coerceIn(0f, 1f),
+                            blur = s.optDouble("blur", 24.0).toFloat().coerceIn(1f, LayerEffects.MAX_GLOW_BLUR),
+                        )
+                    } ?: OuterGlow()
+                    LayerEffects(sh, st, gl).takeIf { it.active }
+                }.getOrNull()
             }
         }
     }

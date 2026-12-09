@@ -38,13 +38,18 @@ private val PSD_BLENDS = mapOf(
     BlendMode.COLOR to "colr", BlendMode.LUMINOSITY to "lum ",
 )
 
-// The layer's pixels as they show: with its mask applied. Adjustment layers have none (null).
+// The layer's pixels as they show: with its mask and effects applied. Adjustment layers have none (null).
 private fun shownPixels(l: PaintView.Layer): Bitmap? {
     if (l.adjust != null) return null
-    val m = l.mask ?: return l.bitmap
-    return l.bitmap.copy(Bitmap.Config.ARGB_8888, true).also {
-        Canvas(it).drawBitmap(m.bitmap, 0f, 0f, Paint().apply { blendMode = BlendMode.DST_IN })
-    }
+    val m = l.mask
+    val fx = l.effects?.takeIf { it.active }
+    val masked = if (m != null) {
+        l.bitmap.copy(Bitmap.Config.ARGB_8888, true).also {
+            Canvas(it).drawBitmap(m.bitmap, 0f, 0f, Paint().apply { blendMode = BlendMode.DST_IN })
+        }
+    } else l.bitmap
+    if (fx == null) return masked
+    return Effects.renderCpu(masked, fx).also { if (masked !== l.bitmap) masked.recycle() }
 }
 
 // --- Layers as PNGs in a ZIP ---

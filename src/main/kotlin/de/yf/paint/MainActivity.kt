@@ -256,10 +256,32 @@ private fun SeekBar.onChange(f: (Int) -> Unit) = setOnSeekBarChangeListener(obje
     override fun onStopTrackingTouch(sb: SeekBar) {}
 })
 
-// Track of a slider: a thick line, filled from `origin` (0..1, where the value is 0) to the thumb. It reaches `over` px
-// into the bar's padding, so it lines up with the text above and the thumb stays inside.
-private class SliderTrack(private val back: Int, private val fill: Int, private val origin: Float, private val height: Float, private val over: Float) : Drawable() {
+// Modern pill track for sliders: thick rounded capsule with subtle border, active accent fill from `origin` (0..1)
+// to the thumb, optional center zero-tick for bipolar ranges, and optional gradient (color picker brightness).
+private class SliderTrack(
+    private val back: Int,
+    private val border: Int,
+    private val fill: Int,
+    private val tick: Int,
+    private val origin: Float,
+    private val height: Float,
+    private val over: Float,
+    private var gradStart: Int? = null,
+    private var gradEnd: Int? = null,
+) : Drawable() {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private var gradShader: Shader? = null
+    private var gradLeft = Float.NaN
+    private var gradRight = Float.NaN
+
+    fun setGradient(start: Int, end: Int) {
+        if (gradStart == start && gradEnd == end) return
+        gradStart = start
+        gradEnd = end
+        gradShader = null
+        invalidateSelf()
+    }
 
     override fun onLevelChange(level: Int): Boolean {
         invalidateSelf()
@@ -268,15 +290,94 @@ private class SliderTrack(private val back: Int, private val fill: Int, private 
 
     override fun draw(canvas: Canvas) {
         val b = bounds
-        val top = b.exactCenterY() - height / 2
-        fun line(from: Float, to: Float, color: Int) {
-            paint.color = color
-            canvas.drawRoundRect(from, top, to, top + height, height / 2, height / 2, paint)
+        val cy = b.exactCenterY()
+        val top = cy - height / 2
+        val bottom = top + height
+        val left = b.left - over
+        val right = b.right + over
+        val radius = height / 2
+
+        val gs = gradStart
+        val ge = gradEnd
+        if (gs != null && ge != null) {
+            if (gradShader == null || gradLeft != left || gradRight != right) {
+                gradLeft = left
+                gradRight = right
+                gradShader = LinearGradient(left, 0f, right, 0f, gs, ge, Shader.TileMode.CLAMP)
+            }
+            paint.shader = gradShader
+            paint.color = Color.WHITE
+            canvas.drawRoundRect(left, top, right, bottom, radius, radius, paint)
+            paint.shader = null
+        } else {
+            paint.color = back
+            canvas.drawRoundRect(left, top, right, bottom, radius, radius, paint)
+            val zero = if (origin <= 0f) left else b.left + b.width() * origin
+            val at = b.left + b.width() * level / 10000f
+            if (origin in 0.01f..0.99f) {
+                paint.color = tick
+                val tw = maxOf(1.5f, height * 0.22f)
+                val th = height * 1.45f
+                canvas.drawRoundRect(zero - tw / 2, cy - th / 2, zero + tw / 2, cy + th / 2, tw / 2, tw / 2, paint)
+            }
+            val f0 = minOf(zero, at)
+            val f1 = maxOf(zero, at)
+            if (f1 - f0 > 0.5f) {
+                paint.color = fill
+                canvas.drawRoundRect(f0, top, f1, bottom, radius, radius, paint)
+            }
         }
-        line(b.left - over, b.right + over, back)
-        val zero = if (origin <= 0f) b.left - over else b.left + b.width() * origin
-        val at = b.left + b.width() * level / 10000f
-        if (at != zero) line(minOf(zero, at), maxOf(zero, at), fill)
+        strokePaint.color = border
+        strokePaint.strokeWidth = maxOf(1f, height * 0.12f)
+        canvas.drawRoundRect(left, top, right, bottom, radius, radius, strokePaint)
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(filter: ColorFilter?) {}
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity() = PixelFormat.TRANSLUCENT
+}
+
+// Elevated circular knob with crisp accent ring, subtle drop shadow, and a glowing press halo while dragged.
+private class SliderThumb(
+    private val dp: Float,
+    private val core: Int,
+    private val ring: Int,
+) : Drawable() {
+    private val box = (28 * dp).toInt()
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private var pressed = false
+
+    override fun isStateful() = true
+
+    override fun onStateChange(state: IntArray): Boolean {
+        val p = android.R.attr.state_pressed in state
+        if (p == pressed) return false
+        pressed = p
+        invalidateSelf()
+        return true
+    }
+
+    override fun getIntrinsicWidth() = box
+    override fun getIntrinsicHeight() = box
+
+    override fun draw(canvas: Canvas) {
+        val cx = bounds.exactCenterX()
+        val cy = bounds.exactCenterY()
+        if (pressed) {
+            fillPaint.color = (ring and 0x00FFFFFF) or 0x38000000
+            canvas.drawCircle(cx, cy, 13.5f * dp, fillPaint)
+        }
+        // Soft elevation shadow below the knob.
+        fillPaint.color = 0x33000000
+        canvas.drawCircle(cx, cy + 1.2f * dp, (if (pressed) 10.6f else 9.6f) * dp, fillPaint)
+        val r = (if (pressed) 10.2f else 9.2f) * dp
+        fillPaint.color = core
+        canvas.drawCircle(cx, cy, r, fillPaint)
+        ringPaint.color = ring
+        ringPaint.strokeWidth = (if (pressed) 3.0f else 2.5f) * dp
+        canvas.drawCircle(cx, cy, r - ringPaint.strokeWidth / 2, ringPaint)
     }
 
     override fun setAlpha(alpha: Int) {}
@@ -715,8 +816,11 @@ class MainActivity : Activity() {
             if (paintView.mode != PaintView.Mode.TRANSFORM) saveAutosave() else paintView.postDelayed(this, AUTOSAVE_DELAY_MS)
         }
     }
-    // Saved colors: the toolbar shows the first ones, the color dialog all of them.
-    private val palette = ArrayList<Int>()
+    // Saved named palettes: the toolbar shows the active palette's first colors, the color dialog shows all.
+    private val palettes = ArrayList<NamedPalette>()
+    private var activePalette = 0
+    private var harmonyKind = HarmonyKind.COMPLEMENT
+    private val palette: MutableList<Int> get() = palettes[activePalette].colors
     private lateinit var swatchBar: LinearLayout
     // Colors last painted with, newest first (prefs "recentColors"); recentBar shows recentShown of them.
     private val recentColors = ArrayList<Int>()
@@ -795,10 +899,19 @@ class MainActivity : Activity() {
         paintView.fingerRotate = prefs.getBoolean("fingerRotate", paintView.fingerRotate)
         paintView.tapGestures = prefs.getBoolean("tapGestures", paintView.tapGestures)
         paintView.penButton = PenButton.entries.find { it.name == prefs.getString("penButton", null) } ?: paintView.penButton
-        palette += runCatching {
-            val arr = JSONArray(prefs.getString("palette", null) ?: error("none"))
-            List(arr.length()) { arr.getInt(it) or 0xFF000000.toInt() }
-        }.getOrElse { COLORS.toList() }
+        val loadedPalettes = runCatching {
+            val raw = prefs.getString("palettes", null) ?: error("none")
+            Palettes.decode(raw).takeIf { it.isNotEmpty() } ?: error("empty")
+        }.getOrElse {
+            val legacy = runCatching {
+                val arr = JSONArray(prefs.getString("palette", null) ?: error("none"))
+                List(arr.length()) { arr.getInt(it) or 0xFF000000.toInt() }
+            }.getOrElse { COLORS.toList() }
+            Palettes.defaultPalettes(legacy)
+        }
+        palettes += loadedPalettes
+        activePalette = prefs.getInt("activePalette", 0).coerceIn(0, palettes.lastIndex)
+        harmonyKind = HarmonyKind.entries.find { it.name == prefs.getString("harmonyKind", null) } ?: HarmonyKind.COMPLEMENT
         runCatching {
             val arr = JSONArray(prefs.getString("recentColors", "[]"))
             for (i in 0 until arr.length()) recentColors += arr.getInt(i) or 0xFF000000.toInt()
@@ -1762,6 +1875,47 @@ class MainActivity : Activity() {
         mark(selected)
     }
 
+    // Unified modern slider used across the whole app: thick rounded pill track, accent fill from `origin`,
+    // optional center tick for bipolar ranges, and an elevated ring thumb with a glow halo while dragged.
+    private fun modernSlider(
+        max: Int = 100,
+        min: Int = 0,
+        progress: Int = min,
+        origin: Float = 0f,
+        label: String = "",
+        gradStart: Int? = null,
+        gradEnd: Int? = null,
+        onValue: (Int) -> Unit = {},
+    ): SeekBar {
+        val r = (14 * dp).toInt()
+        val track = SliderTrack(
+            back = (MUTED and 0x00FFFFFF) or 0x38000000,
+            border = (BORDER and 0x00FFFFFF) or 0x99000000.toInt(),
+            fill = ACCENT,
+            tick = (TEXT and 0x00FFFFFF) or 0x66000000,
+            origin = origin,
+            height = 9 * dp,
+            over = 11 * dp,
+            gradStart = gradStart,
+            gradEnd = gradEnd,
+        )
+        return SeekBar(this).apply {
+            // Before min/max/progress: setting progressDrawable resets the drawn level.
+            progressDrawable = track
+            thumb = SliderThumb(dp, SURFACE, ACCENT)
+            thumbOffset = r
+            splitTrack = false
+            background = null
+            setPadding(r, 0, r, 0)
+            if (min != 0) this.min = min
+            this.max = max
+            this.progress = progress.coerceIn(min, max)
+            if (label.isNotEmpty()) contentDescription = label
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, (40 * dp).toInt())
+            onChange(onValue)
+        }
+    }
+
     // Label (and optional hint below) with a switch at the end; tapping the row toggles it.
     private fun switchRow(label: String, on: Boolean, hint: String = "", onChange: (Boolean) -> Unit): LinearLayout {
         val sw = Switch(this).apply {
@@ -1840,6 +1994,132 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    // Styled text field for card dialogs.
+    private fun cardField(
+        initial: String = "",
+        hint: String = "",
+        inputType: Int = InputType.TYPE_CLASS_TEXT,
+        singleLine: Boolean = true,
+    ) = EditText(this).apply {
+        this.inputType = inputType
+        this.hint = hint
+        setHintTextColor(MUTED)
+        setTextColor(TEXT)
+        textSize = 15f
+        background = rounded(RAISED, 10f, BORDER)
+        val px = (12 * dp).toInt()
+        val py = (10 * dp).toInt()
+        setPadding(px, py, px, py)
+        if (singleLine) setSingleLine() else minLines = 2
+        if (initial.isNotEmpty()) {
+            setText(initial)
+            if (singleLine) selectAll()
+        }
+    }
+
+    // Unified modern card dialog replacing stock AlertDialogs everywhere in the app.
+    private fun cardDialog(
+        title: String,
+        body: View,
+        widthDp: Int = 400,
+        subtitle: String = "",
+        okLabel: String? = "OK",
+        okIcon: Int = R.drawable.ic_check,
+        dangerOk: Boolean = false,
+        cancelLabel: String? = "Abbrechen",
+        bottom: Boolean = false,
+        dim: Float? = null,
+        cancelable: Boolean = true,
+        scrollable: Boolean = true,
+        onCancel: (() -> Unit)? = null,
+        onOk: ((Dialog) -> Boolean)? = null,
+    ): Dialog {
+        val dialog = Dialog(this, R.style.YF_Dialog)
+        dialog.setCancelable(cancelable)
+        dialog.setCanceledOnTouchOutside(cancelable)
+        var confirmed = false
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = (20 * dp).toInt()
+            setPadding(p, p, p, p)
+            if (title.isNotEmpty()) addView(uiText(title, 17f, TEXT, medium = true))
+            if (subtitle.isNotEmpty()) addView(uiText(subtitle, 12f, MUTED).apply {
+                setPadding(0, (2 * dp).toInt(), 0, 0)
+            })
+            val bodyView: View = if (scrollable) ScrollView(this@MainActivity).apply {
+                isVerticalScrollBarEnabled = false
+                addView(body)
+            } else body
+            addView(bodyView, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply {
+                if (title.isNotEmpty() || subtitle.isNotEmpty()) topMargin = (14 * dp).toInt()
+            })
+            if (cancelLabel != null || okLabel != null) {
+                addView(LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                    if (cancelLabel != null) addView(pill(cancelLabel, 0, primary = false) { dialog.dismiss() })
+                    if (okLabel != null) {
+                        val okBtn = pill(okLabel, okIcon, primary = !dangerOk) {
+                            if (onOk == null || onOk(dialog)) {
+                                confirmed = true
+                                dialog.dismiss()
+                            }
+                        }
+                        if (dangerOk) {
+                            okBtn.background = rounded(DANGER, 10f)
+                            okBtn.setTextColor(Color.WHITE)
+                            okBtn.compoundDrawableTintList = ColorStateList.valueOf(Color.WHITE)
+                        }
+                        addView(okBtn)
+                    }
+                }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (16 * dp).toInt() })
+            }
+        }
+        dialog.setOnDismissListener { if (!confirmed) onCancel?.invoke() }
+        showCard(dialog, root, widthDp)
+        dialog.window?.apply {
+            if (bottom) setGravity(Gravity.BOTTOM)
+            if (dim != null) {
+                if (dim <= 0f) clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                else setDimAmount(dim)
+            }
+        }
+        return dialog
+    }
+
+    // Modern single-line text prompt card.
+    private fun promptCard(
+        title: String,
+        initial: String = "",
+        hint: String = "Name",
+        okLabel: String = "OK",
+        allowEmpty: Boolean = false,
+        onOk: (String) -> Unit,
+    ) {
+        val input = cardField(initial, hint)
+        cardDialog(title, input, widthDp = 360, okLabel = okLabel, scrollable = false) {
+            val v = input.text.toString().trim()
+            if (!allowEmpty && v.isEmpty()) return@cardDialog false
+            onOk(v)
+            true
+        }
+    }
+
+    // Modern confirmation card (e.g. permanent delete).
+    private fun confirmCard(title: String, message: String, okLabel: String, danger: Boolean = true, onOk: () -> Unit) {
+        cardDialog(
+            title = title,
+            body = uiText(message, 14f, MUTED),
+            widthDp = 360,
+            okLabel = okLabel,
+            okIcon = if (danger) R.drawable.ic_trash else R.drawable.ic_check,
+            dangerOk = danger,
+            scrollable = false,
+        ) {
+            onOk()
+            true
+        }
+    }
+
     // Layers top to bottom, a group's row above its layers (left out while the group is folded). Tap = select (on a
     // group: fold in or out), eye = show/hide, ⋯ or long press = options, hold and drag = move (dragRow).
     // Every layer and group keeps its row (layerRows), so the list's layout transition animates rows that come and go,
@@ -1872,7 +2152,7 @@ class MainActivity : Activity() {
     private fun layerRowKey(l: PaintView.Layer, i: Int) = listOf<Any?>(
         i, i == paintView.active, l.name, l.opacity, l.blend, l.visible, l.lockAlpha, l.clip,
         l.group != null, l.mask != null, paintView.editMask && i == paintView.active,
-        l.adjust?.kind, paintView.paper, paintView.docW, paintView.docH,
+        l.adjust?.kind, l.effects?.active == true, paintView.paper, paintView.docW, paintView.docH,
     )
 
     private fun groupRowKey(g: PaintView.Group) = listOf<Any?>(
@@ -2217,6 +2497,7 @@ class MainActivity : Activity() {
             blendName(l.blend).takeIf { l.blend != BlendMode.SRC_OVER },
             "gesperrt".takeIf { l.lockAlpha },
             "Schnittmaske".takeIf { l.clip },
+            "Effekte".takeIf { l.effects?.active == true },
             l.mask?.let { if (paintView.editMask && i == paintView.active) "Maske (wird bearbeitet)" else "Maske" },
             l.adjust?.let { "Einstellung: ${it.kind.label}" },
         ).joinToString(" · ")
@@ -2248,38 +2529,202 @@ class MainActivity : Activity() {
                 Tile("Leeren", R.drawable.ic_eraser) { pv.clear() },
                 Tile("Löschen", R.drawable.ic_trash, danger = true) { pv.deleteLayer() }.takeIf { last > 0 },
             ),
-            "Darstellung" to lookTiles(anchor, l) + listOf(
+            "Darstellung" to lookTiles(anchor, l) + listOfNotNull(
+                Tile("Effekte", R.drawable.ic_fx, selected = l.effects?.active == true) {
+                    effectsDialog(l)
+                }.takeIf { l.adjust == null },
                 Tile("Transparenz sperren", R.drawable.ic_lock, selected = l.lockAlpha) {
                     layerSetting(l, if (l.lockAlpha) "Transparenz entsperren" else "Transparenz sperren", l.lockAlpha, !l.lockAlpha) { l.lockAlpha = it }
-                },
+                }.takeIf { l.adjust == null },
                 Tile("Schnittmaske", R.drawable.ic_clip, selected = l.clip) {
                     layerSetting(l, if (l.clip) "Schnittmaske aus" else "Schnittmaske an", l.clip, !l.clip) { l.clip = it }
                 },
             ),
-            maskTiles(l).takeIf { it.isNotEmpty() }?.let { (if (l.adjust != null) "Einstellung" else "Maske") to it },
+            l.adjust?.takeIf { it.kind.params.isNotEmpty() }?.let { a ->
+                "Einstellung" to listOf(Tile("Einstellung bearbeiten", R.drawable.ic_sliders) {
+                    filterDialog(a.kind, whole = true, start = a.params) { pv.setAdjust(l, it) }
+                })
+            },
+            "Maske" to maskTiles(l),
         ))
     }
 
-    // Mask tiles for a normal layer, "edit settings" for an adjustment layer.
+    // Mask tiles for normal and adjustment layers ("Maske anwenden" is only for pixel layers).
     private fun maskTiles(l: PaintView.Layer): List<Tile> {
         val pv = paintView
-        val a = l.adjust
-        if (a != null) {
-            return if (a.kind.params.isEmpty()) emptyList()
-            else listOf(Tile("Einstellung bearbeiten", R.drawable.ic_sliders) {
-                filterDialog(a.kind, whole = true, start = a.params) { pv.setAdjust(l, it) }
-            })
-        }
         if (l.mask == null) return listOfNotNull(
             Tile("Maske hinzufügen", R.drawable.ic_mask) { pv.addMask(fromSelection = false) },
             Tile("Maske aus Auswahl", R.drawable.ic_lasso) { pv.addMask(fromSelection = true) }.takeIf { pv.selMask != null },
         )
         // Editing the mask: painting shows the layer there, the eraser hides it.
-        return listOf(
+        return listOfNotNull(
             Tile("Maske bearbeiten", R.drawable.ic_brush, selected = pv.editMask) { pv.editMask = !pv.editMask },
-            Tile("Maske anwenden", R.drawable.ic_check) { pv.applyMask() },
+            Tile("Maske anwenden", R.drawable.ic_check) { pv.applyMask() }.takeIf { l.adjust == null },
             Tile("Maske löschen", R.drawable.ic_trash, danger = true) { pv.deleteMask() },
         )
+    }
+
+    // Non-destructive layer effects dialog (drop shadow, outline, outer glow) with live preview on the canvas
+    // and one undo step when confirmed.
+    private fun effectsDialog(l: PaintView.Layer) {
+        val pv = paintView
+        val start = l.effects
+        var cur = start ?: LayerEffects()
+        var applied = false
+
+        fun preview() {
+            l.effects = cur.takeIf { it.active }
+            pv.invalidate()
+        }
+
+        val dialog = Dialog(this, R.style.YF_Dialog)
+        val pages = ArrayList<View>(3)
+        var tab = when {
+            cur.shadow.enabled -> 0
+            cur.stroke.enabled -> 1
+            cur.glow.enabled -> 2
+            else -> 0
+        }
+
+        fun colorRow(label: String, initial: Int, onColor: (Int) -> Unit): LinearLayout {
+            var c = initial
+            val chip = View(this).apply {
+                background = rounded(c, 8f, BORDER)
+                contentDescription = label
+            }
+            return LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (6 * dp).toInt(), 0, (6 * dp).toInt())
+                addView(uiText(label, 14f, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(chip, LinearLayout.LayoutParams((44 * dp).toInt(), (28 * dp).toInt()))
+                setOnClickListener {
+                    pickColor(chip, c) { picked ->
+                        c = picked
+                        chip.background = rounded(c, 8f, BORDER)
+                        onColor(c)
+                    }
+                }
+            }
+        }
+
+        fun sliderRow(label: String, min: Float, max: Float, startVal: Float, unit: String, set: (Float) -> Unit): LinearLayout {
+            val value = uiText("", 13f, TEXT, medium = true).apply {
+                gravity = Gravity.END
+                fontFeatureSettings = "tnum"
+            }
+            fun show(v: Float) {
+                value.text = if (unit == "%") "${(v * 100).roundToInt()}${Typography.nbsp}%" else "${v.roundToInt()}${Typography.nbsp}$unit"
+            }
+            show(startVal)
+            val steps = 200
+            val origin = if (min < 0f && max > 0f) (-min / (max - min)).coerceIn(0f, 1f) else 0f
+            val bar = modernSlider(
+                max = steps,
+                progress = ((startVal - min) / (max - min) * steps).roundToInt().coerceIn(0, steps),
+                origin = origin,
+                label = label,
+            ) { p ->
+                val v = min + (max - min) * p / steps
+                show(v)
+                set(v)
+            }
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+                addView(LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(uiText(label, 13f, MUTED), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(value, LinearLayout.LayoutParams((64 * dp).toInt(), WRAP_CONTENT))
+                })
+                addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, (40 * dp).toInt()))
+            }
+        }
+
+        fun effectPage(toggleLabel: String, enabled: Boolean, onToggle: (Boolean) -> Unit, controls: LinearLayout.() -> Unit): LinearLayout {
+            val body = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                alpha = if (enabled) 1f else 0.45f
+                controls()
+            }
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(switchRow(toggleLabel, enabled) { on ->
+                    body.alpha = if (on) 1f else 0.45f
+                    onToggle(on)
+                })
+                addView(body, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (6 * dp).toInt() })
+            }
+        }
+
+        pages += effectPage("Schlagschatten aktiv", cur.shadow.enabled, { on ->
+            cur = cur.copy(shadow = cur.shadow.copy(enabled = on)); preview()
+        }) {
+            addView(colorRow("Farbe", cur.shadow.color) { c -> cur = cur.copy(shadow = cur.shadow.copy(color = c)); preview() })
+            addView(sliderRow("Deckkraft", 0f, 1f, cur.shadow.opacity, "%") { v -> cur = cur.copy(shadow = cur.shadow.copy(opacity = v)); preview() })
+            addView(sliderRow("Weichzeichnen", 0f, LayerEffects.MAX_SHADOW_BLUR, cur.shadow.blur, "px") { v -> cur = cur.copy(shadow = cur.shadow.copy(blur = v)); preview() })
+            addView(sliderRow("Versatz X", -LayerEffects.MAX_SHADOW_OFFSET, LayerEffects.MAX_SHADOW_OFFSET, cur.shadow.offsetX, "px") { v -> cur = cur.copy(shadow = cur.shadow.copy(offsetX = v)); preview() })
+            addView(sliderRow("Versatz Y", -LayerEffects.MAX_SHADOW_OFFSET, LayerEffects.MAX_SHADOW_OFFSET, cur.shadow.offsetY, "px") { v -> cur = cur.copy(shadow = cur.shadow.copy(offsetY = v)); preview() })
+        }
+
+        pages += effectPage("Kontur aktiv", cur.stroke.enabled, { on ->
+            cur = cur.copy(stroke = cur.stroke.copy(enabled = on)); preview()
+        }) {
+            addView(colorRow("Farbe", cur.stroke.color) { c -> cur = cur.copy(stroke = cur.stroke.copy(color = c)); preview() })
+            addView(sliderRow("Breite", 1f, LayerEffects.MAX_STROKE_WIDTH, cur.stroke.width, "px") { v -> cur = cur.copy(stroke = cur.stroke.copy(width = v)); preview() })
+            addView(sliderRow("Deckkraft", 0f, 1f, cur.stroke.opacity, "%") { v -> cur = cur.copy(stroke = cur.stroke.copy(opacity = v)); preview() })
+        }
+
+        pages += effectPage("Schein nach außen aktiv", cur.glow.enabled, { on ->
+            cur = cur.copy(glow = cur.glow.copy(enabled = on)); preview()
+        }) {
+            addView(colorRow("Farbe", cur.glow.color) { c -> cur = cur.copy(glow = cur.glow.copy(color = c)); preview() })
+            addView(sliderRow("Deckkraft", 0f, 1f, cur.glow.opacity, "%") { v -> cur = cur.copy(glow = cur.glow.copy(opacity = v)); preview() })
+            addView(sliderRow("Weichzeichnen", 1f, LayerEffects.MAX_GLOW_BLUR, cur.glow.blur, "px") { v -> cur = cur.copy(glow = cur.glow.copy(blur = v)); preview() })
+        }
+
+        val pageHost = FrameLayout(this).apply {
+            pages.forEachIndexed { idx, p ->
+                p.visibility = if (idx == tab) View.VISIBLE else View.INVISIBLE
+                addView(p, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            }
+        }
+        val tabs = segmented(listOf("Schatten", "Kontur", "Schein"), tab) { picked ->
+            tab = picked
+            pages.forEachIndexed { idx, p -> p.visibility = if (idx == tab) View.VISIBLE else View.INVISIBLE }
+        }
+
+        val actions = LinearLayout(this).apply {
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            addView(pill("Abbrechen", 0, primary = false) { dialog.dismiss() })
+            addView(pill("OK", R.drawable.ic_check, primary = true) {
+                applied = true
+                val next = cur.takeIf { it.active }
+                layerSetting(l, "Effekte", start, next) { l.effects = it }
+                dialog.dismiss()
+            })
+        }
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = (18 * dp).toInt()
+            setPadding(p, p, p, p)
+            addView(uiText("Effekte · ${l.name}", 16f, TEXT, medium = true))
+            addView(tabs, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = (12 * dp).toInt()
+                bottomMargin = (12 * dp).toInt()
+            })
+            addView(ScrollView(this@MainActivity).apply { addView(pageHost) }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
+            addView(actions, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (14 * dp).toInt() })
+        }
+
+        dialog.setOnDismissListener {
+            if (!applied) {
+                l.effects = start
+                pv.invalidate()
+            }
+        }
+        showCard(dialog, content, 400)
+        dialog.window?.setDimAmount(0.18f)
     }
 
     // Options for a group, like layerMenu.
@@ -2327,17 +2772,26 @@ class MainActivity : Activity() {
                 show((start * 100).roundToInt())
                 val row = LinearLayout(this).apply {
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
-                    addView(SeekBar(this@MainActivity).apply {
-                        max = 100
-                        progress = (start * 100).roundToInt()
-                        onChange { show(it); now = it / 100f; setOpacity(now); pv.invalidate(); pv.onEdit() }
-                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(modernSlider(
+                        max = 100,
+                        progress = (start * 100).roundToInt(),
+                        label = "Deckkraft $name",
+                    ) { show(it); now = it / 100f; setOpacity(now); pv.invalidate() },
+                        LinearLayout.LayoutParams(0, (40 * dp).toInt(), 1f))
                     addView(value, LinearLayout.LayoutParams((56 * dp).toInt(), WRAP_CONTENT))
                 }
-                AlertDialog.Builder(this).setTitle("Deckkraft $name").setView(row).setPositiveButton("OK", null)
-                    .setOnDismissListener { step("Deckkraft ${(now * 100).roundToInt()}${Typography.nbsp}%", start, now, setOpacity) }
-                    .show()
+                cardDialog(
+                    title = "Deckkraft · $name",
+                    body = row,
+                    widthDp = 380,
+                    bottom = true,
+                    dim = 0.12f,
+                    scrollable = false,
+                    onCancel = { setOpacity(start); pv.invalidate() },
+                ) {
+                    step("Deckkraft ${(now * 100).roundToInt()}${Typography.nbsp}%", start, now, setOpacity)
+                    true
+                }
             },
             Tile("Modus: ${blendName(blend)}", R.drawable.ic_blend) {
                 gridMenu(anchor, listOf("Modus" to BLENDS.map { (label, mode) ->
@@ -2350,21 +2804,8 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun rename(title: String, name: String, set: (String) -> Unit) {
-        val input = EditText(this).apply {
-            setText(name)
-            setSingleLine()
-            selectAll()
-        }
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(padded(input))
-            .setPositiveButton("OK") { _, _ ->
-                input.text.toString().trim().takeIf { it.isNotEmpty() }?.let { set(it); paintView.onEdit() }
-            }
-            .setNegativeButton("Abbrechen", null)
-            .show()
-    }
+    private fun rename(title: String, name: String, set: (String) -> Unit) =
+        promptCard(title, initial = name) { set(it); paintView.onEdit() }
 
     // Canvas size (presets or custom) and paper color. Replaces the current picture.
     private fun newPictureDialog() {
@@ -2954,24 +3395,13 @@ class MainActivity : Activity() {
                 addView(value)
             })
             if (p.hint.isNotEmpty()) addView(uiText(p.hint, 12f, MUTED))
-            val bar = SeekBar(this@MainActivity).apply {
-                val r = (10 * dp).toInt()
-                // Before max and progress: setting it resets the level it draws.
-                progressDrawable = SliderTrack((MUTED and 0xFFFFFF) or 0x4D000000, ACCENT, -p.min / (p.max - p.min), 6 * dp, r.toFloat())
-                thumb = rounded(ACCENT, 10f).apply {
-                    setSize(2 * r, 2 * r)
-                    setStroke((3 * dp).toInt(), RAISED) // a gap between thumb and track
-                }
-                thumbOffset = r
-                splitTrack = false
-                background = null
-                setPadding(r, 0, r, 0)
-                max = ((p.max - p.min) * scale).roundToInt()
-                progress = ((p.get(edited) - p.min) * scale).roundToInt()
-                contentDescription = p.label
-                onChange { if (!syncing) change(p.set(edited, p.min + it / scale), p.applies) }
-            }
-            addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, (36 * dp).toInt()))
+            val bar = modernSlider(
+                max = ((p.max - p.min) * scale).roundToInt(),
+                progress = ((p.get(edited) - p.min) * scale).roundToInt(),
+                origin = (-p.min / (p.max - p.min)).coerceIn(0f, 1f),
+                label = p.label,
+            ) { if (!syncing) change(p.set(edited, p.min + it / scale), p.applies) }
+            addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, (40 * dp).toInt()))
             refreshers += {
                 show()
                 bar.progress = ((p.get(edited) - p.min) * scale).roundToInt()
@@ -3192,29 +3622,31 @@ class MainActivity : Activity() {
         val preview = ImageView(this)
         fun update() = preview.setImageBitmap(brushPreview(paintView.brush, cv, pw, ph, TEXT))
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        box.addView(TextView(this).apply {
-            text = "Mitte = gleichmäßig. Links: reagiert schon bei wenig Druck, Neigung oder Tempo. Rechts: erst bei viel."
-        })
-        box.addView(preview, LinearLayout.LayoutParams(pw, ph))
+        box.addView(FrameLayout(this).apply {
+            background = rounded(RAISED, 12f, BORDER)
+            setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+            addView(preview, FrameLayout.LayoutParams(pw, ph, Gravity.CENTER))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         listOf<Triple<String, (Curves) -> Float, (Curves, Float) -> Curves>>(
             Triple("Druck", { it.pressure }, { c, g -> c.copy(pressure = g) }),
             Triple("Neigung", { it.tilt }, { c, g -> c.copy(tilt = g) }),
             Triple("Tempo", { it.velocity }, { c, g -> c.copy(velocity = g) }),
         ).forEach { (label, get, set) ->
-            box.addView(TextView(this).apply { text = label; setPadding(0, (12 * dp).toInt(), 0, 0) })
-            box.addView(SeekBar(this).apply {
-                max = 100
-                progress = progressOf(get(cv))
-                onChange { cv = set(cv, gammaOf(it)); update() }
+            box.addView(uiText(label, 14f, TEXT, medium = true).apply { setPadding(0, (12 * dp).toInt(), 0, (2 * dp).toInt()) })
+            box.addView(modernSlider(max = 100, progress = progressOf(get(cv)), origin = 0.5f, label = label) {
+                cv = set(cv, gammaOf(it)); update()
             })
         }
         update()
-        AlertDialog.Builder(this)
-            .setTitle("Stift-Kalibrierung")
-            .setView(padded(box))
-            .setPositiveButton("OK") { _, _ -> paintView.curves = cv }
-            .setNegativeButton("Abbrechen", null)
-            .show()
+        cardDialog(
+            title = "Stift-Kalibrierung",
+            subtitle = "Mitte = gleichmäßig · links empfindlicher · rechts erst bei mehr Druck/Tempo",
+            body = box,
+            widthDp = 420,
+        ) {
+            paintView.curves = cv
+            true
+        }
     }
 
     // Selection tools and what to do with a selection; while transforming: finish, flip, cancel.
@@ -3320,37 +3752,32 @@ class MainActivity : Activity() {
         show(start)
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
-            addView(SeekBar(this@MainActivity).apply {
-                max = 100
-                progress = start
-                onChange {
-                    value = it
-                    show(it)
-                    pv.removeCallbacks(update)
-                    pv.post(update)
-                }
-            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(modernSlider(max = 100, progress = start, label = title) {
+                value = it
+                show(it)
+                pv.removeCallbacks(update)
+                pv.post(update)
+            }, LinearLayout.LayoutParams(0, (40 * dp).toInt(), 1f))
             addView(label, LinearLayout.LayoutParams((64 * dp).toInt(), WRAP_CONTENT))
         }
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(row)
-            .setPositiveButton("OK") { _, _ ->
-                pv.removeCallbacks(update)
-                update.run()
-                if (shown !== base) pv.changeSelection(shown, title)
-            }
-            .setNegativeButton("Abbrechen", null)
-            .setOnDismissListener {
+        cardDialog(
+            title = title,
+            body = row,
+            widthDp = 400,
+            bottom = true,
+            dim = 0f,
+            scrollable = false,
+            onCancel = {
                 pv.removeCallbacks(update)
                 pv.selPreview = null
-            }
-            .create().apply {
-                window?.setGravity(Gravity.BOTTOM)
-                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                show()
-            }
+            },
+        ) {
+            pv.removeCallbacks(update)
+            update.run()
+            if (shown !== base) pv.changeSelection(shown, title)
+            pv.selPreview = null
+            true
+        }
         update.run()
     }
 
@@ -3427,19 +3854,21 @@ class MainActivity : Activity() {
     // A filter on the whole layer can take seconds: it runs in the background behind a modal "please wait" dialog,
     // which also keeps the pen and fingers off the picture until it is done.
     private fun runFilter(kind: FilterKind, params: FloatArray) {
-        val wait = AlertDialog.Builder(this)
-            .setTitle(kind.label)
-            .setView(padded(LinearLayout(this).apply {
+        val wait = cardDialog(
+            title = kind.label,
+            body = LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, 0, 0, (16 * dp).toInt())
-                addView(android.widget.ProgressBar(this@MainActivity))
-                addView(TextView(this@MainActivity).apply {
-                    text = "Wird berechnet…"
-                    setPadding((16 * dp).toInt(), 0, 0, 0)
+                addView(android.widget.ProgressBar(this@MainActivity).apply {
+                    indeterminateTintList = ColorStateList.valueOf(ACCENT)
                 })
-            }))
-            .setCancelable(false)
-            .show()
+                addView(uiText("Wird berechnet…", 14f, MUTED).apply { setPadding((16 * dp).toInt(), 0, 0, 0) })
+            },
+            widthDp = 320,
+            okLabel = null,
+            cancelLabel = null,
+            cancelable = false,
+            scrollable = false,
+        )
         paintView.applyFilter(kind, params) { error ->
             runCatching { if (wait.isShowing) wait.dismiss() }
             if (isFinishing || isDestroyed) return@applyFilter
@@ -3456,158 +3885,148 @@ class MainActivity : Activity() {
         val preview = ImageView(this).apply {
             if (!whole) setBackgroundColor(paintView.paper)
             adjustViewBounds = true
+            background = rounded(if (whole) RAISED else paintView.paper, 10f, BORDER)
+            clipToOutline = true
         }
         fun update() {
             val ps = FloatArray(values.size) { i -> if (kind.params[i].spatial) maxOf(1f, values[i] * scale) else values[i] }
             preview.setImageBitmap(Filters.apply(src, kind, ps))
         }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        box.addView(preview, LinearLayout.LayoutParams(src.width, src.height))
+        box.addView(preview, LinearLayout.LayoutParams(src.width, src.height).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            bottomMargin = (10 * dp).toInt()
+        })
         kind.params.forEachIndexed { i, p ->
-            val label = TextView(this)
-            fun show() { label.text = "${p.label}: ${"%.1f".format(values[i])}" }
+            val valueView = uiText("", 13f, TEXT, medium = true).apply {
+                gravity = Gravity.END
+                fontFeatureSettings = "tnum"
+            }
+            fun show() { valueView.text = "%.1f".format(values[i]) }
             show()
-            box.addView(label)
-            box.addView(SeekBar(this).apply {
-                max = 200
-                progress = ((values[i] - p.min) / (p.max - p.min) * 200).roundToInt()
-                onChange {
-                    values[i] = p.min + (p.max - p.min) * it / 200f
-                    show()
-                    update()
-                }
+            box.addView(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (6 * dp).toInt(), 0, 0)
+                addView(uiText(p.label, 14f, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(valueView, LinearLayout.LayoutParams((64 * dp).toInt(), WRAP_CONTENT))
+            })
+            box.addView(modernSlider(
+                max = 200,
+                progress = ((values[i] - p.min) / (p.max - p.min) * 200).roundToInt(),
+                origin = if (p.min < 0f && p.max > 0f) (-p.min / (p.max - p.min)).coerceIn(0f, 1f) else 0f,
+                label = p.label,
+            ) {
+                values[i] = p.min + (p.max - p.min) * it / 200f
+                show()
+                update()
             })
         }
         update()
-        AlertDialog.Builder(this)
-            .setTitle(kind.label)
-            .setView(ScrollView(this).apply { addView(padded(box)) })
-            .setPositiveButton("OK") { _, _ -> onOk(values) }
-            .setNegativeButton("Abbrechen", null)
-            .show()
+        cardDialog(title = kind.label, body = box, widthDp = 420) {
+            onOk(values)
+            true
+        }
     }
 
     private fun resizeDialog() {
         val pv = paintView
-        fun number(v: Int) = EditText(this).apply {
-            setText(v.toString())
-            inputType = InputType.TYPE_CLASS_NUMBER
-        }
-        val wIn = number(pv.docW)
-        val hIn = number(pv.docH)
-        val keep = CheckBox(this).apply {
-            text = "Seitenverhältnis behalten (Höhe aus der Breite)"
-            isChecked = true
-        }
+        val wIn = cardField(pv.docW.toString(), "Breite", InputType.TYPE_CLASS_NUMBER)
+        val hIn = cardField(pv.docH.toString(), "Höhe", InputType.TYPE_CLASS_NUMBER)
+        var keepRatio = true
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(TextView(this@MainActivity).apply { text = "Alle Ebenen werden skaliert. Der Undo-Verlauf beginnt danach neu." })
             addView(LinearLayout(this@MainActivity).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(wIn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                addView(TextView(this@MainActivity).apply { text = " × " })
+                addView(uiText(" × ", 16f, MUTED))
                 addView(hIn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             })
-            addView(keep)
+            addView(switchRow("Seitenverhältnis behalten", keepRatio, "Höhe automatisch aus der Breite berechnen") {
+                keepRatio = it
+            }.apply { setPadding(0, (12 * dp).toInt(), 0, 0) })
         }
-        AlertDialog.Builder(this)
-            .setTitle("Größe ändern")
-            .setView(padded(box))
-            .setPositiveButton("OK") { _, _ ->
-                val w = wIn.text.toString().toIntOrNull() ?: 0
-                val h = if (keep.isChecked) (w.toLong() * pv.docH / pv.docW).toInt() else hIn.text.toString().toIntOrNull() ?: 0
-                if (w !in 16..MAX_SIDE || h !in 16..MAX_SIDE || w.toLong() * h > MAX_PIXELS) {
-                    note("Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", long = true)
-                    return@setPositiveButton
-                }
-                try {
-                    pv.resizeCanvas(w, h)
-                } catch (e: OutOfMemoryError) {
-                    note("Nicht genug Speicher für $w × $h", long = true)
-                }
+        cardDialog(
+            title = "Größe ändern",
+            subtitle = "Alle Ebenen werden skaliert. Der Undo-Verlauf beginnt danach neu.",
+            body = box,
+            widthDp = 380,
+            scrollable = false,
+        ) {
+            val w = wIn.text.toString().toIntOrNull() ?: 0
+            val h = if (keepRatio) (w.toLong() * pv.docH / pv.docW).toInt() else hIn.text.toString().toIntOrNull() ?: 0
+            if (w !in 16..MAX_SIDE || h !in 16..MAX_SIDE || w.toLong() * h > MAX_PIXELS) {
+                note("Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", long = true)
+                return@cardDialog false
             }
-            .setNegativeButton("Abbrechen", null)
-            .show()
+            try {
+                pv.resizeCanvas(w, h)
+                true
+            } catch (e: OutOfMemoryError) {
+                note("Nicht genug Speicher für $w × $h", long = true)
+                false
+            }
+        }
     }
 
     // Settings for fill, clone stamp, shapes and liquify (smoothing is per brush, in the brush editor).
     private fun toolOptions() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fun slider(label: String, value: Float, set: (Float) -> Unit) {
-            val text = TextView(this)
-            fun show(v: Float) { text.text = "$label: ${(v * 100).roundToInt()} %" }
+            val valText = uiText("", 13f, TEXT, medium = true).apply {
+                gravity = Gravity.END
+                fontFeatureSettings = "tnum"
+            }
+            fun show(v: Float) { valText.text = "${(v * 100).roundToInt()}${Typography.nbsp}%" }
             show(value)
-            box.addView(text)
-            box.addView(SeekBar(this).apply {
-                max = 100
-                progress = (value * 100).roundToInt()
-                onChange { show(it / 100f); set(it / 100f) }
+            box.addView(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (8 * dp).toInt(), 0, 0)
+                addView(uiText(label, 14f, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(valText, LinearLayout.LayoutParams((56 * dp).toInt(), WRAP_CONTENT))
+            })
+            box.addView(modernSlider(max = 100, progress = (value * 100).roundToInt(), label = label) {
+                show(it / 100f); set(it / 100f)
             })
         }
-        slider("Füllen, Zauberstab, Farbbereich: Toleranz", paintView.fillTolerance) { paintView.fillTolerance = it }
-        box.addView(CheckBox(this).apply {
-            text = "Füllen, Zauberstab, Farbbereich: Bild als Ganzes (alle sichtbaren Ebenen)"
-            isChecked = paintView.fillAll
-            setOnCheckedChangeListener { _, on -> paintView.fillAll = on }
+        fun gap(v: View) = v.apply { setPadding(0, (6 * dp).toInt(), 0, (6 * dp).toInt()) }
+        slider("Füllen & Zauberstab · Toleranz", paintView.fillTolerance) { paintView.fillTolerance = it }
+        box.addView(gap(switchRow("Bild als Ganzes füllen", paintView.fillAll, "Liest alle sichtbaren Ebenen (Füllen, Zauberstab, Farbbereich)") { paintView.fillAll = it }))
+        box.addView(gap(switchRow("Klonstempel · Alle Ebenen", paintView.cloneAll, "Liest alle sichtbaren Ebenen statt nur die aktive") { paintView.cloneAll = it }))
+        box.addView(gap(switchRow("Klonstempel · Abstand behalten", paintView.cloneAligned, "Aus: jeder Strich beginnt wieder an der Quelle") { paintView.cloneAligned = it }))
+        box.addView(gap(switchRow("Rechteck und Ellipse gefüllt", paintView.shapeFill) { paintView.shapeFill = it }))
+        box.addView(uiText("Verflüssigen (Größe = Pinselgröße)", 13f, MUTED, medium = true).apply {
+            setPadding(0, (12 * dp).toInt(), 0, (6 * dp).toInt())
         })
-        box.addView(CheckBox(this).apply {
-            text = "Klonstempel: Bild als Ganzes (alle sichtbaren Ebenen)"
-            isChecked = paintView.cloneAll
-            setOnCheckedChangeListener { _, on -> paintView.cloneAll = on }
+        box.addView(segmented(LiquifyMode.entries.map { it.label }, paintView.liquifyMode.ordinal) {
+            paintView.liquifyMode = LiquifyMode.entries[it]
         })
-        box.addView(CheckBox(this).apply {
-            text = "Klonstempel: Abstand zur Quelle beibehalten (aus: jeder Strich beginnt wieder an der Quelle)"
-            isChecked = paintView.cloneAligned
-            setOnCheckedChangeListener { _, on -> paintView.cloneAligned = on }
-        })
-        box.addView(CheckBox(this).apply {
-            text = "Rechteck und Ellipse gefüllt"
-            isChecked = paintView.shapeFill
-            setOnCheckedChangeListener { _, on -> paintView.shapeFill = on }
-        })
-        box.addView(TextView(this).apply {
-            text = "Verflüssigen (Größe = Pinselgröße):"
-            setPadding(0, (12 * dp).toInt(), 0, 0)
-        })
-        box.addView(RadioGroup(this).apply {
-            orientation = RadioGroup.HORIZONTAL
-            LiquifyMode.entries.forEachIndexed { i, m -> addView(RadioButton(this@MainActivity).apply { id = i + 1; text = m.label }) }
-            check(paintView.liquifyMode.ordinal + 1)
-            setOnCheckedChangeListener { _, id -> paintView.liquifyMode = LiquifyMode.entries[id - 1] }
-        })
-        slider("Verflüssigen: Stärke", paintView.liquifyStrength) { paintView.liquifyStrength = it.coerceAtLeast(0.05f) }
-        box.addView(TextView(this).apply {
-            text = "Tipp: Am Ende eines Strichs den Stift kurz ruhig halten macht eine gerade Linie, Ellipse oder ein Rechteck daraus."
-            setPadding(0, (12 * dp).toInt(), 0, 0)
-        })
-        AlertDialog.Builder(this).setTitle("Werkzeug-Optionen").setView(padded(box)).setPositiveButton("OK", null).show()
+        slider("Verflüssigen · Stärke", paintView.liquifyStrength) { paintView.liquifyStrength = it.coerceAtLeast(0.05f) }
+        box.addView(uiText(
+            "Tipp: Am Ende eines Strichs den Stift kurz ruhig halten macht eine gerade Linie, Ellipse oder ein Rechteck daraus.",
+            12f, MUTED,
+        ).apply { setPadding(0, (10 * dp).toInt(), 0, 0) })
+        cardDialog(title = "Werkzeug-Optionen", body = box, widthDp = 440, okLabel = "Fertig", cancelLabel = null)
     }
 
     // Number of segments for radial and kaleidoscope symmetry.
     private fun askSegments(type: SymType) {
-        val label = TextView(this)
-        val bar = SeekBar(this).apply {
-            min = 2
-            max = 16
-            progress = paintView.symN
-            onChange { label.text = "$it Segmente" }
+        val label = uiText("${paintView.symN} Segmente", 15f, TEXT, medium = true).apply {
+            fontFeatureSettings = "tnum"
         }
-        label.text = "${paintView.symN} Segmente"
+        val bar = modernSlider(min = 2, max = 16, progress = paintView.symN, label = "Segmente") {
+            label.text = "$it Segmente"
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(label)
+            addView(label, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = (6 * dp).toInt() })
             addView(bar)
         }
-        AlertDialog.Builder(this)
-            .setTitle(type.label)
-            .setView(padded(box))
-            .setPositiveButton("OK") { _, _ ->
-                paintView.symN = bar.progress
-                paintView.symType = type
-                paintView.onChange()
-            }
-            .setNegativeButton("Abbrechen", null)
-            .show()
+        cardDialog(title = type.label, body = box, widthDp = 360, scrollable = false) {
+            paintView.symN = bar.progress
+            paintView.symType = type
+            paintView.onChange()
+            true
+        }
     }
 
     // Toolbar swatches = the first palette colors.
@@ -3625,9 +4044,57 @@ class MainActivity : Activity() {
     }
 
     private fun storePalette() {
-        prefs.edit().putString("palette", JSONArray(palette).toString()).apply()
+        prefs.edit()
+            .putString("palettes", Palettes.encode(palettes))
+            .putInt("activePalette", activePalette)
+            .putString("palette", JSONArray(palette).toString())
+            .apply()
         refreshSwatches()
         paintView.onChange()
+    }
+
+    // Small horizontal strip showing a palette's colors for its tile in the palette menu.
+    private fun palettePreview(colors: List<Int>): Bitmap {
+        val w = (48 * dp).toInt().coerceAtLeast(16)
+        val h = (24 * dp).toInt().coerceAtLeast(8)
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
+            val c = Canvas(bmp)
+            val shown = colors.take(6)
+            if (shown.isEmpty()) {
+                c.drawColor(RAISED)
+            } else {
+                val sw = w.toFloat() / shown.size
+                val p = Paint()
+                shown.forEachIndexed { i, col ->
+                    p.color = col or 0xFF000000.toInt()
+                    c.drawRect(i * sw, 0f, (i + 1) * sw + 0.5f, h.toFloat(), p)
+                }
+            }
+        }
+    }
+
+    // Extracts up to 8 representative colors from a bitmap into a new named palette and selects it.
+    private fun extractPaletteFrom(src: Bitmap, baseName: String, after: () -> Unit) {
+        val s = minOf(1f, 64f / maxOf(src.width, src.height))
+        val w = maxOf(1, (src.width * s).roundToInt())
+        val h = maxOf(1, (src.height * s).roundToInt())
+        val small = if (w == src.width && h == src.height) src else Bitmap.createScaledBitmap(src, w, h, true)
+        val px = IntArray(w * h)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+        if (small !== src) small.recycle()
+        val colors = Palettes.extractFromPixels(px, count = 8)
+        if (colors.isEmpty()) {
+            note("Keine Farben zum Extrahieren gefunden")
+            return
+        }
+        var name = baseName
+        var n = 2
+        while (palettes.any { it.name == name }) name = "$baseName ${n++}"
+        palettes += NamedPalette(name, colors.toMutableList())
+        activePalette = palettes.lastIndex
+        storePalette()
+        after()
+        note("Palette „$name“ erstellt (${colors.size} Farben)")
     }
 
     // Recent colors in the rail, above the palette: up to RECENT_SHOWN that aren't toolbar swatches already, with a
@@ -3801,68 +4268,62 @@ class MainActivity : Activity() {
             textFont = FONTS.indexOfFirst { it.second == old.family }.coerceAtLeast(0)
             textBold = old.bold
         }
-        val input = EditText(this).apply {
-            hint = "Text"
-            minLines = 2
-            old?.let { setText(it.text) }
-        }
+        val input = cardField(old?.text.orEmpty(), "Text eingeben…", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE, singleLine = false)
         // Editing keeps the text's color unless asked; the color may have changed since it was placed.
-        val recolor = CheckBox(this).apply { text = "Aktuelle Farbe nehmen" }.takeIf { old != null && old.color != paintView.color }
-        val sizeLabel = TextView(this)
-        fun showSize() { sizeLabel.text = "Größe: ${textSize.roundToInt()} px" }
+        var useCurrentColor = false
+        val recolorRow = if (old != null && old.color != paintView.color) {
+            switchRow("Aktuelle Farbe nehmen", false) { useCurrentColor = it }
+        } else null
+        val sizeVal = uiText("", 13f, TEXT, medium = true).apply {
+            gravity = Gravity.END
+            fontFeatureSettings = "tnum"
+        }
+        fun showSize() { sizeVal.text = "${textSize.roundToInt()}${Typography.nbsp}px" }
         showSize()
-        val fonts = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
-        FONTS.forEachIndexed { i, (label, family) ->
-            fonts.addView(RadioButton(this).apply {
-                id = i + 1
-                text = label
-                typeface = Typeface.create(family, Typeface.NORMAL)
-            })
-        }
-        fonts.check(textFont + 1)
-        val bold = CheckBox(this).apply {
-            text = "Fett"
-            isChecked = textBold
-        }
+        var chosenFont = textFont
+        var chosenBold = textBold
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(input)
-            addView(sizeLabel)
-            addView(SeekBar(this@MainActivity).apply {
-                min = 8
-                max = 400
-                progress = textSize.roundToInt()
-                onChange { textSize = it.toFloat(); showSize() }
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (12 * dp).toInt(), 0, 0)
+                addView(uiText("Größe", 14f, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(sizeVal, LinearLayout.LayoutParams((64 * dp).toInt(), WRAP_CONTENT))
             })
-            addView(HorizontalScrollView(this@MainActivity).apply { addView(fonts) })
-            addView(bold)
-            recolor?.let { addView(it) }
-            if (old == null) addView(TextView(this@MainActivity).apply {
-                text = "Danach mit dem Stift verschieben, mit zwei Fingern drehen und skalieren, Auswahl ▸ Fertig. " +
-                    "Später mit dem Text-Werkzeug darauf tippen, um ihn zu ändern."
+            addView(modernSlider(min = 8, max = 400, progress = textSize.roundToInt(), label = "Textgröße") {
+                textSize = it.toFloat(); showSize()
             })
+            addView(uiText("Schriftart", 13f, MUTED, medium = true).apply { setPadding(0, (8 * dp).toInt(), 0, (6 * dp).toInt()) })
+            addView(HorizontalScrollView(this@MainActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(segmented(FONTS.map { it.first }, chosenFont) { chosenFont = it })
+            })
+            addView(switchRow("Fett", chosenBold) { chosenBold = it }.apply { setPadding(0, (10 * dp).toInt(), 0, (4 * dp).toInt()) })
+            recolorRow?.let { addView(it.apply { setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt()) }) }
+            if (old == null) addView(uiText(
+                "Danach mit dem Stift verschieben, mit zwei Fingern drehen und skalieren, Auswahl ▸ Fertig. " +
+                    "Später mit dem Text-Werkzeug darauf tippen, um ihn zu ändern.",
+                12f, MUTED,
+            ).apply { setPadding(0, (8 * dp).toInt(), 0, 0) })
         }
-        AlertDialog.Builder(this)
-            .setTitle(if (old != null) "Text ändern" else "Text")
-            .setView(ScrollView(this).apply { addView(padded(box)) })
-            .setPositiveButton("OK") { _, _ ->
-                val text = input.text.toString().trimEnd()
-                textFont = fonts.checkedRadioButtonId - 1
-                textBold = bold.isChecked
-                if (text.isBlank()) return@setPositiveButton
-                try {
-                    val family = FONTS[textFont].second
-                    val color = if (old != null && recolor?.isChecked != true) old.color else paintView.color
-                    val (b, pad) = textBitmap(text, textSize, color, Typeface.create(family, if (textBold) Typeface.BOLD else Typeface.NORMAL))
-                    val spec = TextSpec(text, textSize, color, family, textBold, pad, b.width, b.height, Matrix())
-                    if (editing != null) paintView.editText(editing, spec, b) else paintView.placeImage(b, x - pad, y - pad, textName(text), spec)
-                    b.recycle()
-                } catch (e: Throwable) {
-                    note("Text geht nicht: ${e.message ?: e.javaClass.simpleName}", long = true)
-                }
+        cardDialog(title = if (old != null) "Text ändern" else "Text", body = box, widthDp = 420) {
+            val text = input.text.toString().trimEnd()
+            textFont = chosenFont
+            textBold = chosenBold
+            if (text.isBlank()) return@cardDialog true
+            try {
+                val family = FONTS[textFont].second
+                val color = if (old != null && !useCurrentColor) old.color else paintView.color
+                val (b, pad) = textBitmap(text, textSize, color, Typeface.create(family, if (textBold) Typeface.BOLD else Typeface.NORMAL))
+                val spec = TextSpec(text, textSize, color, family, textBold, pad, b.width, b.height, Matrix())
+                if (editing != null) paintView.editText(editing, spec, b) else paintView.placeImage(b, x - pad, y - pad, textName(text), spec)
+                b.recycle()
+            } catch (e: Throwable) {
+                note("Text geht nicht: ${e.message ?: e.javaClass.simpleName}", long = true)
             }
-            .setNegativeButton("Abbrechen", null)
-            .show()
+            true
+        }
     }
 
     // The camera app writes the photo into a new entry under Pictures/YFPaint; it is imported from there.
@@ -4024,7 +4485,7 @@ class MainActivity : Activity() {
         val versions = versionList(id)
         val format = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.GERMANY)
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        lateinit var dialog: AlertDialog
+        lateinit var dialog: Dialog
         fun reopen() = autosaveQueue.execute { runOnUiThread { if (!isFinishing && !isDestroyed) versionsDialog(id) } }
         for (v in versions) {
             val time = v.nameWithoutExtension.toLongOrNull() ?: 0L
@@ -4062,68 +4523,47 @@ class MainActivity : Activity() {
                             }
                         },
                         Tile(if (name == null) "Behalten und benennen" else "Umbenennen", R.drawable.ic_pencil) {
-                            val input = EditText(this@MainActivity).apply {
-                                setText(name.orEmpty())
-                                hint = "Name"
-                                setSingleLine()
-                                selectAll()
+                            promptCard("Version benennen", initial = name.orEmpty(), allowEmpty = true) { entered ->
+                                dialog.dismiss()
+                                val text = entered.ifEmpty { "Sicherungspunkt" }
+                                autosaveQueue.execute { runCatching { nameFile.writeText(text.take(100)) } }
+                                reopen()
                             }
-                            AlertDialog.Builder(this@MainActivity)
-                                .setTitle("Version benennen")
-                                .setView(padded(input))
-                                .setPositiveButton("OK") { _, _ ->
-                                    dialog.dismiss()
-                                    val text = input.text.toString().trim().ifEmpty { "Sicherungspunkt" }
-                                    autosaveQueue.execute { runCatching { nameFile.writeText(text.take(100)) } }
-                                    reopen()
-                                }
-                                .setNegativeButton("Abbrechen", null)
-                                .show()
                         },
                         Tile("Löschen", R.drawable.ic_trash, danger = true) {
-                            AlertDialog.Builder(this@MainActivity)
-                                .setMessage("Diese Version endgültig löschen?")
-                                .setPositiveButton("Löschen") { _, _ ->
-                                    dialog.dismiss()
-                                    autosaveQueue.execute { deleteVersion(v) }
-                                    reopen()
-                                }
-                                .setNegativeButton("Abbrechen", null)
-                                .show()
+                            confirmCard("Version löschen", "Diese Version endgültig löschen?", "Löschen") {
+                                dialog.dismiss()
+                                autosaveQueue.execute { deleteVersion(v) }
+                                reopen()
+                            }
                         },
                     )))
                 }
             })
         }
-        if (versions.isEmpty()) list.addView(TextView(this).apply {
-            text = "Noch keine Versionen. Sie entstehen, wenn du das Bild verlässt, und alle 10 Minuten beim Malen."
-        })
-        list.addView(TextView(this).apply {
-            text = "Automatische Versionen: die letzten $MAX_AUTO_VERSIONS. Benannte bleiben, bis du sie löschst."
-            alpha = 0.6f
-            setPadding(0, (12 * dp).toInt(), 0, 0)
-        })
-        val builder = AlertDialog.Builder(this)
-            .setTitle("Versionen: " + (nameOf(id) ?: "Ohne Namen"))
-            .setView(ScrollView(this).apply { addView(padded(list)) })
-            .setNegativeButton("Schließen", null)
-        // A save point can only be made of the picture that is open.
-        if (id == currentId) builder.setPositiveButton("Sicherungspunkt…") { _, _ ->
-            val input = EditText(this).apply {
-                hint = "Name (optional)"
-                setSingleLine()
-            }
-            AlertDialog.Builder(this)
-                .setTitle("Sicherungspunkt")
-                .setView(padded(input))
-                .setPositiveButton("Sichern") { _, _ ->
-                    saveAutosave(versionName = input.text.toString().trim().ifEmpty { "Sicherungspunkt" })
+        if (versions.isEmpty()) list.addView(uiText(
+            "Noch keine Versionen. Sie entstehen, wenn du das Bild verlässt, und alle 10 Minuten beim Malen.",
+            14f, MUTED,
+        ))
+        list.addView(uiText(
+            "Automatische Versionen: die letzten $MAX_AUTO_VERSIONS. Benannte bleiben, bis du sie löschst.",
+            12f, MUTED,
+        ).apply { setPadding(0, (12 * dp).toInt(), 0, 0) })
+        dialog = cardDialog(
+            title = "Versionen · " + (nameOf(id) ?: "Ohne Namen"),
+            body = list,
+            widthDp = 440,
+            okLabel = if (id == currentId) "Sicherungspunkt…" else null,
+            okIcon = R.drawable.ic_plus,
+            cancelLabel = "Schließen",
+            onOk = if (id == currentId) ({
+                promptCard("Sicherungspunkt", hint = "Name (optional)", okLabel = "Sichern", allowEmpty = true) { entered ->
+                    saveAutosave(versionName = entered.ifEmpty { "Sicherungspunkt" })
                     reopen()
                 }
-                .setNegativeButton("Abbrechen", null)
-                .show()
-        }
-        dialog = builder.show()
+                true
+            }) else null,
+        )
     }
 
     // Slider through the undo history; the canvas follows live. Abbrechen goes back to where it started.
@@ -4135,31 +4575,28 @@ class MainActivity : Activity() {
             note("Noch keine Schritte")
             return
         }
-        val label = TextView(this)
+        val label = uiText("", 14f, TEXT, medium = true)
         fun show(n: Int) {
-            label.text = if (n == 0) "Anfang (0 von $total)" else "Schritt $n von $total: ${paintView.stepLabel(n - 1)}"
+            label.text = if (n == 0) "Anfang (0 von $total)" else "Schritt $n von $total · ${paintView.stepLabel(n - 1)}"
         }
         show(start)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(label)
-            addView(SeekBar(this@MainActivity).apply {
-                max = total
-                progress = start
-                onChange { paintView.goTo(it); show(it) }
+            addView(label, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = (4 * dp).toInt() })
+            addView(modernSlider(max = total, progress = start, label = "Verlauf") {
+                paintView.goTo(it); show(it)
             })
         }
-        AlertDialog.Builder(this)
-            .setTitle("Verlauf")
-            .setView(padded(box))
-            .setPositiveButton("Fertig", null)
-            .setNegativeButton("Abbrechen") { _, _ -> paintView.goTo(start) }
-            .setOnCancelListener { paintView.goTo(start) }
-            .create().apply {
-                window?.setGravity(Gravity.BOTTOM)
-                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                show()
-            }
+        cardDialog(
+            title = "Verlauf",
+            body = box,
+            widthDp = 440,
+            okLabel = "Fertig",
+            bottom = true,
+            dim = 0f,
+            scrollable = false,
+            onCancel = { paintView.goTo(start) },
+        )
     }
 
     // Puts a version back. The current state is kept as a version first. An open picture is loaded again and
@@ -4259,19 +4696,19 @@ class MainActivity : Activity() {
         val trashBtn = pill("Papierkorb", R.drawable.ic_trash, primary = false) { setTrashMode(true) }
         val galleryBtn = pill("Galerie", R.drawable.ic_image, primary = false) { setTrashMode(false) }.apply { visibility = View.GONE }
         val emptyBtn = pill(if (!wideHeader) "Papierkorb leeren" else "Leeren", R.drawable.ic_trash, primary = false) {
-            AlertDialog.Builder(this@MainActivity)
-                .setMessage("Alle ${pictures(trashCount)} im Papierkorb endgültig löschen? Das lässt sich nicht rückgängig machen.")
-                .setPositiveButton("Leeren") { _, _ ->
-                    autosaveQueue.execute {
-                        emptyTrash(trashDir)
-                        runOnUiThread {
-                            if (dialog.isShowing) fill(null)
-                            note("Papierkorb geleert")
-                        }
+            confirmCard(
+                "Papierkorb leeren",
+                "Alle ${pictures(trashCount)} im Papierkorb endgültig löschen? Das lässt sich nicht rückgängig machen.",
+                "Leeren",
+            ) {
+                autosaveQueue.execute {
+                    emptyTrash(trashDir)
+                    runOnUiThread {
+                        if (dialog.isShowing) fill(null)
+                        note("Papierkorb geleert")
                     }
                 }
-                .setNegativeButton("Abbrechen", null)
-                .show()
+            }
         }.apply {
             setTextColor(DANGER)
             compoundDrawableTintList = ColorStateList.valueOf(DANGER)
@@ -4631,19 +5068,19 @@ class MainActivity : Activity() {
             }
         },
         Tile("Endgültig löschen", R.drawable.ic_trash, danger = true) {
-            AlertDialog.Builder(this@MainActivity)
-                .setMessage("Dieses Bild endgültig löschen? Das lässt sich nicht rückgängig machen.")
-                .setPositiveButton("Löschen") { _, _ ->
-                    autosaveQueue.execute {
-                        deleteTrashedPicture(trashDir, id)
-                        runOnUiThread {
-                            refill(null)
-                            note("Bild endgültig gelöscht")
-                        }
+            confirmCard(
+                "Bild endgültig löschen",
+                "Dieses Bild endgültig löschen? Das lässt sich nicht rückgängig machen.",
+                "Löschen",
+            ) {
+                autosaveQueue.execute {
+                    deleteTrashedPicture(trashDir, id)
+                    runOnUiThread {
+                        refill(null)
+                        note("Bild endgültig gelöscht")
                     }
                 }
-                .setNegativeButton("Abbrechen", null)
-                .show()
+            }
         },
     )), columns = 2)
 
@@ -4664,32 +5101,20 @@ class MainActivity : Activity() {
 
     // The name is written on the save queue, after any pending save of that picture.
     private fun renamePicture(id: String, after: () -> Unit) {
-        val input = EditText(this).apply {
-            setText(nameOf(id).orEmpty())
-            hint = "Name"
-            setSingleLine()
-            selectAll()
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Bild umbenennen")
-            .setView(padded(input))
-            .setPositiveButton("OK") { _, _ ->
-                val name = input.text.toString()
-                // A named canvas is a picture.
-                if (id == currentId && blank) {
-                    blank = false
-                    saveAutosave()
-                }
-                autosaveQueue.execute {
-                    runCatching { setName(id, name) }
-                    runOnUiThread {
-                        if (id == currentId) showTitle()
-                        after()
-                    }
+        promptCard("Bild umbenennen", initial = nameOf(id).orEmpty(), allowEmpty = true) { name ->
+            // A named canvas is a picture.
+            if (id == currentId && blank) {
+                blank = false
+                saveAutosave()
+            }
+            autosaveQueue.execute {
+                runCatching { setName(id, name) }
+                runOnUiThread {
+                    if (id == currentId) showTitle()
+                    after()
                 }
             }
-            .setNegativeButton("Abbrechen", null)
-            .show()
+        }
     }
 
     // The open picture's name in the toolbar.
@@ -5065,28 +5490,49 @@ class MainActivity : Activity() {
             setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
         }
         val valueLabel = uiText("", 12f, MUTED)
-        val value = SeekBar(this).apply {
-            max = 100
-            progressTintList = ColorStateList.valueOf(ACCENT)
-            thumbTintList = ColorStateList.valueOf(ACCENT)
-            progressBackgroundTintList = ColorStateList.valueOf(BORDER)
-            contentDescription = "Helligkeit"
-        }
+        val value = modernSlider(
+            max = 100,
+            progress = (wheel.hsv[2] * 100).roundToInt(),
+            label = "Helligkeit",
+            gradStart = Color.BLACK,
+            gradEnd = Color.HSVToColor(floatArrayOf(wheel.hsv[0], wheel.hsv[1], 1f)),
+        )
+        val valueTrack = value.progressDrawable as SliderTrack
         val paletteGrid = GridLayout(this).apply { columnCount = 8 }
+        val harmonyRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (4 * dp).toInt(), 0, 0)
+        }
+        val paletteBtn = uiText("", 13f, TEXT, medium = true).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setSingleLine()
+            ellipsize = TextUtils.TruncateAt.END
+            background = rounded(RAISED, 8f, BORDER)
+            foreground = highlight(8f)
+            springy(0.95f)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.ic_chevron_down, 0)
+            compoundDrawablePadding = (4 * dp).toInt()
+            compoundDrawableTintList = ColorStateList.valueOf(MUTED)
+            setPadding((10 * dp).toInt(), (5 * dp).toInt(), (6 * dp).toInt(), (5 * dp).toInt())
+        }
         var syncing = false
         var applied = start
         fun color() = Color.HSVToColor(wheel.hsv)
+        lateinit var fillHarmony: () -> Unit
+        lateinit var fillPalette: () -> Unit
         // Shows the color everywhere except in the view it came from, and applies it.
         fun show(fromHex: Boolean = false) {
             val c = color()
             new.setBackgroundColor(c)
             new.setTextColor(onColor(c))
             wheel.invalidate()
+            valueTrack.setGradient(Color.BLACK, Color.HSVToColor(floatArrayOf(wheel.hsv[0], wheel.hsv[1], 1f)))
             syncing = true
             value.progress = (wheel.hsv[2] * 100).roundToInt()
             valueLabel.text = "Helligkeit · ${value.progress} %"
             if (!fromHex) hex.setText("#%06X".format(c and 0xFFFFFF))
             syncing = false
+            fillHarmony()
             if (c != applied) {
                 applied = c
                 onPick(c)
@@ -5121,7 +5567,42 @@ class MainActivity : Activity() {
             val m = (3 * dp).toInt()
             setMargins(m, m, m, m)
         }
-        fun fillPalette() {
+        fun plusSwatch(desc: String, onClick: () -> Unit) = ImageView(this).apply {
+            setImageResource(R.drawable.ic_plus)
+            imageTintList = ColorStateList.valueOf(MUTED)
+            scaleType = ImageView.ScaleType.CENTER
+            scaleX = 0.7f
+            scaleY = 0.7f
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setStroke(dp.toInt().coerceAtLeast(1), MUTED, 3 * dp, 3 * dp)
+            }
+            contentDescription = desc
+            setOnClickListener { onClick() }
+        }
+        fillHarmony = {
+            harmonyRow.removeAllViews()
+            val cur = color()
+            val hs = Palettes.harmony(cur, harmonyKind)
+            for (hc in hs) harmonyRow.addView(View(this).apply {
+                setSwatch(this, hc, hc == cur)
+                springy()
+                contentDescription = "Harmonie #%06X".format(hc and 0xFFFFFF)
+                setOnClickListener { set(hc) }
+            }, LinearLayout.LayoutParams((28 * dp).toInt(), (28 * dp).toInt()).apply { marginEnd = (8 * dp).toInt() })
+            harmonyRow.addView(Space(this), LinearLayout.LayoutParams(0, 0, 1f))
+            harmonyRow.addView(plusSwatch("Harmonie in Palette übernehmen") {
+                var added = 0
+                for (hc in hs) if (hc !in palette) { palette += hc; added++ }
+                if (added > 0) {
+                    storePalette()
+                    fillPalette()
+                    note("$added Harmonie-Farben übernommen")
+                }
+            }, LinearLayout.LayoutParams((26 * dp).toInt(), (26 * dp).toInt()))
+        }
+        fillPalette = {
+            paletteBtn.text = palettes[activePalette].name
             paletteGrid.removeAllViews()
             for (c in palette) paletteGrid.addView(View(this).apply {
                 setSwatch(this, c, false)
@@ -5135,27 +5616,86 @@ class MainActivity : Activity() {
                     true
                 }
             }, cell())
-            paletteGrid.addView(ImageView(this).apply {
-                setImageResource(R.drawable.ic_plus)
-                imageTintList = ColorStateList.valueOf(MUTED)
-                scaleType = ImageView.ScaleType.CENTER
-                scaleX = 0.7f
-                scaleY = 0.7f
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setStroke(dp.toInt().coerceAtLeast(1), MUTED, 3 * dp, 3 * dp)
-                }
-                contentDescription = "Aktuelle Farbe zur Palette hinzufügen"
-                setOnClickListener {
-                    val c = color()
-                    if (c !in palette) {
-                        palette += c
-                        storePalette()
-                        fillPalette()
-                    }
+            paletteGrid.addView(plusSwatch("Aktuelle Farbe zur Palette hinzufügen") {
+                val c = color()
+                if (c !in palette) {
+                    palette += c
+                    storePalette()
+                    fillPalette()
                 }
             }, cell())
         }
+        paletteBtn.setOnClickListener { v ->
+            gridMenu(v, listOf(
+                "Paletten" to palettes.mapIndexed { idx, p ->
+                    Tile(p.name, picture = palettePreview(p.colors), selected = idx == activePalette) {
+                        activePalette = idx
+                        storePalette()
+                        fillPalette()
+                    }
+                },
+                "Verwalten" to listOfNotNull(
+                    Tile("Neue Palette", R.drawable.ic_plus) {
+                        promptCard("Neue Palette", hint = "Name") { entered ->
+                            palettes += NamedPalette(entered, mutableListOf(color()))
+                            activePalette = palettes.lastIndex
+                            storePalette()
+                            fillPalette()
+                        }
+                    },
+                    Tile("Aus Bild", R.drawable.ic_image) {
+                        val b = paintView.preview(64)
+                        extractPaletteFrom(b, nameOf(currentId)?.take(24) ?: "Bild") { fillPalette() }
+                        b.recycle()
+                    },
+                    refBitmap?.takeIf { refView.visibility == View.VISIBLE }?.let { rb ->
+                        Tile("Aus Referenz", R.drawable.ic_guides) {
+                            extractPaletteFrom(rb, "Referenz") { fillPalette() }
+                        }
+                    },
+                    Tile("Umbenennen", R.drawable.ic_pencil) {
+                        promptCard("Palette umbenennen", initial = palettes[activePalette].name) { entered ->
+                            palettes[activePalette].name = entered
+                            storePalette()
+                            fillPalette()
+                        }
+                    },
+                    Tile("Löschen", R.drawable.ic_trash, danger = true) {
+                        val delName = palettes[activePalette].name
+                        confirmCard("Palette löschen", "Palette „$delName“ endgültig löschen?", "Löschen") {
+                            palettes.removeAt(activePalette)
+                            activePalette = activePalette.coerceAtMost(palettes.lastIndex)
+                            storePalette()
+                            fillPalette()
+                        }
+                    }.takeIf { palettes.size > 1 },
+                ),
+            ))
+        }
+        val harmonyChips = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val chipViews = ArrayList<TextView>(HarmonyKind.entries.size)
+        fun syncHarmonyChips() {
+            chipViews.forEachIndexed { idx, tv ->
+                val sel = HarmonyKind.entries[idx] == harmonyKind
+                tv.background = if (sel) rounded(ACCENT, 8f) else rounded(RAISED, 8f, BORDER)
+                tv.setTextColor(if (sel) ON_ACCENT else TEXT)
+            }
+        }
+        HarmonyKind.entries.forEach { hk ->
+            val tv = uiText(hk.shortLabel, 11f, TEXT, medium = true).apply {
+                setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                springy(0.95f)
+                setOnClickListener {
+                    harmonyKind = hk
+                    prefs.edit().putString("harmonyKind", hk.name).apply()
+                    syncHarmonyChips()
+                    fillHarmony()
+                }
+            }
+            chipViews += tv
+            harmonyChips.addView(tv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = (5 * dp).toInt() })
+        }
+        syncHarmonyChips()
         fillPalette()
         show()
         fun gapAbove(px: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = px }
@@ -5173,22 +5713,35 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_HORIZONTAL
                 topMargin = (14 * dp).toInt()
             })
-            addView(valueLabel, gapAbove((14 * dp).toInt()))
-            addView(value, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(valueLabel, gapAbove((12 * dp).toInt()))
+            addView(value, LinearLayout.LayoutParams(MATCH_PARENT, (40 * dp).toInt()))
             // Old color left, new right; tap the old one to go back to it.
             addView(LinearLayout(this@MainActivity).apply {
                 background = rounded(Color.TRANSPARENT, 8f)
                 clipToOutline = true
                 addView(old, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
                 addView(new, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
-            }, LinearLayout.LayoutParams(MATCH_PARENT, (32 * dp).toInt()).apply { topMargin = (12 * dp).toInt() })
-            addView(uiText("Palette (lange drücken entfernt)", 12f, MUTED), gapAbove((14 * dp).toInt()))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, (30 * dp).toInt()).apply { topMargin = (10 * dp).toInt() })
+            addView(uiText("Farbharmonie", 12f, MUTED), gapAbove((12 * dp).toInt()))
+            addView(HorizontalScrollView(this@MainActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(harmonyChips)
+            }, gapAbove((5 * dp).toInt()))
+            addView(harmonyRow, gapAbove((6 * dp).toInt()))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(paletteBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+                addView(uiText("lange drücken entfernt", 11f, MUTED).apply {
+                    gravity = Gravity.END
+                    setPadding((8 * dp).toInt(), 0, 0, 0)
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            }, gapAbove((12 * dp).toInt()))
             addView(paletteGrid, gapAbove((6 * dp).toInt()))
         }
         popover(anchor, ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             addView(box)
-        }, 296, beside)
+        }, 312, beside)
     }
 
     // Slow file work runs off the UI thread; the result shows as a toast.

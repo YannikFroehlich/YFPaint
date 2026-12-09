@@ -211,8 +211,10 @@ class PaintView(context: Context) : View(context) {
         // Layer mask: the layer shows where the mask's alpha is. The mask is a Layer of its own (not in the layer
         // list), so painting on it, undo and checkpoints work exactly like on a normal layer.
         var mask: Layer? = null
-        // Adjustment layer: has no pixels of its own, applies a color filter to everything below it.
+        // Adjustment layer: has no pixels of its own, applies a filter or color adjustment to everything below it.
         var adjust: Adjust? = null
+        // Non-destructive layer effects (drop shadow, outline, outer glow). Ignored on adjustment layers.
+        var effects: LayerEffects? = null
         // The group this layer is in. Which layers are in which group is part of the layer list's state:
         // Structure ops record it, so only restructure() changes it for layers in the list.
         var group: Group? = null
@@ -232,6 +234,7 @@ class PaintView(context: Context) : View(context) {
             lockAlpha = from.lockAlpha
             clip = from.clip
             adjust = from.adjust
+            effects = from.effects
             group = from.group
         }
     }
@@ -1800,17 +1803,22 @@ class PaintView(context: Context) : View(context) {
     }
 
     // Mask and adjustment changes replace the layer with a new one (a Structure op), so undo puts the old one back.
-    // An adjustment layer has no pixels, so the new one shares the (empty) bitmap.
+    // An adjustment layer has no pixels, so the new one shares the (empty) bitmap and keeps its mask.
     fun setAdjust(l: Layer, params: FloatArray) {
         val a = l.adjust ?: return
         val i = layers.indexOf(l).takeIf { it >= 0 } ?: return
-        val n = Layer(l.name, l.bitmap).copyProps(l).apply { adjust = Adjust(a.kind, params.copyOf()) }
+        val n = Layer(l.name, l.bitmap).copyProps(l).apply {
+            adjust = Adjust(a.kind, params.copyOf())
+            mask = l.mask
+        }
         restructure(layers.toMutableList().apply { set(i, n) }, active)
     }
 
     // The active layer as a new layer with its current pixels as base (and the given mask), so the old one can
-    // come back on undo untouched. A layer that is painted on must never share its bitmap with another.
+    // come back on undo untouched. A layer that is painted on must never share its bitmap with another; an
+    // adjustment layer has no pixels of its own, so it reuses its empty bitmap.
     private fun withMask(l: Layer, mask: Layer?): Layer {
+        if (l.adjust != null) return Layer(l.name, l.bitmap).copyProps(l).also { it.mask = mask }
         val px = l.bitmap.copy(Bitmap.Config.ARGB_8888, true)
         return Layer(l.name, px, filled = true).copyProps(l).also {
             it.mask = mask
@@ -1855,11 +1863,11 @@ class PaintView(context: Context) : View(context) {
         restructure(layers.toMutableList().apply { set(i, n) }, i)
     }
 
-    // New mask for the active layer: everything shown, or only the selection. Then the mask is edited.
+    // New mask for the active layer (normal or adjustment): everything shown, or only the selection. Then the mask is edited.
     fun addMask(fromSelection: Boolean) {
         commitSelection()
         val l = layers[active]
-        if (l.adjust != null || l.mask != null) return
+        if (l.mask != null) return
         val b = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
         val sel = selMask
         if (fromSelection && sel != null) Canvas(b).drawBitmap(sel, 0f, 0f, Paint()) else b.eraseColor(Color.BLACK)
@@ -1882,6 +1890,7 @@ class PaintView(context: Context) : View(context) {
     fun applyMask() {
         commitSelection()
         val l = layers[active]
+        if (l.adjust != null) return
         val m = l.mask ?: return
         val b = l.bitmap.copy(Bitmap.Config.ARGB_8888, true)
         Canvas(b).drawBitmap(m.bitmap, 0f, 0f, maskPaint)
@@ -1895,19 +1904,22 @@ class PaintView(context: Context) : View(context) {
         commitSelection()
         val r = selMask?.let { Masks.bounds(it) } ?: return false
         val m = Matrix().apply { setTranslate(-r.left.toFloat(), -r.top.toFloat()) }
-        remap(r.width(), r.height(), m) { Bitmap.createBitmap(it, r.left, r.top, r.width(), r.height()) }
+        remap(r.width(), r.height(), m, 1f) { Bitmap.createBitmap(it, r.left, r.top, r.width(), r.height()) }
         return true
     }
 
     fun resizeCanvas(w: Int, h: Int) =
-        remap(w, h, Matrix().apply { setScale(w.toFloat() / docW, h.toFloat() / docH) }) { Bitmap.createScaledBitmap(it, w, h, true) }
+        remap(w, h, Matrix().apply { setScale(w.toFloat() / docW, h.toFloat() / docH) }, sqrt((w.toFloat() / docW) * (h.toFloat() / docH))) {
+            Bitmap.createScaledBitmap(it, w, h, true)
+        }
 
     // m: how document points move (guide and ruler go along).
-    private fun remap(w: Int, h: Int, m: Matrix, f: (Bitmap) -> Bitmap) {
+    private fun remap(w: Int, h: Int, m: Matrix, effectScale: Float, f: (Bitmap) -> Bitmap) {
         commitSelection()
         val out = layers.map { l ->
             val px = f(l.bitmap).copy(Bitmap.Config.ARGB_8888, true)
             Layer(l.name, px, filled = true).copyProps(l).also { n ->
+                n.effects = l.effects?.let { if (effectScale == 1f) it else it.scale(effectScale) }
                 n.text = textOf(l)?.let { it.copy(matrix = Matrix(it.matrix).apply { postConcat(m) }) }
                 l.mask?.let { m ->
                     val mp = f(m.bitmap).copy(Bitmap.Config.ARGB_8888, true)
@@ -2104,15 +2116,53 @@ class PaintView(context: Context) : View(context) {
         if (lower.adjust != null) return // nothing to merge into
         if (lower.group !== upper.group) return // only within one group (or outside groups)
         val ua = upper.adjust
-        // An adjustment merged down is applied to the pixels below.
-        val merged = if (ua != null && upper.visible) Filters.apply(lower.bitmap, ua.kind, ua.params) else lower.bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        // An adjustment merged down is applied to the pixels below, respecting its opacity, blend mode, mask and clip.
+        val merged = if (ua != null && upper.visible) {
+            val filtered = Filters.apply(lower.bitmap, ua.kind, ua.params)
+            if (upper.opacity == 1f && upper.blend == BlendMode.SRC_OVER && upper.mask == null && !upper.clip) {
+                filtered
+            } else {
+                lower.bitmap.copy(Bitmap.Config.ARGB_8888, true).also { dst ->
+                    Canvas(dst).apply {
+                        val p = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                            alpha = (upper.opacity * 255).toInt()
+                            blendMode = upper.blend
+                        }
+                        saveLayer(null, p)
+                        drawBitmap(filtered, 0f, 0f, null)
+                        upper.mask?.let { drawBitmap(it.bitmap, 0f, 0f, maskPaint) }
+                        if (upper.clip && !lower.clip) drawBitmap(lower.bitmap, 0f, 0f, maskPaint)
+                        restore()
+                    }
+                    filtered.recycle()
+                }
+            }
+        } else {
+            lower.bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        }
         if (ua == null && upper.visible) Canvas(merged).apply {
             val p = Paint(Paint.FILTER_BITMAP_FLAG).apply {
                 alpha = (upper.opacity * 255).toInt()
                 blendMode = upper.blend
             }
             val um = upper.mask
-            if (upper.clip || um != null) {
+            val ufx = upper.effects?.takeIf { it.active }
+            if (ufx != null) {
+                val src = if (um != null) upper.bitmap.copy(Bitmap.Config.ARGB_8888, true).also {
+                    Canvas(it).drawBitmap(um.bitmap, 0f, 0f, maskPaint)
+                } else upper.bitmap
+                val baked = Effects.renderCpu(src, ufx)
+                if (src !== upper.bitmap) src.recycle()
+                if (upper.clip && !lower.clip) {
+                    saveLayer(null, p)
+                    drawBitmap(baked, 0f, 0f, null)
+                    drawBitmap(lower.bitmap, 0f, 0f, maskPaint)
+                    restore()
+                } else {
+                    drawBitmap(baked, 0f, 0f, p)
+                }
+                baked.recycle()
+            } else if (upper.clip || um != null) {
                 saveLayer(null, p)
                 drawBitmap(upper.bitmap, 0f, 0f, null)
                 um?.let { drawBitmap(it.bitmap, 0f, 0f, maskPaint) }
@@ -2441,6 +2491,7 @@ class PaintView(context: Context) : View(context) {
         savedPngs.clear()
         checkpoints.clear()
         clearStackCaches()
+        clearEffectCaches()
         gpu.clear()
         gpuStale.clear()
         history.clear()
@@ -2505,13 +2556,12 @@ class PaintView(context: Context) : View(context) {
                 visible++
                 val b = l.bitmap
                 val m = l.mask?.bitmap
-                if (l.adjust == null) {
-                    if (gpu[b]?.first != b.generationId) ready = false
-                    if (m != null && gpu[m]?.first != m.generationId) ready = false
-                }
+                if (l.adjust == null && gpu[b]?.first != b.generationId) ready = false
+                if (m != null && gpu[m]?.first != m.generationId) ready = false
                 k.add(l); k.add(b.generationId); k.add(l.opacity); k.add(l.blend); k.add(l.clip)
                 k.add(m?.generationId ?: -1)
                 k.add(l.adjust?.kind); k.add(l.adjust?.params?.contentHashCode() ?: 0)
+                k.add(l.effects)
                 k.add(g); if (g != null) { k.add(g.opacity); k.add(g.blend) }
             }
             if (visible < 2 || !ready) {
@@ -2521,8 +2571,8 @@ class PaintView(context: Context) : View(context) {
             // Keep the slice's GPU copies alive across frames while the cache serves them.
             for (l in slice) {
                 val g = l.group
-                if ((g != null && !g.visible) || !l.visible || l.adjust != null) continue
-                gpuUsed += l.bitmap
+                if ((g != null && !g.visible) || !l.visible) continue
+                if (l.adjust == null) gpuUsed += l.bitmap
                 l.mask?.bitmap?.let { gpuUsed += it }
             }
             if (k != key || !node.hasDisplayList()) {
@@ -2541,8 +2591,147 @@ class PaintView(context: Context) : View(context) {
         }
     }
 
+    // Per-layer GPU cache for non-destructive layer effects (drop shadow, outline, outer glow).
+    // Flattens the layer + mask + effects into one GPU compositing RenderNode keyed by generationId and effects,
+    // so pan/zoom, UI animations, and strokes on other layers draw 1 GPU texture instead of re-running shaders.
+    private inner class EffectCache {
+        private val node = RenderNode("layerFx")
+        private var key: List<Any?>? = null
+
+        fun clear() {
+            if (key != null) {
+                key = null
+                node.discardDisplayList()
+                node.setUseCompositingLayer(false, null)
+            }
+        }
+
+        fun draw(canvas: Canvas, l: Layer, fx: LayerEffects): Boolean {
+            if (docW > canvas.maximumBitmapWidth || docH > canvas.maximumBitmapHeight) {
+                clear()
+                return false
+            }
+            val b = l.bitmap
+            val m = l.mask?.bitmap
+            if (gpu[b]?.first != b.generationId || (m != null && gpu[m]?.first != m.generationId)) {
+                clear()
+                return false
+            }
+            gpuUsed += b
+            if (m != null) gpuUsed += m
+            val k = listOf<Any?>(docW, docH, b.generationId, m?.generationId ?: -1, fx)
+            if (k != key || !node.hasDisplayList()) {
+                key = k
+                node.setPosition(0, 0, docW, docH)
+                node.setUseCompositingLayer(true, null)
+                val c = node.beginRecording(docW, docH)
+                try {
+                    val srcNode = RenderNode("fxSrc").apply {
+                        setPosition(0, 0, docW, docH)
+                        setUseCompositingLayer(true, null)
+                    }
+                    val sc = srcNode.beginRecording(docW, docH)
+                    try {
+                        drawPixels(sc, b, bitmapPaint)
+                        if (m != null) drawPixels(sc, m, maskPaint)
+                    } finally {
+                        srcNode.endRecording()
+                    }
+                    recordGpuEffects(c, srcNode, fx)
+                } finally {
+                    node.endRecording()
+                }
+            }
+            canvas.drawRenderNode(node)
+            return true
+        }
+    }
+
+    private class CpuEffectCache(val key: List<Any?>, val bitmap: Bitmap)
+    private val effectCaches = java.util.WeakHashMap<Layer, EffectCache>()
+    private val cpuEffectCaches = java.util.WeakHashMap<Layer, CpuEffectCache>()
+    private val gpuStrokeEffects = java.util.WeakHashMap<LayerStroke, Pair<Long, RenderEffect>>()
+    private val gpuTintBlurEffects = java.util.WeakHashMap<Any, RenderEffect>()
+
+    private fun clearEffectCaches() {
+        effectCaches.values.forEach { it.clear() }
+        effectCaches.clear()
+        cpuEffectCaches.clear()
+        gpuStrokeEffects.clear()
+        gpuTintBlurEffects.clear()
+    }
+
+    private fun cachedStrokeEffect(st: LayerStroke): RenderEffect? {
+        val dim = (docW.toLong() shl 32) or (docH.toLong() and 0xFFFFFFFFL)
+        gpuStrokeEffects[st]?.takeIf { it.first == dim }?.let { return it.second }
+        val fx = Effects.strokeEffect(st, docW, docH) ?: return null
+        gpuStrokeEffects[st] = dim to fx
+        return fx
+    }
+
+    private fun cachedTintBlurEffect(keyObj: Any, color: Int, blur: Float): RenderEffect? {
+        gpuTintBlurEffects[keyObj]?.let { return it }
+        val fx = Effects.tintBlurEffect(color, blur) ?: return null
+        gpuTintBlurEffects[keyObj] = fx
+        return fx
+    }
+
+    // Draws drop shadow, outer glow, outline, and finally `srcNode` onto hardware canvas `c`.
+    private fun recordGpuEffects(c: Canvas, srcNode: RenderNode, fx: LayerEffects) {
+        if (fx.shadow.enabled && fx.shadow.opacity > 0f) {
+            cachedTintBlurEffect(fx.shadow, fx.shadow.color, fx.shadow.blur)?.let { eff ->
+                val n = RenderNode("shadow").apply {
+                    setPosition(0, 0, docW, docH)
+                    setRenderEffect(eff)
+                    alpha = fx.shadow.opacity.coerceIn(0f, 1f)
+                }
+                val nc = n.beginRecording(docW, docH)
+                try {
+                    nc.translate(fx.shadow.offsetX, fx.shadow.offsetY)
+                    nc.drawRenderNode(srcNode)
+                } finally {
+                    n.endRecording()
+                }
+                c.drawRenderNode(n)
+            }
+        }
+        if (fx.glow.enabled && fx.glow.opacity > 0f) {
+            cachedTintBlurEffect(fx.glow, fx.glow.color, fx.glow.blur)?.let { eff ->
+                val n = RenderNode("glow").apply {
+                    setPosition(0, 0, docW, docH)
+                    setRenderEffect(eff)
+                    alpha = fx.glow.opacity.coerceIn(0f, 1f)
+                }
+                val nc = n.beginRecording(docW, docH)
+                try {
+                    nc.drawRenderNode(srcNode)
+                } finally {
+                    n.endRecording()
+                }
+                c.drawRenderNode(n)
+            }
+        }
+        if (fx.stroke.enabled && fx.stroke.opacity > 0f) {
+            cachedStrokeEffect(fx.stroke)?.let { eff ->
+                val n = RenderNode("stroke").apply {
+                    setPosition(0, 0, docW, docH)
+                    setRenderEffect(eff)
+                }
+                val nc = n.beginRecording(docW, docH)
+                try {
+                    nc.drawRenderNode(srcNode)
+                } finally {
+                    n.endRecording()
+                }
+                c.drawRenderNode(n)
+            }
+        }
+        c.drawRenderNode(srcNode)
+    }
+
     // Whether `slice` (top-level layers above the active range) can be flattened into one SRC_OVER texture without
     // changing how blend modes or adjustment layers interact with the layers below.
+    // `slice` always starts on an unclipped boundary, so clipped layers/adjustments inside it only affect their own base.
     private fun canCacheAbove(slice: List<Layer>): Boolean {
         var i = 0
         while (i < slice.size) {
@@ -2553,7 +2742,7 @@ class PaintView(context: Context) : View(context) {
                 while (i < slice.size && slice[i].group === lg) i++
                 continue
             }
-            if (l.visible && (l.adjust != null || l.blend != BlendMode.SRC_OVER)) return false
+            if (l.visible && !l.clip && (l.adjust != null || l.blend != BlendMode.SRC_OVER)) return false
             i++
         }
         return true
@@ -2594,11 +2783,11 @@ class PaintView(context: Context) : View(context) {
             while (midStart > 0 && layers[midStart].clip) midStart--
             while (midEnd < layers.size && layers[midEnd].clip && layers[midEnd].group == null) midEnd++
         }
-        // A visible top-level adjustment layer at or above midStart wraps everything below it: cache the whole picture
-        // while idle, or draw uncached while painting live.
+        // A visible unclipped top-level adjustment layer at or above midStart wraps everything below it: cache the
+        // whole picture while idle, or draw uncached while painting live. Clipped adjustments stay inside their group.
         for (i in midStart until layers.size) {
             val l = layers[i]
-            if (l.group == null && l.adjust != null && l.visible) {
+            if (l.group == null && l.adjust != null && l.visible && !l.clip) {
                 belowCache.clear()
                 aboveCache.clear()
                 if (liveLayer != null || !fullCache.draw(canvas, layers, withPaper = true)) composite(canvas, live = true)
@@ -2622,26 +2811,165 @@ class PaintView(context: Context) : View(context) {
         }
     }
 
-    // Paper, then every visible layer with its opacity, blend mode, clipping and mask.
+    // Paper, then every visible layer with its opacity, blend mode, clipping, mask and effects.
     // live = also the stroke or gradient in progress and floating pixels.
-    // Adjustment layers: one offscreen layer per adjustment is opened up front (the topmost outermost), and each
-    // is closed where its adjustment layer sits, so its color filter applies to the paper and everything below.
+    // Adjustment layers: unclipped ones open up front (topmost outermost) and close where they sit, applying to paper
+    // and everything below; clipped ones wrap only their clipping group.
     // Groups: each is drawn into an offscreen layer with the group's opacity and blend mode, so blend modes,
     // clipping and adjustments inside a group only reach the group's own layers.
     private fun composite(canvas: Canvas, live: Boolean, withPaper: Boolean = true) = drawLayers(canvas, layers, live, null, withPaper)
+
+    // True when list[idx] is a clipped adjustment that actually has an unclipped pixel base below it in the same level.
+    private fun isClippedAdjustAt(list: List<Layer>, idx: Int, g: Group?): Boolean {
+        val l = list[idx]
+        if (l.adjust == null || !l.clip) return false
+        var j = idx - 1
+        while (j >= 0 && list[j].group === g) {
+            if (!list[j].clip) return list[j].adjust == null
+            j--
+        }
+        return false
+    }
+
+    // Draws a single pixel layer (with optional floating selection, live stroke, mask, clipTo, and layer effects).
+    private fun drawSingleLayer(
+        canvas: Canvas, l: Layer, clipTo: Layer?, cur: Op?, live: Boolean, blendOverride: BlendMode? = null,
+    ) {
+        val m = l.mask
+        val fx = l.effects?.takeIf { it.active }
+        val liveOp = cur?.takeIf { live && (it.layer === l || (m != null && it.layer === m)) }
+        val fl = floating?.takeIf { live && it.of(l) != null }
+        val blend = blendOverride ?: l.blend
+        layerPaint.alpha = (l.opacity * 255).toInt()
+        layerPaint.blendMode = blend
+        if (fx != null) {
+            drawLayerWithEffects(canvas, l, fx, liveOp, fl, clipTo, blend)
+            return
+        }
+        if (liveOp == null && fl == null && clipTo == null && m == null) {
+            drawPixels(canvas, l.bitmap, layerPaint)
+            return
+        }
+        // Offscreen layer: the eraser cuts only into this layer, and opacity/blend apply to the result.
+        canvas.saveLayer(docRect, layerPaint)
+        drawLayerContent(canvas, l, m, liveOp, fl)
+        clipTo?.let {
+            drawPixels(canvas, it.bitmap, maskPaint)
+            it.mask?.let { cm -> drawPixels(canvas, cm.bitmap, maskPaint) }
+        }
+        canvas.restore()
+    }
+
+    // Draws a layer's pixels + floating selection + live stroke + mask (without opacity/blend/clipping).
+    private fun drawLayerContent(canvas: Canvas, l: Layer, m: Layer?, liveOp: Op?, fl: Floating?) {
+        drawPixels(canvas, l.bitmap, bitmapPaint)
+        if (fl != null) {
+            if (fl.mask != null) {
+                canvas.drawBitmap(fl.mask, 0f, 0f, dstOutPaint)
+            } else {
+                canvas.save()
+                canvas.clipRect(fl.place.r)
+                canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                canvas.restore()
+            }
+            fl.place.draw(canvas, fl.of(l)!!, bitmapPaint)
+        }
+        if (liveOp != null && liveOp.layer === l) render(canvas, liveOp, ink)
+        if (m != null) {
+            if (liveOp != null && liveOp.layer === m) {
+                canvas.saveLayer(docRect, maskPaint)
+                drawPixels(canvas, m.bitmap, bitmapPaint)
+                render(canvas, liveOp, ink)
+                canvas.restore()
+            } else {
+                drawPixels(canvas, m.bitmap, maskPaint)
+            }
+        }
+    }
+
+    // Draws a layer with non-destructive effects: cached GPU RenderNode on screen, or CPU renderer for export/previews/API < 31/33.
+    private fun drawLayerWithEffects(
+        canvas: Canvas, l: Layer, fx: LayerEffects, liveOp: Op?, fl: Floating?, clipTo: Layer?, blend: BlendMode,
+    ) {
+        val m = l.mask
+        val needLayer = l.opacity < 1f || blend != BlendMode.SRC_OVER || clipTo != null
+        if (canvas.isHardwareAccelerated && hwFrame && Effects.canUseGpu(fx)) {
+            if (needLayer) canvas.saveLayer(docRect, layerPaint)
+            val cache = effectCaches.getOrPut(l) { EffectCache() }
+            if (liveOp != null || fl != null || !cache.draw(canvas, l, fx)) {
+                val srcNode = RenderNode("fxSrcLive").apply {
+                    setPosition(0, 0, docW, docH)
+                    setUseCompositingLayer(true, null)
+                }
+                val sc = srcNode.beginRecording(docW, docH)
+                try {
+                    drawLayerContent(sc, l, m, liveOp, fl)
+                } finally {
+                    srcNode.endRecording()
+                }
+                recordGpuEffects(canvas, srcNode, fx)
+            }
+            clipTo?.let {
+                drawPixels(canvas, it.bitmap, maskPaint)
+                it.mask?.let { cm -> drawPixels(canvas, cm.bitmap, maskPaint) }
+            }
+            if (needLayer) canvas.restore()
+            return
+        }
+        // Software / older API path: render at preview scale when smallFrame, cache static frames in cpuEffectCaches.
+        val k = if (smallFrame) minOf(1f, SMALL_SIDE.toFloat() / maxOf(docW, docH)) else 1f
+        val staticKey = if (liveOp == null && fl == null) {
+            listOf<Any?>(k, docW, docH, l.bitmap.generationId, m?.bitmap?.generationId ?: -1, fx)
+        } else null
+        val kept = if (staticKey != null) cpuEffectCaches[l]?.takeIf { it.key == staticKey }?.bitmap else null
+        val rendered = kept ?: run {
+            val bw = maxOf(1, (docW * k).roundToInt())
+            val bh = maxOf(1, (docH * k).roundToInt())
+            val src = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+            val wasHw = hwFrame
+            hwFrame = false
+            try {
+                Canvas(src).apply {
+                    scale(bw.toFloat() / docW, bh.toFloat() / docH)
+                    drawLayerContent(this, l, m, liveOp, fl)
+                }
+            } finally {
+                hwFrame = wasHw
+            }
+            val out = Effects.renderCpu(src, fx, k)
+            src.recycle()
+            if (staticKey != null) cpuEffectCaches[l] = CpuEffectCache(staticKey, out)
+            out
+        }
+        if (needLayer) {
+            canvas.saveLayer(docRect, layerPaint)
+            canvas.drawBitmap(if (staticKey != null && hwFrame) shown(rendered) else rendered, null, docRect, bitmapPaint)
+            clipTo?.let {
+                drawPixels(canvas, it.bitmap, maskPaint)
+                it.mask?.let { cm -> drawPixels(canvas, cm.bitmap, maskPaint) }
+            }
+            canvas.restore()
+        } else {
+            canvas.drawBitmap(if (staticKey != null && hwFrame) shown(rendered) else rendered, null, docRect, layerPaint)
+        }
+        if (staticKey == null) rendered.recycle()
+    }
 
     // The layers of one level: the whole list (g = null, on the paper) or the layers of group g.
     private fun drawLayers(target: Canvas, list: List<Layer>, live: Boolean, g: Group?, withPaper: Boolean = true) {
         // Where drawing goes now: an open adjustment may draw what lies below it somewhere else first.
         var canvas = target
+        val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: shapeStroke?.takeIf { shapeDrag == -1 } ?: preview
         val closes = ArrayList<() -> Canvas>()
-        for (a in list.filter { it.group === g && it.adjust != null && it.visible }.asReversed()) {
-            val (inner, close) = openAdjust(canvas, a, list, g, live, withPaper)
-            closes += close
-            canvas = inner
+        for (i in list.indices.reversed()) {
+            val a = list[i]
+            if (a.group === g && a.adjust != null && a.visible && !isClippedAdjustAt(list, i, g)) {
+                val (inner, close) = openAdjust(canvas, a, list, g, live, withPaper, clipBase = null, cur = cur)
+                closes += close
+                canvas = inner
+            }
         }
         if (g == null && withPaper) canvas.drawColor(paper)
-        val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: shapeStroke?.takeIf { shapeDrag == -1 } ?: preview
         var base: Layer? = null // bottom layer of the current clipping group
         var skip = 0
         for ((i, l) in list.withIndex()) {
@@ -2662,87 +2990,177 @@ class PaintView(context: Context) : View(context) {
                 if (l.visible) canvas = closes.removeAt(closes.lastIndex)()
                 continue
             }
-            if (!l.clip) base = l
+            if (!l.clip) {
+                // Check if this unclipped base has any visible clipped adjustment layer above it.
+                var clipEnd = i + 1
+                var hasClippedAdjust = false
+                while (clipEnd < list.size && list[clipEnd].group === g && list[clipEnd].clip) {
+                    if (list[clipEnd].adjust != null && list[clipEnd].visible) hasClippedAdjust = true
+                    clipEnd++
+                }
+                if (hasClippedAdjust) {
+                    if (l.visible) {
+                        // Composite the whole clipping group into its own offscreen layer so clipped adjustments
+                        // affect only this base and its clipped layers, not the paper or layers below.
+                        canvas.saveLayer(docRect, Paint().apply { blendMode = l.blend })
+                        val groupSlice = list.subList(i, clipEnd)
+                        var gc = canvas
+                        val clipCloses = ArrayList<() -> Canvas>()
+                        for (k in groupSlice.indices.reversed()) {
+                            val ca = groupSlice[k]
+                            if (ca.adjust != null && ca.visible) {
+                                val (inner, close) = openAdjust(gc, ca, groupSlice, g, live, withPaper = false, clipBase = l, cur = cur)
+                                clipCloses += close
+                                gc = inner
+                            }
+                        }
+                        drawSingleLayer(gc, l, clipTo = null, cur = cur, live = live, blendOverride = BlendMode.SRC_OVER)
+                        for (k in 1 until groupSlice.size) {
+                            val cl = groupSlice[k]
+                            if (cl.adjust != null) {
+                                if (cl.visible) gc = clipCloses.removeAt(clipCloses.lastIndex)()
+                            } else if (cl.visible) {
+                                drawSingleLayer(gc, cl, clipTo = l, cur = cur, live = live)
+                            }
+                        }
+                        canvas.restore()
+                    }
+                    base = l
+                    skip = clipEnd
+                    continue
+                }
+                base = l
+            }
             val clipTo = base.takeIf { l.clip && it != null }
             if (!l.visible || clipTo?.visible == false) continue
-            val m = l.mask
-            val liveOp = cur?.takeIf { live && (it.layer === l || (m != null && it.layer === m)) }
-            val fl = floating?.takeIf { live && it.of(l) != null }
-            layerPaint.alpha = (l.opacity * 255).toInt()
-            layerPaint.blendMode = l.blend
-            if (liveOp == null && fl == null && clipTo == null && m == null) {
-                drawPixels(canvas, l.bitmap, layerPaint)
-                continue
+            drawSingleLayer(canvas, l, clipTo = clipTo, cur = cur, live = live)
+        }
+    }
+
+    // Applies an adjustment layer's mask (including live mask stroke) and optional clipping base inside an open saveLayer.
+    private fun applyAdjustMasks(canvas: Canvas, a: Layer, clipBase: Layer?, liveMaskOp: Op?) {
+        val m = a.mask
+        if (m != null) {
+            if (liveMaskOp != null) {
+                canvas.saveLayer(docRect, maskPaint)
+                drawPixels(canvas, m.bitmap, bitmapPaint)
+                render(canvas, liveMaskOp, ink)
+                canvas.restore()
+            } else {
+                drawPixels(canvas, m.bitmap, maskPaint)
             }
-            // Offscreen layer: the eraser cuts only into this layer, and opacity/blend apply to the result.
-            canvas.saveLayer(docRect, layerPaint)
-            drawPixels(canvas, l.bitmap, bitmapPaint)
-            if (fl != null) {
-                // Hole where the pixels were lifted, then the pixels where they float now.
-                if (fl.mask != null) {
-                    canvas.drawBitmap(fl.mask, 0f, 0f, dstOutPaint)
-                } else {
-                    canvas.save()
-                    canvas.clipRect(fl.place.r)
-                    canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-                    canvas.restore()
-                }
-                fl.place.draw(canvas, fl.of(l)!!, bitmapPaint)
-            }
-            if (liveOp != null && liveOp.layer === l) render(canvas, liveOp, ink)
-            if (m != null) {
-                if (liveOp != null && liveOp.layer === m) {
-                    // Painting on the mask: the mask with the stroke in progress, applied as one.
-                    canvas.saveLayer(docRect, maskPaint)
-                    drawPixels(canvas, m.bitmap, bitmapPaint)
-                    render(canvas, liveOp, ink)
-                    canvas.restore()
-                } else {
-                    drawPixels(canvas, m.bitmap, maskPaint)
-                }
-            }
-            clipTo?.let {
-                drawPixels(canvas, it.bitmap, maskPaint)
-                it.mask?.let { cm -> drawPixels(canvas, cm.bitmap, maskPaint) }
-            }
-            canvas.restore()
+        }
+        clipBase?.let {
+            drawPixels(canvas, it.bitmap, maskPaint)
+            it.mask?.let { cm -> drawPixels(canvas, cm.bitmap, maskPaint) }
         }
     }
 
     // An adjustment layer's effect on what lies below it: opened before that is drawn, closed (the returned function,
-    // which gives back the parent canvas) where the adjustment layer sits. Matrix kinds: a saveLayer with the color
-    // filter. Table kinds (levels, curves, posterize) have no color filter: on screen from Android 13 the content goes
-    // into a RenderNode whose runtime shader looks the colors up (lutEffect); elsewhere (export, previews, color pick,
-    // older Android) the part of the picture the canvas can show is drawn into a bitmap, the table applied on the CPU
-    // and the result drawn back. Both use the same table, so they differ at most by rounding.
-    private fun openAdjust(parent: Canvas, a: Layer, list: List<Layer>, g: Group?, live: Boolean, withPaper: Boolean): Pair<Canvas, () -> Canvas> {
+    // which gives back the parent canvas) where the adjustment layer sits.
+    // Fast path (opacity = 1, SRC_OVER, no mask, not clipped): applies directly with zero extra pass.
+    // Composited path (opacity < 1, blend != SRC_OVER, mask or clip): records what lies below ONCE into a GPU
+    // compositing RenderNode (or one CPU bitmap), draws the unfiltered result, then composites the filtered result
+    // on top with opacity, blend mode, mask and clipping base.
+    private fun openAdjust(
+        parent: Canvas, a: Layer, list: List<Layer>, g: Group?, live: Boolean, withPaper: Boolean,
+        clipBase: Layer? = null, cur: Op? = null,
+    ): Pair<Canvas, () -> Canvas> {
         val adj = a.adjust!!
         val table = Filters.table(adj.kind, adj.params)
-        if (table == null && !adj.kind.matrix) return openFilter(parent, a, list, g, live, withPaper)
-        if (table == null) {
-            parent.saveLayer(docRect, Paint().apply { colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params)) })
-            return parent to { parent.restore(); parent }
-        }
-        if (parent.isHardwareAccelerated && Build.VERSION.SDK_INT >= 33) {
-            val node = RenderNode("adjust").apply { setPosition(0, 0, docW, docH) }
-            return node.beginRecording(docW, docH) to {
-                node.endRecording()
-                node.setRenderEffect(lutEffect(adj, table))
-                parent.drawRenderNode(node)
+        val liveMaskOp = cur?.takeIf { live && a.mask != null && it.layer === a.mask }
+        val needsComp = a.opacity < 1f || a.blend != BlendMode.SRC_OVER || a.mask != null || clipBase != null
+        if (table == null && !adj.kind.matrix) return openFilter(parent, a, list, g, live, withPaper, clipBase, liveMaskOp, needsComp)
+        if (!needsComp) {
+            if (table == null) {
+                parent.saveLayer(docRect, Paint().apply { colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params)) })
+                return parent to { parent.restore(); parent }
+            }
+            if (parent.isHardwareAccelerated && Build.VERSION.SDK_INT >= 33) {
+                val node = RenderNode("adjust").apply { setPosition(0, 0, docW, docH) }
+                return node.beginRecording(docW, docH) to {
+                    node.endRecording()
+                    node.setRenderEffect(lutEffect(adj, table))
+                    parent.drawRenderNode(node)
+                    parent
+                }
+            }
+            val r = Rect()
+            if (!parent.getClipBounds(r) || !r.intersect(0, 0, docW, docH)) r.setEmpty()
+            val k = if (smallFrame) minOf(1f, SMALL_SIDE.toFloat() / maxOf(docW, docH)) else 1f
+            val b = Bitmap.createBitmap(maxOf(1, ceil(r.width() * k).toInt()), maxOf(1, ceil(r.height() * k).toInt()), Bitmap.Config.ARGB_8888)
+            val wasHw = hwFrame
+            hwFrame = false
+            return Canvas(b).apply { scale(k, k); translate(-r.left.toFloat(), -r.top.toFloat()) } to {
+                hwFrame = wasHw
+                Filters.applyTable(b, table)
+                parent.drawBitmap(b, null, RectF(r), bitmapPaint)
                 parent
             }
         }
+        // Composited GPU path: record below-content ONCE into a compositing RenderNode, then draw raw + filtered.
+        if (parent.isHardwareAccelerated && (table == null || Build.VERSION.SDK_INT >= 33)) {
+            val srcNode = RenderNode("adjSrc").apply { setPosition(0, 0, docW, docH) }
+            return srcNode.beginRecording(docW, docH) to {
+                srcNode.endRecording()
+                srcNode.setUseCompositingLayer(true, null)
+                parent.drawRenderNode(srcNode)
+                parent.saveLayer(docRect, Paint().apply {
+                    alpha = (a.opacity * 255).toInt()
+                    blendMode = a.blend
+                })
+                if (table == null) {
+                    parent.saveLayer(docRect, Paint().apply {
+                        colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params))
+                    })
+                    parent.drawRenderNode(srcNode)
+                    parent.restore()
+                } else {
+                    val fxNode = RenderNode("adjLut").apply {
+                        setPosition(0, 0, docW, docH)
+                        setRenderEffect(lutEffect(adj, table))
+                    }
+                    val fc = fxNode.beginRecording(docW, docH)
+                    try {
+                        fc.drawRenderNode(srcNode)
+                    } finally {
+                        fxNode.endRecording()
+                    }
+                    parent.drawRenderNode(fxNode)
+                }
+                applyAdjustMasks(parent, a, clipBase, liveMaskOp)
+                parent.restore()
+                parent
+            }
+        }
+        // Composited CPU path (export, previews, color pick, or table adjustment on Android < 13).
         val r = Rect()
         if (!parent.getClipBounds(r) || !r.intersect(0, 0, docW, docH)) r.setEmpty()
-        // A preview draws the small copies, so the bitmap can be as small (an export or pick: full size).
         val k = if (smallFrame) minOf(1f, SMALL_SIDE.toFloat() / maxOf(docW, docH)) else 1f
-        val b = Bitmap.createBitmap(maxOf(1, ceil(r.width() * k).toInt()), maxOf(1, ceil(r.height() * k).toInt()), Bitmap.Config.ARGB_8888)
+        val bw = maxOf(1, ceil(r.width() * k).toInt())
+        val bh = maxOf(1, ceil(r.height() * k).toInt())
+        val b = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         val wasHw = hwFrame
-        hwFrame = false // a software canvas can't draw the GPU copies
+        hwFrame = false
         return Canvas(b).apply { scale(k, k); translate(-r.left.toFloat(), -r.top.toFloat()) } to {
             hwFrame = wasHw
-            Filters.applyTable(b, table)
-            parent.drawBitmap(b, null, RectF(r), bitmapPaint)
+            val dst = RectF(r)
+            parent.drawBitmap(b, null, dst, bitmapPaint)
+            parent.saveLayer(docRect, Paint().apply {
+                alpha = (a.opacity * 255).toInt()
+                blendMode = a.blend
+            })
+            if (table == null) {
+                parent.drawBitmap(b, null, dst, Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                    colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params))
+                })
+            } else {
+                Filters.applyTable(b, table)
+                parent.drawBitmap(b, null, dst, bitmapPaint)
+            }
+            applyAdjustMasks(parent, a, clipBase, liveMaskOp)
+            parent.restore()
+            b.recycle()
             parent
         }
     }
@@ -2757,14 +3175,43 @@ class PaintView(context: Context) : View(context) {
     private class FilterCache(val stamp: List<Any?>, val bitmap: Bitmap)
     private val filterCaches = java.util.WeakHashMap<Adjust, FilterCache>()
 
-    private fun openFilter(parent: Canvas, a: Layer, list: List<Layer>, g: Group?, live: Boolean, withPaper: Boolean): Pair<Canvas, () -> Canvas> {
+    private fun openFilter(
+        parent: Canvas, a: Layer, list: List<Layer>, g: Group?, live: Boolean, withPaper: Boolean,
+        clipBase: Layer?, liveMaskOp: Op?, needsComp: Boolean,
+    ): Pair<Canvas, () -> Canvas> {
         val adj = a.adjust!!
         if (parent.isHardwareAccelerated) filterEffect(adj)?.let { fx ->
-            val node = RenderNode("filter").apply { setPosition(0, 0, docW, docH) }
-            return node.beginRecording(docW, docH) to {
-                node.endRecording()
-                node.setRenderEffect(fx)
-                parent.drawRenderNode(node)
+            if (!needsComp) {
+                val node = RenderNode("filter").apply { setPosition(0, 0, docW, docH) }
+                return node.beginRecording(docW, docH) to {
+                    node.endRecording()
+                    node.setRenderEffect(fx)
+                    parent.drawRenderNode(node)
+                    parent
+                }
+            }
+            val srcNode = RenderNode("filterSrc").apply { setPosition(0, 0, docW, docH) }
+            return srcNode.beginRecording(docW, docH) to {
+                srcNode.endRecording()
+                srcNode.setUseCompositingLayer(true, null)
+                parent.drawRenderNode(srcNode)
+                parent.saveLayer(docRect, Paint().apply {
+                    alpha = (a.opacity * 255).toInt()
+                    blendMode = a.blend
+                })
+                val fxNode = RenderNode("filterFx").apply {
+                    setPosition(0, 0, docW, docH)
+                    setRenderEffect(fx)
+                }
+                val fc = fxNode.beginRecording(docW, docH)
+                try {
+                    fc.drawRenderNode(srcNode)
+                } finally {
+                    fxNode.endRecording()
+                }
+                parent.drawRenderNode(fxNode)
+                applyAdjustMasks(parent, a, clipBase, liveMaskOp)
+                parent.restore()
                 parent
             }
         }
@@ -2774,11 +3221,11 @@ class PaintView(context: Context) : View(context) {
         val small = smallFrame || drawing
         val k = if (small) minOf(1f, SMALL_SIDE.toFloat() / maxOf(docW, docH)) else 1f
         val stamp = if (drawing) null else listOf<Any?>(k, docW, docH, if (g == null && withPaper) paper else null) + below.flatMap { l ->
-            listOf(l, l.bitmap.generationId, l.visible, l.opacity, l.blend, l.clip, l.mask?.bitmap?.generationId, l.adjust,
+            listOf(l, l.bitmap.generationId, l.visible, l.opacity, l.blend, l.clip, l.mask?.bitmap?.generationId, l.adjust, l.effects,
                 l.group, l.group?.visible, l.group?.opacity, l.group?.blend)
         }
         val kept = filterCaches[adj]?.takeIf { stamp != null && it.stamp == stamp }
-        if (kept != null) {
+        if (kept != null && !needsComp) {
             // What lies below is recorded into a list that is never drawn.
             val node = RenderNode(null)
             return node.beginRecording() to {
@@ -2795,14 +3242,28 @@ class PaintView(context: Context) : View(context) {
         return Canvas(b).apply { scale(b.width.toFloat() / docW, b.height.toFloat() / docH) } to {
             hwFrame = wasHw
             smallFrame = wasSmall
-            val p = FloatArray(adj.params.size) { i -> adj.params[i] * if (adj.kind.params[i].spatial) k else 1f }
-            val out = Filters.apply(b, adj.kind, p)
-            b.recycle()
-            if (stamp != null) {
-                filterCaches[adj] = FilterCache(stamp, out)
-                parent.drawBitmap(shown(out), null, docRect, bitmapPaint) // kept: worth a GPU copy
+            val out: Bitmap = kept?.bitmap ?: run {
+                val p = FloatArray(adj.params.size) { i -> adj.params[i] * if (adj.kind.params[i].spatial) k else 1f }
+                Filters.apply(b, adj.kind, p).also { if (stamp != null) filterCaches[adj] = FilterCache(stamp, it) }
+            }
+            if (!needsComp) {
+                b.recycle()
+                if (stamp != null) parent.drawBitmap(shown(out), null, docRect, bitmapPaint)
+                else {
+                    parent.drawBitmap(out, null, docRect, bitmapPaint)
+                    if (kept == null) out.recycle()
+                }
             } else {
-                parent.drawBitmap(out, null, docRect, bitmapPaint)
+                parent.drawBitmap(b, null, docRect, bitmapPaint)
+                b.recycle()
+                parent.saveLayer(docRect, Paint().apply {
+                    alpha = (a.opacity * 255).toInt()
+                    blendMode = a.blend
+                })
+                parent.drawBitmap(if (stamp != null) shown(out) else out, null, docRect, bitmapPaint)
+                applyAdjustMasks(parent, a, clipBase, liveMaskOp)
+                parent.restore()
+                if (stamp == null && kept == null) out.recycle()
             }
             parent
         }
@@ -3067,7 +3528,7 @@ class PaintView(context: Context) : View(context) {
         val above = layers.subList(idx + 1, layers.size)
         return !s.erase && !s.lockAlpha && s.brush.smudge == 0f && s.clone == null &&
             s.sym == null && !s.fill && s.mask == null && s.layer.mask == null &&
-            s.layer.opacity == 1f && !s.layer.clip &&
+            s.layer.opacity == 1f && !s.layer.clip && s.layer.effects?.active != true &&
             s.layer.blend == BlendMode.SRC_OVER && above.none { it.visible } &&
             s.layer.group.let { it == null || (it.opacity == 1f && it.blend == BlendMode.SRC_OVER) }
     }

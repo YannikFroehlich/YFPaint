@@ -204,7 +204,7 @@ object Filters {
     }
 
     // Three box blurs in a row look like a Gaussian; each pass is O(pixels) whatever the radius.
-    private fun boxBlur(ch: IntArray, w: Int, h: Int, r: Int) {
+    internal fun boxBlur(ch: IntArray, w: Int, h: Int, r: Int) {
         if (r < 1) return
         val tmp = IntArray(ch.size)
         repeat(3) {
