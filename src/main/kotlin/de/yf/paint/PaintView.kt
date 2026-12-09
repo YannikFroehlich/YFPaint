@@ -31,7 +31,9 @@ import androidx.input.motionprediction.MotionEventPredictor
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -192,22 +194,28 @@ class PaintView(context: Context) : View(context) {
     }
     // seed: stamp randomness, identical on every replay. lockAlpha, curves, sym: as they were when the stroke was drawn.
     // fill: also fill the area inside the points (filled shapes). outline = false: only the fill (lasso fill).
+    // clone: the stroke paints these pixels instead of its color (clone stamp).
     class Stroke(
         layer: Layer, val color: Int, val size: Float, val brush: Brush, val erase: Boolean,
         val seed: Int = Random.nextInt(), val lockAlpha: Boolean = false, val curves: Curves = Curves(),
         val sym: Symmetry? = null, val fill: Boolean = false, val mask: Bitmap? = null, val outline: Boolean = true,
+        var clone: Clone? = null,
     ) : Op(layer) {
         val points = ArrayList<Point>()
 
-        fun emptyCopy() = Stroke(layer, color, size, brush, erase, seed, lockAlpha, curves, sym, fill, mask, outline)
+        fun emptyCopy() = Stroke(layer, color, size, brush, erase, seed, lockAlpha, curves, sym, fill, mask, outline, clone)
 
         // Same stroke as plain paint: no erasing, no lock, no mask, no smudge (and no opacity/grain when erasing).
         fun plainCopy() = Stroke(
             layer, color, size,
             if (erase) brush.copy(smudge = 0f, opacity = 1f, grain = 0f) else brush.copy(smudge = 0f),
-            false, seed, false, curves, sym, fill, outline = outline,
+            false, seed, false, curves, sym, fill, outline = outline, clone = clone,
         ).also { it.points.addAll(points) }
     }
+    // Clone stamp source: pixels drawn with their top left at (left, top) in the document, under the stroke's shape.
+    // While the stroke is drawn, a copy of the whole layer; once it is finished, only what the stroke reaches
+    // (cropClone), so replay never reads the layer and the op keeps no full copy.
+    class Clone(val pixels: Bitmap, val left: Int, val top: Int)
     class Clear(layer: Layer, val mask: Bitmap? = null) : Op(layer)
     // place: where the pixels inside mask (or the whole of place.r) went.
     class Transform(layer: Layer, val mask: Bitmap?, val place: Placement) : Op(layer)
@@ -486,6 +494,17 @@ class PaintView(context: Context) : View(context) {
 
     private val holdToShape = Runnable {
         val s = current ?: return@Runnable
+        // Clone stamp held still where it touched down: a new source there instead of a stroke. No shapes otherwise.
+        if (s.clone != null) {
+            val p0 = s.points.first()
+            if (s.points.all { hypot(it.x - p0.x, it.y - p0.y) * docToScreen.mapRadius(1f) <= slop }) {
+                current = null
+                ink = null
+                pointerId = -1
+                setCloneSource(p0.x, p0.y)
+            }
+            return@Runnable
+        }
         if (direct != null || shaped || snapGuide != null || rulerLine != null) return@Runnable
         val spec = recognizeShapeSpec(s.points) ?: return@Runnable
         applyShapePoints(s, spec)
@@ -499,6 +518,11 @@ class PaintView(context: Context) : View(context) {
         }
         invalidate()
     }
+    // Clone stamp: the source as set (document coordinates; null = none yet) and, from the first stroke after that on,
+    // the offset from where a stroke paints to where it reads, kept for later strokes ("aligned").
+    private var cloneSrc: PointF? = null
+    private var cloneOffset: IntArray? = null
+    private var cloneEnd: PointF? = null // where the last clone stroke ended, for the source mark
     // Selection being drawn: lasso or polygon points (polygon: the last one follows the pen), rect/ellipse corner.
     private var selPts: ArrayList<Point>? = null
     private var selEndX = 0f
@@ -840,13 +864,23 @@ class PaintView(context: Context) : View(context) {
             val p = erasing.points.last()
             val r = erasing.brush.width(erasing.size, p, erasing.curves) / 2
             outline(canvas, Path().apply { addCircle(p.x, p.y, r, Path.Direction.CW) }, zoom)
-        } else if (hovering && mode == Mode.DRAW && !picking && (tool == Tool.BRUSH || tool.shape)) {
+        } else if (hovering && mode == Mode.DRAW && !picking && (tool == Tool.BRUSH || tool == Tool.CLONE || tool.shape)) {
             if (erasingActive) {
                 outline(canvas, Path().apply { addCircle(hoverX, hoverY, size / 2, Path.Direction.CW) }, zoom)
             } else {
                 linePaint.color = color
                 linePaint.strokeWidth = 2f / zoom
                 canvas.drawCircle(hoverX, hoverY, size / 2, linePaint)
+            }
+        }
+        if (mode == Mode.DRAW && tool == Tool.CLONE && !eraser) cloneMark()?.let { p ->
+            // Crosshair in a circle, white under black like the outlines.
+            for ((c, w) in listOf(Color.WHITE to 4f, Color.BLACK to 2f)) {
+                linePaint.color = c
+                linePaint.strokeWidth = w / zoom
+                canvas.drawCircle(p.x, p.y, 9f / zoom, linePaint)
+                canvas.drawLine(p.x - 16f / zoom, p.y, p.x + 16f / zoom, p.y, linePaint)
+                canvas.drawLine(p.x, p.y - 16f / zoom, p.x, p.y + 16f / zoom, linePaint)
             }
         }
         canvas.restore()
@@ -1082,6 +1116,7 @@ class PaintView(context: Context) : View(context) {
                                 l, color, size, strokeBrush().copy(smudge = 0f), erase, lockAlpha = l.lockAlpha, curves = curves,
                                 sym = currentSym(), fill = true, mask = selMask, outline = false,
                             ).apply { points.add(Point(startX, startY, 1f)) }
+                            t == Tool.CLONE && !erase -> startClone(e, i, l)
                             else -> startBrush(e, i, l, erase)
                         }
                     }
@@ -2192,6 +2227,7 @@ class PaintView(context: Context) : View(context) {
         val what = when (op) {
             is Stroke -> when {
                 op.erase -> "Radieren"
+                op.clone != null -> "Klonstempel"
                 op.brush.smudge > 0f -> "Wischen"
                 !op.outline -> "Lasso-Füllen"
                 op.fill -> "Gefüllte Form"
@@ -2317,6 +2353,9 @@ class PaintView(context: Context) : View(context) {
         shapeEdit = null
         shapeDrag = -1
         selPts = null
+        cloneSrc = null // the source belongs to the old picture
+        cloneOffset = null
+        cloneEnd = null
         polyPts = null
         release()
         smalls.clear()
@@ -2635,7 +2674,7 @@ class PaintView(context: Context) : View(context) {
         val idx = layers.indexOf(s.layer)
         if (idx < 0) return false
         val above = layers.subList(idx + 1, layers.size)
-        return !s.erase && !s.lockAlpha && s.brush.smudge == 0f &&
+        return !s.erase && !s.lockAlpha && s.brush.smudge == 0f && s.clone == null &&
             s.sym == null && !s.fill && s.mask == null && s.layer.mask == null &&
             s.layer.opacity == 1f && !s.layer.clip &&
             s.layer.blend == BlendMode.SRC_OVER && above.none { it.visible } &&
@@ -2650,7 +2689,7 @@ class PaintView(context: Context) : View(context) {
         invalidate()
         // Painted with a color (smudge strokes and liquify are recorded elsewhere and carry none).
         when (op) {
-            is Stroke -> if (!op.erase) onColorUsed(op.color)
+            is Stroke -> if (!op.erase && op.clone == null) onColorUsed(op.color)
             is Fill -> if (!op.erase) onColorUsed(op.color)
             is Gradient -> if (!op.erase) onColorUsed(op.color)
             else -> {}
@@ -2763,12 +2802,63 @@ class PaintView(context: Context) : View(context) {
     // The brush a new stroke keeps: the current one with `opacity` applied (a copy, so replay stays the same).
     private fun strokeBrush() = if (opacity < 1f) brush.copy(opacity = brush.opacity * opacity) else brush
 
-    private fun startBrush(e: MotionEvent, i: Int, l: Layer, erase: Boolean) {
-        val smudge = brush.smudge > 0f && !erase
-        // Smudge works on the layer pixels where the pen is, so it has no symmetric copies.
+    // Clone stamp: the first touch sets the source. After that a stroke paints the layer's own pixels from the
+    // source, at the offset the first stroke set. Holding the pen still where it touched down sets a new source
+    // (holdToShape).
+    private fun startClone(e: MotionEvent, i: Int, l: Layer) {
+        val src = cloneSrc
+        if (src == null) {
+            setCloneSource(startX, startY)
+            pointerId = -1
+            return
+        }
+        val o = cloneOffset ?: intArrayOf((src.x - startX).roundToInt(), (src.y - startY).roundToInt()).also { cloneOffset = it }
+        // The layer as the stroke starts, so the stroke never reads what it paints itself. Immutable: the view
+        // uploads it once while the stroke is shown live.
+        startBrush(e, i, l, erase = false, clone = Clone(l.bitmap.copy(Bitmap.Config.ARGB_8888, false), -o[0], -o[1]))
+    }
+
+    private fun setCloneSource(x: Float, y: Float) {
+        cloneSrc = PointF(x, y)
+        cloneOffset = null
+        cloneEnd = null
+        onNote("Quelle gesetzt")
+        invalidate()
+    }
+
+    // Where the clone stamp reads now: the source as set until the first stroke, then the pen (or the hovering pen,
+    // or where the last stroke ended) plus the offset.
+    private fun cloneMark(): PointF? {
+        val src = cloneSrc ?: return null
+        val o = cloneOffset ?: return src
+        val at = current?.takeIf { it.clone != null }?.points?.lastOrNull()?.let { PointF(it.x, it.y) }
+            ?: PointF(hoverX, hoverY).takeIf { hovering } ?: cloneEnd ?: return src
+        return PointF(at.x + o[0], at.y + o[1])
+    }
+
+    // The source pixels the finished clone stroke can reach (its points grown by its reach), so the op keeps no copy
+    // of the whole layer. Nothing in reach (the source lies off the layer): one transparent pixel, which paints nothing.
+    private fun cropClone(s: Stroke, c: Clone): Clone {
+        val m = StrokeRenderer.reach(s)
+        val r = RectF(s.points[0].x, s.points[0].y, s.points[0].x, s.points[0].y)
+        for (p in s.points) r.union(p.x, p.y)
+        r.inset(-m, -m)
+        val left = maxOf(floor(r.left).toInt() - c.left, 0)
+        val top = maxOf(floor(r.top).toInt() - c.top, 0)
+        val right = minOf(ceil(r.right).toInt() - c.left, c.pixels.width)
+        val bottom = minOf(ceil(r.bottom).toInt() - c.top, c.pixels.height)
+        if (right <= left || bottom <= top) return Clone(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888), 0, 0)
+        return Clone(Bitmap.createBitmap(c.pixels, left, top, right - left, bottom - top), c.left + left, c.top + top)
+    }
+
+    private fun startBrush(e: MotionEvent, i: Int, l: Layer, erase: Boolean, clone: Clone? = null) {
+        val smudge = brush.smudge > 0f && !erase && clone == null
+        // Smudge works on the layer pixels where the pen is, so it has no symmetric copies. Neither has the clone
+        // stamp, which reads one offset; its brush only gives the shape, so no smudge either.
         val s = Stroke(
-            l, color, size, strokeBrush(), erase, lockAlpha = l.lockAlpha, curves = curves,
-            sym = if (smudge) null else currentSym(), mask = selMask,
+            l, color, size, if (clone != null) strokeBrush().copy(smudge = 0f) else strokeBrush(), erase,
+            lockAlpha = l.lockAlpha, curves = curves, sym = if (smudge || clone != null) null else currentSym(),
+            mask = selMask, clone = clone,
         )
         current = s
         ink = null
@@ -2864,6 +2954,10 @@ class PaintView(context: Context) : View(context) {
     }
 
     private fun finishStroke(s: Stroke) {
+        s.clone?.let { c ->
+            s.clone = cropClone(s, c)
+            s.points.lastOrNull()?.let { cloneEnd = PointF(it.x, it.y) }
+        }
         val d = direct
         if (d == null) {
             push(s)

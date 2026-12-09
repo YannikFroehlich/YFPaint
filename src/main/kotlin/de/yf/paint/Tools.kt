@@ -26,7 +26,7 @@ import kotlin.math.sqrt
 enum class Tool(val label: String) {
     BRUSH("Pinsel"), FILL("Füllen"),
     LINEAR("Verlauf linear"), RADIAL("Verlauf radial"), SWEEP("Verlauf kreisförmig"),
-    LINE("Linie"), RECT("Rechteck"), ELLIPSE("Ellipse"), POLYGON("Polygon"), LASSO("Lasso-Füllen"), LIQUIFY("Verflüssigen"), TEXT("Text");
+    LINE("Linie"), RECT("Rechteck"), ELLIPSE("Ellipse"), POLYGON("Polygon"), LASSO("Lasso-Füllen"), LIQUIFY("Verflüssigen"), CLONE("Klonstempel"), TEXT("Text");
 
     val gradient get() = this == LINEAR || this == RADIAL || this == SWEEP
     val shape get() = this == LINE || this == RECT || this == ELLIPSE
