@@ -2046,6 +2046,14 @@ class MainActivity : Activity() {
         }
     }
 
+    // Layer and group settings go through PaintView.setting: one undo step each, named "<what> · <name>".
+    private fun <T> layerSetting(l: PaintView.Layer, what: String, old: T, new: T, set: (T) -> Unit) =
+        paintView.setting(l, "$what · ${l.name}", old, new, set)
+
+    // A group's step is kept on its first layer (every step belongs to a layer); its label names the group.
+    private fun <T> groupSetting(g: PaintView.Group, what: String, old: T, new: T, set: (T) -> Unit) =
+        paintView.setting(paintView.layers.first { it.group === g }, "$what · ${g.name}", old, new, set)
+
     // Name, details, eye and ⋯ at the end of a layer's or group's row.
     private fun rowEnd(row: LinearLayout, name: String, details: String, visible: Boolean, toggle: () -> Unit, menu: (View) -> Unit) {
         row.addView(LinearLayout(this).apply {
@@ -2064,12 +2072,7 @@ class MainActivity : Activity() {
             if (visible) R.drawable.ic_eye else R.drawable.ic_eye_off,
             (if (visible) "Ausblenden: " else "Einblenden: ") + name,
             36,
-        ) {
-            paintView.commitSelection()
-            toggle()
-            paintView.invalidate()
-            paintView.onEdit()
-        }.apply { if (!visible) imageTintList = ColorStateList.valueOf(MUTED) })
+        ) { toggle() }.apply { if (!visible) imageTintList = ColorStateList.valueOf(MUTED) })
         row.addView(iconButton(R.drawable.ic_more, "Optionen für $name", 36) { menu(it) }.apply {
             imageTintList = ColorStateList.valueOf(MUTED)
         })
@@ -2098,7 +2101,9 @@ class MainActivity : Activity() {
             "${(g.opacity * 100).roundToInt()} %",
             blendName(g.blend).takeIf { g.blend != BlendMode.SRC_OVER },
         ).joinToString(" · ")
-        rowEnd(row, g.name, details, g.visible, { g.visible = !g.visible }) { groupMenu(it, g) }
+        rowEnd(row, g.name, details, g.visible, {
+            groupSetting(g, if (g.visible) "Ausblenden" else "Einblenden", g.visible, !g.visible) { g.visible = it }
+        }) { groupMenu(it, g) }
     }
 
     private fun fillLayerRow(row: LinearLayout, i: Int) {
@@ -2133,7 +2138,9 @@ class MainActivity : Activity() {
             l.mask?.let { if (paintView.editMask && i == paintView.active) "Maske (wird bearbeitet)" else "Maske" },
             l.adjust?.let { "Einstellung: ${it.kind.label}" },
         ).joinToString(" · ")
-        rowEnd(row, l.name, details, l.visible, { l.visible = !l.visible }) { layerMenu(it, i) }
+        rowEnd(row, l.name, details, l.visible, {
+            layerSetting(l, if (l.visible) "Ausblenden" else "Einblenden", l.visible, !l.visible) { l.visible = it }
+        }) { layerMenu(it, i) }
     }
 
     // Options for layer i as a grid (gridMenu); it becomes the active layer first, since the PaintView actions work
@@ -2145,7 +2152,9 @@ class MainActivity : Activity() {
         val last = pv.layers.lastIndex
         gridMenu(anchor, listOfNotNull(
             "Ebene" to listOfNotNull(
-                Tile("Umbenennen", R.drawable.ic_pencil) { rename("Ebene umbenennen", l.name) { l.name = it } },
+                Tile("Umbenennen", R.drawable.ic_pencil) {
+                    rename("Ebene umbenennen", l.name) { layerSetting(l, "Umbenennen in „$it“", l.name, it) { n -> l.name = n } }
+                },
                 Tile("Duplizieren", R.drawable.ic_copy) { pv.duplicateLayer() },
                 Tile("Auswählen", R.drawable.ic_lasso) { pv.selectLayer() }.takeIf { l.adjust == null },
                 // At a group's edge, up/down first takes the layer out of the group.
@@ -2157,9 +2166,13 @@ class MainActivity : Activity() {
                 Tile("Leeren", R.drawable.ic_eraser) { pv.clear() },
                 Tile("Löschen", R.drawable.ic_trash, danger = true) { pv.deleteLayer() }.takeIf { last > 0 },
             ),
-            "Darstellung" to lookTiles(anchor, l.name, l.opacity, l.blend, { l.opacity = it }, { l.blend = it }) + listOf(
-                Tile("Transparenz sperren", R.drawable.ic_lock, selected = l.lockAlpha) { l.lockAlpha = !l.lockAlpha; pv.onEdit() },
-                Tile("Schnittmaske", R.drawable.ic_clip, selected = l.clip) { l.clip = !l.clip; pv.invalidate(); pv.onEdit() },
+            "Darstellung" to lookTiles(anchor, l) + listOf(
+                Tile("Transparenz sperren", R.drawable.ic_lock, selected = l.lockAlpha) {
+                    layerSetting(l, if (l.lockAlpha) "Transparenz entsperren" else "Transparenz sperren", l.lockAlpha, !l.lockAlpha) { l.lockAlpha = it }
+                },
+                Tile("Schnittmaske", R.drawable.ic_clip, selected = l.clip) {
+                    layerSetting(l, if (l.clip) "Schnittmaske aus" else "Schnittmaske an", l.clip, !l.clip) { l.clip = it }
+                },
             ),
             maskTiles(l).takeIf { it.isNotEmpty() }?.let { (if (l.adjust != null) "Einstellung" else "Maske") to it },
         ))
@@ -2193,7 +2206,9 @@ class MainActivity : Activity() {
         val r = pv.layers.indexOfFirst { it.group === g }..pv.layers.indexOfLast { it.group === g }
         gridMenu(anchor, listOf(
             "Gruppe" to listOfNotNull(
-                Tile("Umbenennen", R.drawable.ic_pencil) { rename("Gruppe umbenennen", g.name) { g.name = it } },
+                Tile("Umbenennen", R.drawable.ic_pencil) {
+                    rename("Gruppe umbenennen", g.name) { groupSetting(g, "Umbenennen in „$it“", g.name, it) { n -> g.name = n } }
+                },
                 Tile("Nach oben", R.drawable.ic_arrow_up) { pv.moveGroup(g, 1) }.takeIf { r.last < pv.layers.lastIndex },
                 Tile("Nach unten", R.drawable.ic_arrow_down) { pv.moveGroup(g, -1) }.takeIf { r.first > 0 },
                 Tile("Zu einer Ebene vereinen", R.drawable.ic_merge) { pv.mergeGroup(g) },
@@ -2201,15 +2216,20 @@ class MainActivity : Activity() {
                 Tile("Löschen", R.drawable.ic_trash, danger = true) { pv.deleteGroup(g) }
                     .takeIf { r.first > 0 || r.last < pv.layers.lastIndex },
             ),
-            "Darstellung" to lookTiles(anchor, g.name, g.opacity, g.blend, { g.opacity = it }, { g.blend = it }),
+            "Darstellung" to lookTiles(anchor, pv.layers[r.first], g),
         ))
     }
 
-    // Opacity and blend mode tiles of a layer or group.
-    private fun lookTiles(
-        anchor: View, name: String, opacity: Float, blend: BlendMode, setOpacity: (Float) -> Unit, setBlend: (BlendMode) -> Unit,
-    ): List<Tile> {
+    // Opacity and blend mode tiles of layer l, or of group g when it is given (l is then its first layer).
+    private fun lookTiles(anchor: View, l: PaintView.Layer, g: PaintView.Group? = null): List<Tile> {
         val pv = paintView
+        val name = g?.name ?: l.name
+        val opacity = g?.opacity ?: l.opacity
+        val blend = g?.blend ?: l.blend
+        val setOpacity: (Float) -> Unit = { if (g != null) g.opacity = it else l.opacity = it }
+        val setBlend: (BlendMode) -> Unit = { if (g != null) g.blend = it else l.blend = it }
+        fun <T> step(what: String, old: T, new: T, set: (T) -> Unit) =
+            if (g != null) groupSetting(g, what, old, new, set) else layerSetting(l, what, old, new, set)
         return listOf(
             // No-break space: the "%" stays with its number when the label wraps.
             Tile("Deckkraft ${(opacity * 100).roundToInt()}${Typography.nbsp}%", R.drawable.ic_opacity) {
@@ -2219,26 +2239,29 @@ class MainActivity : Activity() {
                     fontFeatureSettings = "tnum"
                 }
                 fun show(p: Int) { value.text = "$p${Typography.nbsp}%" }
-                show((opacity * 100).roundToInt())
+                // Shown live while dragging, one undo step when the dialog closes.
+                val start = g?.opacity ?: l.opacity
+                var now = start
+                show((start * 100).roundToInt())
                 val row = LinearLayout(this).apply {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
                     addView(SeekBar(this@MainActivity).apply {
                         max = 100
-                        progress = (opacity * 100).roundToInt()
-                        onChange { show(it); setOpacity(it / 100f); pv.invalidate(); pv.onEdit() }
+                        progress = (start * 100).roundToInt()
+                        onChange { show(it); now = it / 100f; setOpacity(now); pv.invalidate(); pv.onEdit() }
                     }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                     addView(value, LinearLayout.LayoutParams((56 * dp).toInt(), WRAP_CONTENT))
                 }
-                AlertDialog.Builder(this).setTitle("Deckkraft $name").setView(row).setPositiveButton("OK", null).show()
+                AlertDialog.Builder(this).setTitle("Deckkraft $name").setView(row).setPositiveButton("OK", null)
+                    .setOnDismissListener { step("Deckkraft ${(now * 100).roundToInt()}${Typography.nbsp}%", start, now, setOpacity) }
+                    .show()
             },
             Tile("Modus: ${blendName(blend)}", R.drawable.ic_blend) {
                 gridMenu(anchor, listOf("Modus" to BLENDS.map { (label, mode) ->
                     // Soft hyphen: the automatic one splits "Ineinanderko-pieren".
                     Tile(label.replace("Ineinanderkopieren", "Ineinander${Char(0xAD)}kopieren"), picture = blendSample(mode), selected = blend == mode) {
-                        setBlend(mode)
-                        pv.invalidate()
-                        pv.onEdit()
+                        step("Modus $label", blend, mode, setBlend)
                     }
                 }))
             },

@@ -160,7 +160,7 @@ class PaintView(context: Context) : View(context) {
     }
 
     // Layer group: its layers lie next to each other in the list and share this object. It exists as long as it
-    // has layers. Like layer settings, its own settings are plain fields, not in the history.
+    // has layers. Like layer settings, its own settings are plain fields; changes go through setting() into the history.
     // ponytail: one level, no groups in groups; nest (a parent per group) if deep layer trees are needed.
     class Group(var name: String) {
         var visible = true
@@ -236,6 +236,9 @@ class PaintView(context: Context) : View(context) {
     // Masks are never changed in place, so keeping both references is enough.
     // ponytail: each step keeps its document-size mask alive (~5 MB at screen size); crop to bounds if memory gets tight.
     class Select(layer: Layer, val before: Bitmap?, val after: Bitmap?, val label: String) : Op(layer)
+    // A layer or group setting (visibility, opacity, blend mode, name, lock, clipping). Draws nothing; set(after)
+    // puts the value from after the change back, set(before) the one from before. A group's step names its first layer.
+    class Setting(layer: Layer, val label: String, val set: (after: Boolean) -> Unit) : Op(layer)
 
     // Pixels lifted off their layer, floating until committed.
     // lifted: each layer that moves with its pixels (one, or a whole group or all layers), all in the same place.
@@ -2100,6 +2103,18 @@ class PaintView(context: Context) : View(context) {
 
     // --- History ---
 
+    // Changes a layer or group setting as one undo step (nothing if the value stays). The opacity slider shows its
+    // value live and calls this once at the end with the value it started from.
+    fun <T> setting(layer: Layer, label: String, old: T, new: T, set: (T) -> Unit) {
+        if (old == new) return
+        commitSelection()
+        set(new)
+        history.add(Setting(layer, label) { after -> set(if (after) new else old) })
+        redoStack.clear()
+        invalidate()
+        onEdit()
+    }
+
     // Undo while pixels float puts them back where they were.
     fun undo() {
         val f = floating
@@ -2149,11 +2164,12 @@ class PaintView(context: Context) : View(context) {
         onNote("Wiederholen: " + stepLabel(history.size - 1))
     }
 
-    // What undo and redo change besides layer pixels: the layer list and the selection (a transform moved the
-    // selection along). Returns whether the op's layer needs its pixels rebuilt or redrawn.
+    // What undo and redo change besides layer pixels: the layer list, layer settings and the selection (a transform
+    // moved the selection along). Returns whether the op's layer needs its pixels rebuilt or redrawn.
     private fun undoState(op: Op): Boolean = when (op) {
         is Structure -> { setLayers(op.before, op.activeBefore, op.groupsBefore); false }
         is Select -> { selMask = op.before; false }
+        is Setting -> { op.set(false); invalidate(); false }
         is Transform -> { op.mask?.let { selMask = it }; true }
         else -> true
     }
@@ -2161,6 +2177,7 @@ class PaintView(context: Context) : View(context) {
     private fun redoState(op: Op): Boolean = when (op) {
         is Structure -> { setLayers(op.after, op.activeAfter, op.groupsAfter); false }
         is Select -> { selMask = op.after; false }
+        is Setting -> { op.set(true); invalidate(); false }
         is Transform -> { op.mask?.let { selMask = transformMask(it, op.place) }; true }
         else -> true
     }
@@ -2188,6 +2205,7 @@ class PaintView(context: Context) : View(context) {
             is Liquify -> "Verflüssigen"
             is Structure -> return "Ebenen geändert"
             is Select -> return op.label
+            is Setting -> return op.label
         }
         return "$what · ${if (op.batch != null) "mehrere Ebenen" else op.layer.name}"
     }
@@ -2861,7 +2879,7 @@ class PaintView(context: Context) : View(context) {
         current = null
     }
 
-    private fun layerOps(l: Layer) = history.filter { it.layer === l && it !is Structure && it !is Select }
+    private fun layerOps(l: Layer) = history.filter { it.layer === l && it !is Structure && it !is Select && it !is Setting }
 
     // Pixels of a layer after its first n ops. All layers' checkpoints, oldest first; those of one layer have rising n.
     private class Checkpoint(val layer: Layer, val n: Int, val bitmap: Bitmap)
@@ -3009,7 +3027,7 @@ class PaintView(context: Context) : View(context) {
                 val w = LiquifyWalker(op.layer.bitmap, op.mode, op.radius, op.strength, op.mask)
                 for (p in op.points) w.add(p.x, p.y)
             }
-            is Structure, is Select -> {}
+            is Structure, is Select, is Setting -> {}
         }
     }
 }
