@@ -18,7 +18,7 @@ import kotlin.random.Random
 // spatial: the value is a distance in pixels, scaled down for the small preview.
 class FParam(val label: String, val min: Float, val max: Float, val default: Float, val spatial: Boolean = false)
 
-// matrix = done with a ColorMatrix. Matrix kinds and table kinds (Filters.table) also work as adjustment layers.
+// matrix = done with a ColorMatrix. Every kind also works as an adjustment layer (PaintView.openAdjust).
 enum class FilterKind(val label: String, val matrix: Boolean, val params: List<FParam>) {
     BRIGHTNESS("Helligkeit/Kontrast", true, listOf(FParam("Helligkeit", -100f, 100f, 0f), FParam("Kontrast", -100f, 100f, 0f))),
     HSL("Farbton/Sättigung", true, listOf(FParam("Farbton °", -180f, 180f, 0f), FParam("Sättigung", -100f, 100f, 0f), FParam("Helligkeit", -100f, 100f, 0f))),
@@ -36,8 +36,6 @@ enum class FilterKind(val label: String, val matrix: Boolean, val params: List<F
     ;
 
     fun defaults() = FloatArray(params.size) { params[it].default }
-
-    val asLayer get() = matrix || this == LEVELS || this == CURVES || this == POSTERIZE
 }
 
 object Filters {

@@ -40,6 +40,7 @@ import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 // Calibration knobs: 1 = raw input, lower = less jitter.
@@ -51,6 +52,63 @@ private const val MIN_ZOOM = 0.1f
 private const val MAX_ZOOM = 16f
 // Longest side of the small layer copies for previews; the timelapse frames (FRAME_SIDE) are this big.
 private const val SMALL_SIDE = 1280
+
+// Filter adjustments on the GPU (PaintView.filterEffect), one shader for four kinds; blur is a plain RenderEffect.
+// kind 0 sharpen (a = sigma, amount), 1 motion blur (a = radius, direction), 2 noise (a = amount, color), 3 pixelate
+// (a = block size). Colors are premultiplied, as content.eval gives them. Sharpen and pixelate sample a grid instead
+// of every pixel, and noise is a hash, not the CPU filter's random sequence: close to the exported picture, not equal.
+private const val FILTER_SHADER = """
+uniform shader content;
+uniform int kind;
+uniform float2 size;
+uniform float3 a;
+// Hash without sine (Dave Hoskins): sin() of large values striped on the Tab S7+'s GPU.
+float hash(float2 p) {
+    float3 q = fract(float3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+half4 main(float2 xy) {
+    if (kind == 0) {
+        half4 o = content.eval(xy);
+        if (o.a == 0.0) return o;
+        half4 b = half4(0.0);
+        float ws = 0.0;
+        for (int j = -4; j <= 4; j++) for (int i = -4; i <= 4; i++) {
+            float w = exp(-float(i * i + j * j) * 0.195);
+            b += content.eval(clamp(xy + float2(float(i), float(j)) * a.x * 0.625, float2(0.5), size - 0.5)) * half(w);
+            ws += w;
+        }
+        b /= half(ws);
+        half3 oc = o.rgb / o.a;
+        half3 bc = b.a > 0.0 ? b.rgb / b.a : oc;
+        return half4(clamp(oc + half(a.y) * (oc - bc), 0.0, 1.0) * o.a, o.a);
+    }
+    if (kind == 1) {
+        float n = min(a.x, 32.0);
+        half4 s = half4(0.0);
+        for (int i = -32; i <= 32; i++) {
+            if (abs(float(i)) <= n) s += content.eval(xy + float2(a.y, a.z) * (float(i) * a.x / n));
+        }
+        return s / half(2.0 * n + 1.0);
+    }
+    if (kind == 2) {
+        half4 o = content.eval(xy);
+        if (o.a == 0.0) return o;
+        float2 p = floor(xy);
+        float n0 = hash(p) - 0.5;
+        float3 n = a.y >= 0.5 ? float3(n0, hash(p + 17.0) - 0.5, hash(p + 41.0) - 0.5) : float3(n0);
+        return half4(clamp(o.rgb / o.a + half3(n * a.x), 0.0, 1.0) * o.a, o.a);
+    }
+    float2 b = floor(xy / a.x) * a.x;
+    float n = min(a.x, 8.0);
+    half4 s = half4(0.0);
+    for (int j = 0; j < 8; j++) for (int i = 0; i < 8; i++) {
+        if (float(i) < n && float(j) < n) s += content.eval(min(b + (float2(float(i), float(j)) + 0.5) * a.x / n, size - 0.5));
+    }
+    return s / half(n * n);
+}
+"""
 
 // Table adjustment on the GPU: each color (unpremultiplied, like Filters.applyTable) looked up in a 256 × 1 table.
 private const val LUT_SHADER = """
@@ -2416,7 +2474,7 @@ class PaintView(context: Context) : View(context) {
         var canvas = target
         val closes = ArrayList<() -> Canvas>()
         for (a in list.filter { it.group === g && it.adjust != null && it.visible }.asReversed()) {
-            val (inner, close) = openAdjust(canvas, a.adjust!!)
+            val (inner, close) = openAdjust(canvas, a, list, g, live, withPaper)
             closes += close
             canvas = inner
         }
@@ -2495,8 +2553,10 @@ class PaintView(context: Context) : View(context) {
     // into a RenderNode whose runtime shader looks the colors up (lutEffect); elsewhere (export, previews, color pick,
     // older Android) the part of the picture the canvas can show is drawn into a bitmap, the table applied on the CPU
     // and the result drawn back. Both use the same table, so they differ at most by rounding.
-    private fun openAdjust(parent: Canvas, adj: Adjust): Pair<Canvas, () -> Canvas> {
+    private fun openAdjust(parent: Canvas, a: Layer, list: List<Layer>, g: Group?, live: Boolean, withPaper: Boolean): Pair<Canvas, () -> Canvas> {
+        val adj = a.adjust!!
         val table = Filters.table(adj.kind, adj.params)
+        if (table == null && !adj.kind.matrix) return openFilter(parent, a, list, g, live, withPaper)
         if (table == null) {
             parent.saveLayer(docRect, Paint().apply { colorFilter = ColorMatrixColorFilter(Filters.colorMatrix(adj.kind, adj.params)) })
             return parent to { parent.restore(); parent }
@@ -2523,6 +2583,100 @@ class PaintView(context: Context) : View(context) {
             parent.drawBitmap(b, null, RectF(r), bitmapPaint)
             parent
         }
+    }
+
+    // Filter kinds (blur, sharpen, motion blur, noise, pixelate) need the pixels around each pixel. On screen they run
+    // on the GPU (filterEffect: a RenderEffect on a RenderNode, like the table kinds), close to but not exactly the CPU
+    // filter. Elsewhere (export, previews, color pick, older Android) the whole picture below is filtered on the CPU
+    // (Filters.apply, the same as the filter on a layer; ~1.4 s for 4.8 MP blur on a Tab S7+, 0.25 s at preview size).
+    // That result is kept per adjustment with a stamp of everything below it and made again only when the stamp
+    // changes. While something below is being drawn (a stroke, a shape, a floating selection) it is made at preview
+    // size and not kept.
+    private class FilterCache(val stamp: List<Any?>, val bitmap: Bitmap)
+    private val filterCaches = java.util.WeakHashMap<Adjust, FilterCache>()
+
+    private fun openFilter(parent: Canvas, a: Layer, list: List<Layer>, g: Group?, live: Boolean, withPaper: Boolean): Pair<Canvas, () -> Canvas> {
+        val adj = a.adjust!!
+        if (parent.isHardwareAccelerated) filterEffect(adj)?.let { fx ->
+            val node = RenderNode("filter").apply { setPosition(0, 0, docW, docH) }
+            return node.beginRecording(docW, docH) to {
+                node.endRecording()
+                node.setRenderEffect(fx)
+                parent.drawRenderNode(node)
+                parent
+            }
+        }
+        val below = list.subList(0, list.indexOf(a))
+        val liveLayer = if (live) (current ?: shapeStroke ?: preview)?.layer ?: liquify?.layer else null
+        val drawing = live && below.any { l -> (liveLayer != null && (liveLayer === l || liveLayer === l.mask)) || floating?.of(l) != null }
+        val small = smallFrame || drawing
+        val k = if (small) minOf(1f, SMALL_SIDE.toFloat() / maxOf(docW, docH)) else 1f
+        val stamp = if (drawing) null else listOf<Any?>(k, docW, docH, if (g == null && withPaper) paper else null) + below.flatMap { l ->
+            listOf(l, l.bitmap.generationId, l.visible, l.opacity, l.blend, l.clip, l.mask?.bitmap?.generationId, l.adjust,
+                l.group, l.group?.visible, l.group?.opacity, l.group?.blend)
+        }
+        val kept = filterCaches[adj]?.takeIf { stamp != null && it.stamp == stamp }
+        if (kept != null) {
+            // What lies below is recorded into a list that is never drawn.
+            val node = RenderNode(null)
+            return node.beginRecording() to {
+                node.endRecording()
+                parent.drawBitmap(shown(kept.bitmap), null, docRect, bitmapPaint) // may be preview size
+                parent
+            }
+        }
+        val b = Bitmap.createBitmap(maxOf(1, (docW * k).roundToInt()), maxOf(1, (docH * k).roundToInt()), Bitmap.Config.ARGB_8888)
+        val wasHw = hwFrame
+        val wasSmall = smallFrame
+        hwFrame = false // a software canvas can't draw the GPU copies
+        smallFrame = small // the small copies of the layers at preview size
+        return Canvas(b).apply { scale(b.width.toFloat() / docW, b.height.toFloat() / docH) } to {
+            hwFrame = wasHw
+            smallFrame = wasSmall
+            val p = FloatArray(adj.params.size) { i -> adj.params[i] * if (adj.kind.params[i].spatial) k else 1f }
+            val out = Filters.apply(b, adj.kind, p)
+            b.recycle()
+            if (stamp != null) {
+                filterCaches[adj] = FilterCache(stamp, out)
+                parent.drawBitmap(shown(out), null, docRect, bitmapPaint) // kept: worth a GPU copy
+            } else {
+                parent.drawBitmap(out, null, docRect, bitmapPaint)
+            }
+            parent
+        }
+    }
+
+    private val filterEffects = java.util.WeakHashMap<Adjust, RenderEffect>()
+
+    // A filter kind on the GPU, or null where there is none (blur needs Android 12, the shaders Android 13).
+    private fun filterEffect(adj: Adjust): RenderEffect? {
+        filterEffects[adj]?.let { return it }
+        val p = adj.params
+        // The CPU blur is three box blurs of radius r: a Gaussian with sigma = sqrt(r(r+1)). RenderEffect takes a
+        // "radius" it turns into sigma = 0.57735 radius + 0.5 (Skia's convertRadiusToSigma).
+        fun radius(r: Float) = r.roundToInt().let { maxOf(0f, (sqrt(it * (it + 1f)) - 0.5f) / 0.57735f) }
+        val fx = when {
+            adj.kind == FilterKind.BLUR && Build.VERSION.SDK_INT >= 31 ->
+                radius(p[0]).let { RenderEffect.createBlurEffect(it, it, Shader.TileMode.CLAMP) }
+            Build.VERSION.SDK_INT < 33 -> null
+            else -> RuntimeShader(FILTER_SHADER).let { s ->
+                s.setIntUniform("kind", adj.kind.ordinal - FilterKind.SHARPEN.ordinal)
+                s.setFloatUniform("size", docW.toFloat(), docH.toFloat())
+                when (adj.kind) {
+                    FilterKind.SHARPEN -> s.setFloatUniform("a", sqrt(p[0].roundToInt().let { it * (it + 1f) }), p[1], 0f)
+                    FilterKind.MOTION -> {
+                        val t = p[1] * PI.toFloat() / 180f
+                        s.setFloatUniform("a", (p[0] / 2).roundToInt().coerceAtLeast(1).toFloat(), cos(t), sin(t))
+                    }
+                    FilterKind.NOISE -> s.setFloatUniform("a", p[0] / 100f, p[1], 0f)
+                    FilterKind.PIXELATE -> s.setFloatUniform("a", p[0].roundToInt().coerceAtLeast(1).toFloat(), 0f, 0f)
+                    else -> return null
+                }
+                RenderEffect.createRuntimeShaderEffect(s, "content")
+            }
+        } ?: return null
+        filterEffects[adj] = fx
+        return fx
     }
 
     // One RenderEffect per adjustment (an Adjust never changes; editing one makes a new one), so the shader is
