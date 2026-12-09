@@ -18,7 +18,7 @@ import kotlin.random.Random
 // spatial: the value is a distance in pixels, scaled down for the small preview.
 class FParam(val label: String, val min: Float, val max: Float, val default: Float, val spatial: Boolean = false)
 
-// matrix = done with a ColorMatrix, so it also works as a non-destructive adjustment layer.
+// matrix = done with a ColorMatrix. Matrix kinds and table kinds (Filters.table) also work as adjustment layers.
 enum class FilterKind(val label: String, val matrix: Boolean, val params: List<FParam>) {
     BRIGHTNESS("Helligkeit/Kontrast", true, listOf(FParam("Helligkeit", -100f, 100f, 0f), FParam("Kontrast", -100f, 100f, 0f))),
     HSL("Farbton/Sättigung", true, listOf(FParam("Farbton °", -180f, 180f, 0f), FParam("Sättigung", -100f, 100f, 0f), FParam("Helligkeit", -100f, 100f, 0f))),
@@ -36,6 +36,8 @@ enum class FilterKind(val label: String, val matrix: Boolean, val params: List<F
     ;
 
     fun defaults() = FloatArray(params.size) { params[it].default }
+
+    val asLayer get() = matrix || this == LEVELS || this == CURVES || this == POSTERIZE
 }
 
 object Filters {
@@ -93,20 +95,7 @@ object Filters {
         val px = IntArray(w * h)
         src.getPixels(px, 0, w, 0, 0, w, h)
         when (kind) {
-            FilterKind.LEVELS -> lut(px) { v ->
-                val t = ((v - p[0]) / maxOf(p[1] - p[0], 1f)).coerceIn(0f, 1f)
-                t.pow(1 / p[2]) * 255
-            }
-            FilterKind.CURVES -> {
-                // Smooth curve through (0,0), (64, 64+shadows), (128, 128+mids), (192, 192+highlights), (255, 255).
-                val xs = floatArrayOf(0f, 64f, 128f, 192f, 255f)
-                val ys = floatArrayOf(0f, 64 + p[0], 128 + p[1], 192 + p[2], 255f)
-                lut(px) { v -> catmull(xs, ys, v) }
-            }
-            FilterKind.POSTERIZE -> {
-                val n = p[0].roundToInt().coerceAtLeast(2) - 1
-                lut(px) { v -> (v / 255f * n).roundToInt() * 255f / n }
-            }
+            FilterKind.LEVELS, FilterKind.CURVES, FilterKind.POSTERIZE -> lut(px, table(kind, p)!!)
             FilterKind.BLUR -> premultiplied(px) { boxBlur(it, w, h, p[0].roundToInt()) }
             FilterKind.SHARPEN -> {
                 val orig = px.copyOf()
@@ -142,9 +131,38 @@ object Filters {
         return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888).copy(Bitmap.Config.ARGB_8888, true)
     }
 
-    // Same table for R, G and B; alpha stays.
-    private inline fun lut(px: IntArray, f: (Float) -> Float) {
-        val t = IntArray(256) { f(it.toFloat()).roundToInt().coerceIn(0, 255) }
+    // Table kinds: one 0..255 table for R, G and B (unpremultiplied), alpha stays. null for the other kinds.
+    // Adjustment layers use the same table on the GPU (PaintView.lutEffect) and on the CPU (applyTable).
+    fun table(kind: FilterKind, p: FloatArray): IntArray? {
+        val f: (Float) -> Float = when (kind) {
+            FilterKind.LEVELS -> ({ v ->
+                val t = ((v - p[0]) / maxOf(p[1] - p[0], 1f)).coerceIn(0f, 1f)
+                t.pow(1 / p[2]) * 255
+            })
+            FilterKind.CURVES -> {
+                // Smooth curve through (0,0), (64, 64+shadows), (128, 128+mids), (192, 192+highlights), (255, 255).
+                val xs = floatArrayOf(0f, 64f, 128f, 192f, 255f)
+                val ys = floatArrayOf(0f, 64 + p[0], 128 + p[1], 192 + p[2], 255f)
+                ({ v -> catmull(xs, ys, v) })
+            }
+            FilterKind.POSTERIZE -> {
+                val n = p[0].roundToInt().coerceAtLeast(2) - 1
+                ({ v -> (v / 255f * n).roundToInt() * 255f / n })
+            }
+            else -> return null
+        }
+        return IntArray(256) { f(it.toFloat()).roundToInt().coerceIn(0, 255) }
+    }
+
+    // The table applied to a mutable bitmap in place.
+    fun applyTable(b: Bitmap, t: IntArray) {
+        val px = IntArray(b.width * b.height)
+        b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+        lut(px, t)
+        b.setPixels(px, 0, b.width, 0, 0, b.width, b.height)
+    }
+
+    private fun lut(px: IntArray, t: IntArray) {
         for (i in px.indices) {
             val c = px[i]
             px[i] = (c and 0xFF000000.toInt()) or (t[c shr 16 and 255] shl 16) or (t[c shr 8 and 255] shl 8) or t[c and 255]

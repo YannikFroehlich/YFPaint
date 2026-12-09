@@ -3287,7 +3287,7 @@ class MainActivity : Activity() {
             "Filter" to FILTER_EFFECTS.map(::filterTile),
             "Bild" to listOf(
                 Tile("Einstellungs\u00ADebene", R.drawable.ic_layers) { // soft hyphen: breaks there in the tile
-                    gridMenu(anchor, listOf("Neue Einstellungsebene" to FilterKind.entries.filter { it.matrix }.map { k ->
+                    gridMenu(anchor, listOf("Neue Einstellungsebene" to FilterKind.entries.filter { it.asLayer }.map { k ->
                         Tile(k.label, picture = filterSample(k)) {
                             if (k.params.isEmpty()) pv.addAdjustment(k, FloatArray(0))
                             else filterDialog(k, whole = true, start = k.defaults()) { pv.addAdjustment(k, it) }
