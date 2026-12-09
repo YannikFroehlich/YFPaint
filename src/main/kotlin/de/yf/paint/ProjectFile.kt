@@ -138,7 +138,6 @@ fun readProject(input: InputStream): PaintView.Project {
             }
             if (o.has("adjust")) {
                 val kind = FilterKind.valueOf(o.getString("adjust"))
-                require(kind.asLayer) { "Einstellungsebene ${kind.name} gibt es nicht" }
                 val ps = o.getJSONArray("adjustParams")
                 require(ps.length() == kind.params.size) { "Einstellungsebene $i: falsche Werte" }
                 adjust = PaintView.Adjust(kind, FloatArray(ps.length()) { k ->
