@@ -66,9 +66,11 @@ fun writeLayersZip(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
 // --- PSD ---
 
 // One layer in the PSD: pixels, or (pixels == null) a full layer of one color, used for the paper.
+// section != 0: no pixels, a group marker as Photoshop's "lsct" type: 1 = group (open), 2 = group (closed), both
+// above the group's layers and holding its settings; 3 = the end marker below them.
 private class PsdLayer(
     val name: String, val pixels: Bitmap?, val color: Int, val opacity: Float, val blend: BlendMode,
-    val clip: Boolean, val visible: Boolean, val lockAlpha: Boolean,
+    val clip: Boolean, val visible: Boolean, val lockAlpha: Boolean, val section: Int = 0,
 )
 
 // PackBits as Photoshop writes it: a run of 3 or more equal bytes as (1 - n, byte), everything else as literal
@@ -111,20 +113,33 @@ private fun rle(plane: ByteArray, w: Int, h: Int): Pair<ByteArray, ByteArray> {
 }
 
 // Photoshop file, 8 bit RGB, RLE compressed like Photoshop's own files. Every layer covers the whole canvas; masks
-// are applied to the pixels, adjustment layers and groups are left out. The paper becomes the bottom layer "Papier".
+// are applied to the pixels, adjustment layers are left out. Groups become Photoshop groups (one level, like here);
+// a group's blend mode stays as it is, which composites the group on its own like here (not "pass through").
+// The paper becomes the bottom layer "Papier".
 // All channels are compressed in memory first, because the layer records before them need their sizes.
 fun writePsd(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
     val w = p.w
     val h = p.h
     val n = w * h
-    val layers = listOf(PsdLayer("Papier", null, p.paper, 1f, BlendMode.SRC_OVER, false, true, false)) +
-        p.layers.mapNotNull { l ->
-            // Groups are left out: a group's visibility and opacity go into its layers, its blend mode is lost.
-            val g = l.group
-            shownPixels(l)?.let {
-                PsdLayer(l.name, it, 0, l.opacity * (g?.opacity ?: 1f), l.blend, l.clip, l.visible && g?.visible != false, l.lockAlpha)
+    // Bottom first: the end marker, the group's layers, then the group itself.
+    val layers = arrayListOf(PsdLayer("Papier", null, p.paper, 1f, BlendMode.SRC_OVER, false, true, false))
+    var open: PaintView.Group? = null
+    fun close() {
+        val g = open ?: return
+        layers += PsdLayer(g.name, null, 0, g.opacity, g.blend, false, g.visible, false, if (g.collapsed) 2 else 1)
+        open = null
+    }
+    for (l in p.layers) {
+        if (l.group !== open) {
+            close()
+            l.group?.let {
+                layers += PsdLayer("</Layer group>", null, 0, 1f, BlendMode.SRC_OVER, false, true, false, 3)
+                open = it
             }
         }
+        shownPixels(l)?.let { layers += PsdLayer(l.name, it, 0, l.opacity, l.blend, l.clip, l.visible, l.lockAlpha) }
+    }
+    close()
     fun pascal(s: String): ByteArray {
         val b = s.take(255).map { c -> if (c.code in 32..255) c.code.toByte() else '?'.code.toByte() }.toByteArray()
         val size = (1 + b.size + 3) / 4 * 4
@@ -153,11 +168,30 @@ fun writePsd(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
             rle(plane, w, h)
         }
     }
-    val channels = layers.map { planes(it.pixels, it.color, intArrayOf(24, 16, 8, 0)) }
+    // Group markers have no pixels: an empty rectangle and four empty channels.
+    val channels = layers.map { if (it.section != 0) null else planes(it.pixels, it.color, intArrayOf(24, 16, 8, 0)) }
     val mergedPlanes = planes(merged, 0, intArrayOf(16, 8, 0))
-    val extras = layers.map { pascal(it.name) + luni(it.name) }
+    // Group markers: "lsct" with the type and, for the group itself, its blend mode.
+    fun lsct(l: PsdLayer): ByteArray {
+        if (l.section == 0) return ByteArray(0)
+        val o = java.io.ByteArrayOutputStream()
+        DataOutputStream(o).apply {
+            writeBytes("8BIMlsct")
+            if (l.section == 3) {
+                writeInt(4)
+                writeInt(3)
+            } else {
+                writeInt(12)
+                writeInt(l.section)
+                writeBytes("8BIM")
+                writeBytes(PSD_BLENDS[l.blend] ?: "norm")
+            }
+        }
+        return o.toByteArray()
+    }
+    val extras = layers.map { pascal(it.name) + luni(it.name) + lsct(it) }
     val recordSize = extras.map { 16 + 2 + 4 * 6 + 4 + 4 + 4 + 4 + 8 + it.size }
-    val dataSize = channels.sumOf { ch -> ch.sumOf { (c, d) -> 2L + c.size + d.size } }
+    val dataSize = channels.sumOf { ch -> ch?.sumOf { (c, d) -> 2L + c.size + d.size } ?: (4 * 2L) }
     val rawInfo = 2L + recordSize.sum() + dataSize
     val layerInfo = rawInfo + rawInfo % 2
     DataOutputStream(BufferedOutputStream(out, 1 shl 16)).use { d ->
@@ -175,28 +209,32 @@ fun writePsd(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
         d.writeInt(layerInfo.toInt())
         d.writeShort(layers.size)
         layers.forEachIndexed { i, l ->
-            d.writeInt(0); d.writeInt(0); d.writeInt(h); d.writeInt(w)
+            val ch = channels[i]
+            d.writeInt(0); d.writeInt(0); d.writeInt(if (ch == null) 0 else h); d.writeInt(if (ch == null) 0 else w)
             d.writeShort(4)
             intArrayOf(-1, 0, 1, 2).forEachIndexed { c, id ->
-                val (counts, data) = channels[i][c]
                 d.writeShort(id)
-                d.writeInt(2 + counts.size + data.size)
+                d.writeInt(ch?.get(c)?.let { (counts, data) -> 2 + counts.size + data.size } ?: 2)
             }
             d.writeBytes("8BIM")
             d.writeBytes(PSD_BLENDS[l.blend] ?: "norm")
             d.writeByte((l.opacity * 255).toInt())
             d.writeByte(if (l.clip) 1 else 0)
-            d.writeByte((if (l.lockAlpha) 1 else 0) or (if (l.visible) 0 else 2))
+            // 0x18 on group markers: "pixel data irrelevant", as Photoshop writes them.
+            d.writeByte((if (l.lockAlpha) 1 else 0) or (if (l.visible) 0 else 2) or (if (l.section != 0) 0x18 else 0))
             d.writeByte(0)
             d.writeInt(8 + extras[i].size)
             d.writeInt(0) // layer mask data
             d.writeInt(0) // blending ranges
             d.write(extras[i])
         }
-        for (ch in channels) for ((counts, data) in ch) {
-            d.writeShort(1) // RLE
-            d.write(counts)
-            d.write(data)
+        for (ch in channels) {
+            if (ch == null) repeat(4) { d.writeShort(0) } // raw, no rows
+            else for ((counts, data) in ch) {
+                d.writeShort(1) // RLE
+                d.write(counts)
+                d.write(data)
+            }
         }
         if (rawInfo % 2 == 1L) d.writeByte(0)
         d.writeInt(0) // global layer mask info
@@ -255,7 +293,8 @@ private fun DataInputStream.plane(compression: Int, w: Int, h: Int, counts: IntA
     return out
 }
 
-// Photoshop file (8 bit RGB, raw or RLE) as a project: each pixel layer becomes a layer, groups are flattened away.
+// Photoshop file (8 bit RGB, raw or RLE) as a project: each pixel layer becomes a layer. Groups stay groups, one
+// level: a group around another group is dropped (its layers keep no group of it, its settings are lost).
 // Without layers the merged picture becomes the only layer. Sizes are checked before anything is allocated.
 fun readPsd(input: InputStream): PaintView.Project {
     val c = Counting(BufferedInputStream(input, 1 shl 16))
@@ -281,7 +320,7 @@ fun readPsd(input: InputStream): PaintView.Project {
             require(count <= 1000) { "zu viele Ebenen" }
             class Rec(
                 val r: Rect, val ch: List<Pair<Int, Long>>, val blend: String, val opacity: Int, val clip: Boolean,
-                val flags: Int, var name: String, var divider: Boolean,
+                val flags: Int, var name: String, var section: Int,
             )
             val recs = List(count) {
                 val top = d.readInt(); val left = d.readInt(); val bottom = d.readInt(); val right = d.readInt()
@@ -301,7 +340,7 @@ fun readPsd(input: InputStream): PaintView.Project {
                 val nameLen = d.readUnsignedByte()
                 var name = String(ByteArray(nameLen).also { d.readFully(it) }, Charsets.ISO_8859_1)
                 d.skipFully(((1 + nameLen + 3) / 4 * 4 - 1 - nameLen).toLong())
-                var divider = false
+                var section = 0 // lsct type: 1, 2 = group (open, closed), 3 = end marker below its layers
                 while (extraEnd - c.pos >= 12) {
                     d.key() // 8BIM / 8B64
                     val key = d.key()
@@ -313,18 +352,19 @@ fun readPsd(input: InputStream): PaintView.Project {
                             val chars = d.readInt()
                             if (chars in 0..((len - 4) / 2)) name = String(CharArray(chars) { d.readChar() })
                         }
-                        "lsct" -> if (len >= 4) divider = d.readInt() != 0
+                        "lsct" -> if (len >= 4) section = d.readInt()
                     }
                     d.skipFully(end - c.pos)
                 }
                 d.skipFully(extraEnd - c.pos)
-                Rec(Rect(left, top, right, bottom), ch, blend, opacity, clip, flags, name, divider)
+                Rec(Rect(left, top, right, bottom), ch, blend, opacity, clip, flags, name, section)
             }
             val blends = PSD_BLENDS.entries.associate { (k, v) -> v to k }
+            val starts = ArrayList<Int>() // layers.size at each open end marker, innermost last
             for (rec in recs) {
                 val rw = rec.r.width()
                 val rh = rec.r.height()
-                val keep = !rec.divider && rw >= 0 && rh >= 0 && rw.toLong() * rh <= MAX_PIXELS
+                val keep = rec.section == 0 && rw >= 0 && rh >= 0 && rw.toLong() * rh <= MAX_PIXELS
                 var px: IntArray? = null
                 for ((id, len) in rec.ch) {
                     val start = c.pos
@@ -338,6 +378,24 @@ fun readPsd(input: InputStream): PaintView.Project {
                         for (k in p.indices) p[k] = (p[k] and mask) or ((bytes[k].toInt() and 255) shl shift)
                     }
                     d.skipFully(start + len - c.pos)
+                }
+                when (rec.section) {
+                    3 -> starts += layers.size
+                    1, 2 -> {
+                        // The group's layers are those since its end marker. One that already has a group lies in a
+                        // group inside this one; then this group is dropped, so every group stays in one piece.
+                        val from = starts.removeLastOrNull()
+                        val mine = from?.let { layers.subList(it, layers.size) }.orEmpty()
+                        if (mine.isNotEmpty() && mine.all { it.group == null }) {
+                            val g = PaintView.Group(rec.name.ifBlank { "Gruppe" }).apply {
+                                opacity = rec.opacity / 255f
+                                blend = blends[rec.blend] ?: BlendMode.SRC_OVER // "pass" (pass through) as normal
+                                visible = rec.flags and 2 == 0
+                                collapsed = rec.section == 2
+                            }
+                            for (l in mine) l.group = g
+                        }
+                    }
                 }
                 if (!keep) continue
                 require(layers.size < MAX_LAYERS) { "mehr als $MAX_LAYERS Ebenen" }
