@@ -54,10 +54,34 @@ class TaperTest {
 
     @Test
     fun tapIsADotAndOtherBrushesKeepTheirWidth() {
-        assertEquals("small, pressure can't make it smaller", 0.3f * size, widths(0).single(), 0.001f)
+        // At larger brush sizes where the taper curve is above 1 px, a tap matches the shortest tapered line.
+        val big = 40f
+        fun bigWidths(len: Int): List<Float> {
+            val pts = MutableList(len + 1) { PaintView.Point(it.toFloat(), 0f, 0.5f) }
+            taper(pts, brush, big)
+            return pts.map { brush.width(big, it, Curves()) }
+        }
+        val bigDot = bigWidths(0).single()
+        val bigShort = bigWidths(20).max()
+        assertEquals("tap matches shortest tapered line", bigShort, bigDot, 0.001f)
+        // Monotonic peak width across taps, micro-drags, and short lines: never thicker than a longer line.
+        var prev = bigDot
+        for (len in listOf(4, 10, 20, 40, 80, 200)) {
+            val w = bigWidths(len).max()
+            assertTrue("length $len ($w) >= previous ($prev)", w >= prev - 0.001f)
+            prev = w
+        }
+        // At small brush sizes, a stationary tap stays visible (~1.3 px) while still much smaller than the old 30% dot.
+        val smallDot = widths(0).single()
+        assertTrue("small-brush tap is visible and slim ($smallDot)", smallDot in 1.2f..1.5f)
+        // A tiny drag under size/2 tapers at its ends instead of forming a thick blunt capsule.
+        val tiny = widths(4)
+        assertTrue("tiny drag tapers at ends", tiny.first() < tiny[tiny.size / 2] && tiny.last() < tiny[tiny.size / 2])
+        assertTrue("tiny drag stays thin", tiny.max() <= widths(6).max() + 0.001f)
         assertEquals(size, widths(0, brush.copy(taperIn = 0f)).single(), 0f)
         val pressed = brush.copy(pressureSize = 0.9f)
         assertEquals(pressed.width(size, PaintView.Point(0f, 0f, 0.5f), Curves()), widths(0, pressed).single(), 0f)
+        assertEquals("pressure disabled behaves like pressureSize=0", smallDot, widths(0, pressed.copy(usePressure = false)).single(), 0.001f)
         assertTrue(widths(400, brush.copy(taperIn = 0f, taperOut = 0f)).all { it == size })
         assertTrue("only the end", widths(400, brush.copy(taperIn = 0f)).let { it.first() == size && it.last() < 0.5f })
     }

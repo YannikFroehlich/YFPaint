@@ -168,8 +168,8 @@ fun smoothLast(raw: List<PaintView.Point>, out: MutableList<PaintView.Point>, sm
 private const val TAPER_WIDTHS = 30f
 // Thinnest width factor. Not 0, which Paint draws as a hairline.
 private const val MIN_TAPER = 0.03f
-// Width factor of a tap with a brush that is thin at both ends and whose width pressure doesn't change (Schwungstift).
-private const val TAP_DOT = 0.3f
+// Minimum document-pixel diameter of a stationary tap dot so a single drawPoint stays visible (sub-pixel circles fade out).
+private const val MIN_TAP_PX = 1.3f
 
 // Width factor (Point.k) at distance d from a stroke's end that gets thin, taper = Brush.taperIn or taperOut. Rises
 // fast at the tip and levels off, so the stroke swells like a lens.
@@ -179,7 +179,9 @@ private fun taperAt(d: Float, taper: Float, size: Float): Float {
 }
 
 // Makes both ends of a line thin, as the brush asks for. A line too short for that gets shorter ends and stays
-// thinner in between; a tap is a dot, full size or TAP_DOT. Not for smudge: it is already drawn into its layer while the pen moves.
+// thinner in between; a tap is a dot, full size or (when thin at both ends without pressure) matching the peak width
+// at the tap boundary so a tap is never thicker than a short line. Not for smudge: it is already drawn into its layer
+// while the pen moves.
 // drawing = the pen is still down: the line looks as if it ended here, so lifting the pen changes nothing, and it is no
 // tap yet. Returns the index of the first point that changed, pts.size if none did.
 fun taper(pts: MutableList<PaintView.Point>, b: Brush, size: Float, drawing: Boolean = false): Int {
@@ -187,13 +189,19 @@ fun taper(pts: MutableList<PaintView.Point>, b: Brush, size: Float, drawing: Boo
     val at = FloatArray(pts.size)
     for (i in 1..pts.lastIndex) at[i] = at[i - 1] + hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
     val len = at.last()
-    val fit = minOf(1f, len / ((b.taperIn + b.taperOut) * TAPER_WIDTHS * size))
+    val total = (b.taperIn + b.taperOut) * TAPER_WIDTHS * size
+    val fit = minOf(1f, len / total)
     val most = sin(fit * PI.toFloat() / 2)
-    val dot = if (b.pressureSize == 0f && b.taperIn > 0f && b.taperOut > 0f) TAP_DOT else 1f
+    val tapLen = size / 2
+    val bothFixed = (!b.usePressure || b.pressureSize == 0f) && b.taperIn > 0f && b.taperOut > 0f
+    val dot = if (bothFixed) sin(minOf(1f, tapLen / total) * PI.toFloat() / 2).coerceAtLeast(MIN_TAPER) else 1f
+    val flatTap = !drawing && len < if (bothFixed) dot * size else tapLen
+    val tapK = if (bothFixed) maxOf(dot, minOf(1f, MIN_TAP_PX / size)) else 1f
+    val peak = if (!drawing && bothFixed && len < tapLen) dot else most
     var first = pts.size
     for (i in pts.indices) {
-        val k = if (!drawing && len < size / 2) dot
-        else (most * taperAt(at[i], b.taperIn * fit, size) * taperAt(len - at[i], b.taperOut * fit, size)).coerceAtLeast(MIN_TAPER)
+        val k = if (flatTap) tapK
+        else (peak * taperAt(at[i], b.taperIn * fit, size) * taperAt(len - at[i], b.taperOut * fit, size)).coerceAtLeast(MIN_TAPER)
         if (pts[i].k == k) continue
         pts[i] = pts[i].let { PaintView.Point(it.x, it.y, it.p, it.tilt, it.v, k) }
         first = minOf(first, i)
