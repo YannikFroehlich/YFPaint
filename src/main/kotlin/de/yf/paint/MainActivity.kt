@@ -1016,11 +1016,17 @@ class MainActivity : Activity() {
     private val ON_ACCENT get() = getColor(R.color.on_accent)
     private val DANGER get() = getColor(R.color.danger)
     private fun night() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-    // Phone: smaller buttons, drawing tools in a second row at the bottom. Read when the UI is built.
-    // ponytail: not rebuilt when a foldable opens; rebuild in onConfigurationChanged if that matters.
+    // Phone: smaller buttons. Read when the UI is built; onConfigurationChanged rebuilds it when this changes (a
+    // foldable opened or closed, a DeX window resized past the line).
     private val compact get() = resources.configuration.smallestScreenWidthDp < 600
+    // Phone upright: the drawing tools get a second row at the bottom. Lying (landscape), the window is too low for
+    // two rows, so they join the top row as on a tablet (which scrolls sideways if it is too narrow for them).
+    private val toolsBelow get() = compact && resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE
     // Dark mode the toolbars were built for; onConfigurationChanged rebuilds them when it changes.
     private var builtNight = false
+    // Layout the toolbars were built for (compact, toolsBelow); onConfigurationChanged rebuilds them when it changes.
+    private var builtLayout = listOf<Boolean>()
+    private fun layoutKey() = listOf(compact, toolsBelow)
     private lateinit var wet: WetLayer
     // Gallery: every picture is pictures/<id>.yfpaint with a thumbnail <id>.png and timelapse frames in <id>-frames/.
     // The current one is autosaved; its id is in the prefs.
@@ -1320,6 +1326,8 @@ class MainActivity : Activity() {
     // fails on the hardware-only canvas overlay); the rebuild waits for it, a frame at most.
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        // Folded, unfolded or turned: new toolbars at once, without the crossfade (the old picture has another size).
+        if (layoutKey() != builtLayout) return buildUi()
         if (night() == builtNight) return
         val decor = window.decorView
         if (!hasWindowFocus() || decor.width == 0 || !ValueAnimator.areAnimatorsEnabled()) return buildUi()
@@ -1361,6 +1369,7 @@ class MainActivity : Activity() {
     // wet layer and the reference picture are kept and moved into the new layout.
     private fun buildUi() {
         builtNight = night()
+        builtLayout = layoutKey()
         window.setBackgroundDrawable(ColorDrawable(BG))
         window.statusBarColor = BG
         window.navigationBarColor = BG
@@ -1795,15 +1804,15 @@ class MainActivity : Activity() {
             setPadding(margin, gap, margin, gap)
             addView(left)
             addView(Space(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f).apply { marginStart = gap })
-            // Phone: the drawing tools get their own row at the bottom.
-            if (!compact) {
+            // Phone upright: the drawing tools get their own row at the bottom.
+            if (!toolsBelow) {
                 addView(middle)
                 addView(Space(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f).apply { marginEnd = gap })
             }
             addView(right)
         }
         val top = scroller(topRow)
-        val bottom = if (compact) scroller(LinearLayout(this).apply {
+        val bottom = if (toolsBelow) scroller(LinearLayout(this).apply {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(margin, gap, margin, gap)
             addView(middle)
@@ -1912,7 +1921,7 @@ class MainActivity : Activity() {
         // The picture fits between the toolbars: rail on the left (40 dp + 2 × 8 dp padding), toolbar row on top and,
         // on a phone, the tools row at the bottom.
         val belowTop = rowH
-        val aboveBottom = if (compact) rowH else margin
+        val aboveBottom = if (toolsBelow) rowH else margin
         val normalLeft = 2 * margin + (56 * dp).toInt()
         val exitFullscreen = island().apply {
             background = rounded((SURFACE and 0xFFFFFF) or 0xCC000000.toInt(), 16f, BORDER)
