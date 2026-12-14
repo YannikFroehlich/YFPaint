@@ -104,6 +104,8 @@ private const val REQ_PSD = 6
 private const val REQ_ZIP = 7
 private const val REQ_BACKUP = 8
 private const val REQ_RESTORE = 9
+private const val REQ_LIB_EXPORT = 10
+private const val REQ_LIB_IMPORT = 11
 // Gallery files that go into a backup, relative to the pictures folder. Restore accepts nothing else (no paths
 // outside the folder, no other files).
 // The gallery's order (GallerySort.key) in the tools prefs, and each order's icon in the sort menu.
@@ -1734,6 +1736,7 @@ class MainActivity : Activity() {
                     Tile("Sichern (ZIP)", R.drawable.ic_archive) { requestBackup() },
                     Tile("Wieder\u00ADherstellen", R.drawable.ic_archive_restore) { requestRestore() },
                 ),
+                "Pinsel und Paletten" to libraryTiles {},
             ), footer = listOf(Tile("Einstellungen…", R.drawable.ic_settings) { settings() }))
         }
         refresh()
@@ -5786,10 +5789,13 @@ class MainActivity : Activity() {
                     layoutParams = (layoutParams as LinearLayout.LayoutParams).apply { marginStart = (8 * dp).toInt(); marginEnd = 0 }
                 })
                 addView(iconButton(R.drawable.ic_archive, "Galerie sichern oder wiederherstellen") { anchor ->
-                    gridMenu(anchor, listOf("Galerie" to listOf(
-                        Tile("Sichern (ZIP)", R.drawable.ic_archive) { dialog.dismiss(); requestBackup() },
-                        Tile("Wieder\u00ADherstellen", R.drawable.ic_archive_restore) { dialog.dismiss(); requestRestore() },
-                    )), columns = 2)
+                    gridMenu(anchor, listOf(
+                        "Galerie" to listOf(
+                            Tile("Sichern (ZIP)", R.drawable.ic_archive) { dialog.dismiss(); requestBackup() },
+                            Tile("Wieder\u00ADherstellen", R.drawable.ic_archive_restore) { dialog.dismiss(); requestRestore() },
+                        ),
+                        "Pinsel und Paletten" to libraryTiles { dialog.dismiss() },
+                    ), columns = 2)
                 }.apply {
                     background = rounded(Color.TRANSPARENT, 10f, BORDER)
                     layoutParams = (layoutParams as LinearLayout.LayoutParams).apply { marginStart = (8 * dp).toInt(); marginEnd = 0 }
@@ -6250,6 +6256,86 @@ class MainActivity : Activity() {
         )
     }
 
+    // Own brushes, palettes and gradients as a file (Library), for another device. before: e.g. closes the gallery.
+    private fun libraryTiles(before: () -> Unit) = listOf(
+        Tile("Exportieren", R.drawable.ic_upload) {
+            before()
+            val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.GERMANY).format(java.util.Date())
+            startActivityForResult(
+                Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/json")
+                    .putExtra(Intent.EXTRA_TITLE, "YFPaint-Pinsel-$date.json"),
+                REQ_LIB_EXPORT,
+            )
+        },
+        Tile("Importieren", R.drawable.ic_archive_restore) {
+            before()
+            startActivityForResult(
+                Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
+                REQ_LIB_IMPORT,
+            )
+        },
+    )
+
+    private fun currentLibrary() = Library(
+        customBrushes.toList(),
+        palettes.map { NamedPalette(it.name, it.colors.toMutableList()) },
+        customGradients.toList(),
+    )
+
+    // Adds what a library brings and isn't here yet (mergeByName) and says what came in. UI thread.
+    private fun mergeLibrary(lib: Library): String {
+        val brushes = mergeByName(customBrushes, lib.brushes, { it.name }, { a, b -> a.copy(name = "") == b.copy(name = "") },
+            { b, n -> b.copy(name = n) }, Brushes.presets.map { it.name }.toSet())
+        val pals = mergeByName(palettes, lib.palettes, { it.name }, { a, b -> a.colors == b.colors },
+            { p, n -> NamedPalette(n, p.colors.toMutableList()) })
+        val grads = mergeByName(customGradients, lib.gradients, { it.name }, { a, b -> a.spec.normalized == b.spec.normalized },
+            { g, n -> g.copy(name = n) }, Gradients.PRESETS.map { it.name }.toSet())
+        if (brushes.isNotEmpty()) { customBrushes += brushes; storeCustomBrushes() }
+        if (pals.isNotEmpty()) { palettes += pals; storePalette() }
+        if (grads.isNotEmpty()) { customGradients += grads; storeGradients() }
+        val parts = listOfNotNull(
+            brushes.size.takeIf { it > 0 }?.let { "$it Pinsel" },
+            pals.size.takeIf { it > 0 }?.let { if (it == 1) "1 Palette" else "$it Paletten" },
+            grads.size.takeIf { it > 0 }?.let { if (it == 1) "1 Verlauf" else "$it Verläufe" },
+        )
+        return if (parts.isEmpty()) "Pinsel und Paletten: nichts Neues" else "Neu: " + parts.joinToString(", ")
+    }
+
+    private fun exportLibrary(uri: Uri) {
+        val text = currentLibrary().encode()
+        background("Pinsel und Paletten exportiert", "Exportieren fehlgeschlagen") {
+            contentResolver.openOutputStream(uri, "wt")?.use { it.write(text.toByteArray()) } ?: error("Datei nicht beschreibbar")
+        }
+    }
+
+    private fun importLibrary(uri: Uri) {
+        thread {
+            val lib = runCatching {
+                val bytes = contentResolver.openInputStream(uri)?.use { readLimited(it, Library.MAX_BYTES) } ?: error("Datei nicht lesbar")
+                Library.decode(String(bytes))
+            }
+            runOnUiThread {
+                lib.onSuccess { note(mergeLibrary(it), long = true) }
+                    .onFailure { note("Importieren fehlgeschlagen: ${it.message ?: it.javaClass.simpleName}", long = true) }
+            }
+        }
+    }
+
+    // The rest of input, at most max bytes (else it throws): for small untrusted files.
+    private fun readLimited(input: java.io.InputStream, max: Long): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(1 shl 16)
+        var total = 0L
+        while (true) {
+            val r = input.read(buf)
+            if (r < 0) break
+            total += r
+            require(total <= max) { "Datei ist zu groß" }
+            out.write(buf, 0, r)
+        }
+        return out.toByteArray()
+    }
+
     private fun requestRestore() = startActivityForResult(
         Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
         REQ_RESTORE,
@@ -6280,6 +6366,7 @@ class MainActivity : Activity() {
     // current picture's save, so the backup has its latest state.
     private fun backupGallery(uri: Uri) {
         saveAutosave()
+        val library = currentLibrary().takeIf { !it.isEmpty }?.encode()
         autosaveQueue.execute {
             val message = try {
                 var n = 0
@@ -6287,6 +6374,11 @@ class MainActivity : Activity() {
                     java.util.zip.ZipOutputStream(out.buffered()).use { zip ->
                         // The files are PNG/JPEG/zip already; stronger compression only costs time.
                         zip.setLevel(1)
+                        if (library != null) {
+                            zip.putNextEntry(java.util.zip.ZipEntry(Library.LIBRARY_ENTRY))
+                            zip.write(library.toByteArray())
+                            zip.closeEntry()
+                        }
                         for (f in picturesDir.walkTopDown()) {
                             val name = f.relativeTo(picturesDir).invariantSeparatorsPath
                             if (!f.isFile || !BACKUP_NAME.matches(name)) continue
@@ -6310,6 +6402,7 @@ class MainActivity : Activity() {
     // file names are written, each through a temp file, each below MAX_BACKUP_ENTRY.
     private fun restoreGallery(uri: Uri) {
         autosaveQueue.execute {
+            var library: Library? = null
             val message = try {
                 val existing = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
                     .map { it.nameWithoutExtension }.toSet()
@@ -6319,6 +6412,11 @@ class MainActivity : Activity() {
                     java.util.zip.ZipInputStream(input.buffered()).use { zip ->
                         for (e in generateSequence { zip.nextEntry }) {
                             val name = e.name
+                            if (name == Library.LIBRARY_ENTRY) {
+                                // Broken or too large: the pictures still come back.
+                                library = runCatching { Library.decode(String(readLimited(zip, Library.MAX_BYTES))) }.getOrNull()
+                                continue
+                            }
                             if (e.isDirectory || !BACKUP_NAME.matches(name)) continue
                             val isPicture = name.endsWith(".yfpaint") && '/' !in name // not its versions
                             if (name.takeWhile { it.isDigit() } in existing) {
@@ -6352,9 +6450,15 @@ class MainActivity : Activity() {
                 require(added + skipped > 0) { "keine YF-Paint-Galerie" }
                 "${pictures(added)} wiederhergestellt" + if (skipped > 0) ", ${pictures(skipped)} schon vorhanden" else ""
             } catch (e: Throwable) {
+                library = null
                 "Wiederherstellen fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}"
             }
-            runOnUiThread { note(message, long = true) }
+            val lib = library
+            runOnUiThread {
+                // Own brushes and palettes of the backup are merged like an import (nothing replaced).
+                val extra = lib?.let { mergeLibrary(it).takeUnless { m -> m.endsWith("nichts Neues") } }
+                note(listOfNotNull(message, extra).joinToString(" · "), long = true)
+            }
         }
     }
 
@@ -6469,6 +6573,8 @@ class MainActivity : Activity() {
             REQ_IMPORT -> importImage(uri, "Import")
             REQ_BACKUP -> backupGallery(uri)
             REQ_RESTORE -> restoreGallery(uri)
+            REQ_LIB_EXPORT -> exportLibrary(uri)
+            REQ_LIB_IMPORT -> importLibrary(uri)
             REQ_REFERENCE -> background("Referenzbild geöffnet", "Öffnen fehlgeschlagen") {
                 val b = decodeImage(uri, 2048, 2048)
                 refFile.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
