@@ -106,7 +106,15 @@ private const val REQ_BACKUP = 8
 private const val REQ_RESTORE = 9
 // Gallery files that go into a backup, relative to the pictures folder. Restore accepts nothing else (no paths
 // outside the folder, no other files).
-private val BACKUP_NAME = Regex("""\d+(\.yfpaint|\.png|\.name|-frames/\d+\.jpg|-versions/\d+\.(yfpaint|png|name))""")
+// The gallery's order (GallerySort.key) in the tools prefs, and each order's icon in the sort menu.
+private const val GALLERY_SORT_KEY = "gallerySort"
+private val SORT_ICONS = mapOf(
+    GallerySort.MODIFIED to R.drawable.ic_history,
+    GallerySort.CREATED to R.drawable.ic_file_plus,
+    GallerySort.NAME to R.drawable.ic_text,
+    GallerySort.SIZE to R.drawable.ic_resize,
+)
+private val BACKUP_NAME = Regex("""\d+(\.yfpaint|\.png|\.name|\.stack|-frames/\d+\.jpg|-versions/\d+\.(yfpaint|png|name))""")
 // Versions: one when you leave a changed picture (other picture, app in background) and at most every
 // VERSION_EVERY_MS while painting. The newest MAX_AUTO_VERSIONS automatic ones are kept, named ones until deleted.
 private const val VERSION_EVERY_MS = 10 * 60_000L
@@ -2422,7 +2430,7 @@ class MainActivity : Activity() {
     }
 
     private fun layerRowKey(l: PaintView.Layer, i: Int) = listOf<Any?>(
-        i, i == paintView.active, l.name, l.opacity, l.blend, l.visible, l.lockAlpha, l.clip,
+        i, i == paintView.active, l.name, l.opacity, l.blend, l.visible, l.lockAlpha, l.reference, l.clip,
         l.group != null, l.mask != null, paintView.editMask && i == paintView.active,
         l.adjust?.kind, l.effects?.active == true, paintView.paper, paintView.docW, paintView.docH,
     )
@@ -2768,6 +2776,7 @@ class MainActivity : Activity() {
             "${(l.opacity * 100).roundToInt()} %",
             blendName(l.blend).takeIf { l.blend != BlendMode.SRC_OVER },
             "gesperrt".takeIf { l.lockAlpha },
+            "Referenz".takeIf { l.reference },
             "Schnittmaske".takeIf { l.clip },
             "Effekte".takeIf { l.effects?.active == true },
             l.mask?.let { if (paintView.editMask && i == paintView.active) "Maske (wird bearbeitet)" else "Maske" },
@@ -2807,6 +2816,15 @@ class MainActivity : Activity() {
                 }.takeIf { l.adjust == null },
                 Tile("Transparenz sperren", R.drawable.ic_lock, selected = l.lockAlpha) {
                     layerSetting(l, if (l.lockAlpha) "Transparenz entsperren" else "Transparenz sperren", l.lockAlpha, !l.lockAlpha) { l.lockAlpha = it }
+                }.takeIf { l.adjust == null },
+                // Only one reference: marking this layer unmarks the old one in the same undo step.
+                Tile("Als Referenz", R.drawable.ic_wand, selected = l.reference) {
+                    val prev = pv.layers.firstOrNull { it.reference && it !== l }
+                    layerSetting(l, if (l.reference) "Referenz aus" else "Als Referenz", l.reference, !l.reference) {
+                        l.reference = it
+                        if (prev != null) prev.reference = !it
+                    }
+                    if (l.reference) note("Füllen und Zauberstab folgen jetzt den Linien von „${l.name}“")
                 }.takeIf { l.adjust == null },
                 Tile("Schnittmaske", R.drawable.ic_clip, selected = l.clip) {
                     layerSetting(l, if (l.clip) "Schnittmaske aus" else "Schnittmaske an", l.clip, !l.clip) { l.clip = it }
@@ -4591,7 +4609,7 @@ class MainActivity : Activity() {
         }
         fun gap(v: View) = v.apply { setPadding(0, (6 * dp).toInt(), 0, (6 * dp).toInt()) }
         slider("Füllen & Zauberstab · Toleranz", paintView.fillTolerance) { paintView.fillTolerance = it }
-        box.addView(gap(switchRow("Bild als Ganzes füllen", paintView.fillAll, "Liest alle sichtbaren Ebenen (Füllen, Zauberstab, Farbbereich)") { paintView.fillAll = it }))
+        box.addView(gap(switchRow("Bild als Ganzes füllen", paintView.fillAll, "Liest alle sichtbaren Ebenen (Füllen, Zauberstab, Farbbereich), außer eine Ebene ist als Referenz markiert") { paintView.fillAll = it }))
         box.addView(gap(switchRow("Klonstempel · Alle Ebenen", paintView.cloneAll, "Liest alle sichtbaren Ebenen statt nur die aktive") { paintView.cloneAll = it }))
         box.addView(gap(switchRow("Klonstempel · Abstand behalten", paintView.cloneAligned, "Aus: jeder Strich beginnt wieder an der Quelle") { paintView.cloneAligned = it }))
         box.addView(gap(switchRow("Rechteck und Ellipse gefüllt", paintView.shapeFill) { paintView.shapeFill = it }))
@@ -5477,23 +5495,31 @@ class MainActivity : Activity() {
     private fun gallery() {
         var showingTrash = false
         var trashCount = 0
+        // The stack being looked into (null = the gallery itself), the search text and the order.
+        var openStack: String? = null
+        var query = ""
+        var sort = GallerySort.of(prefs.getString(GALLERY_SORT_KEY, null))
         lateinit var setTrashMode: (Boolean) -> Unit
+        lateinit var showStack: (String?) -> Unit
+        // Back leaves the trash or a stack before it closes the gallery.
+        fun inSubView() = showingTrash || openStack != null
+        fun leaveSubView() = if (showingTrash) setTrashMode(false) else showStack(null)
         val dialog = object : Dialog(this, R.style.YF_Gallery) {
             @Suppress("DEPRECATION")
             override fun onBackPressed() {
-                if (showingTrash) setTrashMode(false) else super.onBackPressed()
+                if (inSubView()) leaveSubView() else super.onBackPressed()
             }
         }
-        val backCallback = if (Build.VERSION.SDK_INT >= 33) android.window.OnBackInvokedCallback { setTrashMode(false) } else null
+        val backCallback = if (Build.VERSION.SDK_INT >= 33) android.window.OnBackInvokedCallback { leaveSubView() } else null
         var backRegistered = false
         fun syncBackCallback() {
             if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
-                if (showingTrash && !backRegistered) {
+                if (inSubView() && !backRegistered) {
                     dialog.onBackInvokedDispatcher.registerOnBackInvokedCallback(
                         android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback
                     )
                     backRegistered = true
-                } else if (!showingTrash && backRegistered) {
+                } else if (!inSubView() && backRegistered) {
                     dialog.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
                     backRegistered = false
                 }
@@ -5518,14 +5544,103 @@ class MainActivity : Activity() {
             isVerticalScrollBarEnabled = false
             addView(grid)
         }
-        val title = uiText("Galerie", 28f, TEXT, medium = true).apply { letterSpacing = -0.02f }
+        val title = uiText("Galerie", 28f, TEXT, medium = true).apply {
+            letterSpacing = -0.02f
+            setSingleLine()
+            ellipsize = TextUtils.TruncateAt.END
+        }
         val count = uiText("", 13f, MUTED).apply {
             if (!wideHeader) setPadding(0, (2 * dp).toInt(), 0, 0) else setPadding((14 * dp).toInt(), 0, 0, 0)
         }
         val cards = HashMap<String, View>()
+        // Stack cards show their pictures' count and first thumbnail: a card whose stack changed is made again.
+        val stackSigs = HashMap<String, String>()
         lateinit var fill: (String?) -> Unit
         val trashBtn = pill("Papierkorb", R.drawable.ic_trash, primary = false) { setTrashMode(true) }
-        val galleryBtn = pill("Galerie", R.drawable.ic_image, primary = false) { setTrashMode(false) }.apply { visibility = View.GONE }
+        val galleryBtn = pill("Galerie", R.drawable.ic_image, primary = false) { leaveSubView() }.apply { visibility = View.GONE }
+        val stackMoreBtn = iconButton(R.drawable.ic_more, "Stapel umbenennen oder auflösen") { anchor ->
+            openStack?.let { stackMenu(anchor, it) { renamedTo -> showStack(renamedTo) } }
+        }.apply {
+            background = rounded(Color.TRANSPARENT, 10f, BORDER)
+            layoutParams = LinearLayout.LayoutParams((44 * dp).toInt(), (44 * dp).toInt()).apply { marginStart = (8 * dp).toInt() }
+            visibility = View.GONE
+        }
+        // Empties the grid at once (no transition), for a different view or order.
+        fun resetGrid() {
+            val transition = grid.layoutTransition
+            grid.layoutTransition = null
+            cards.clear()
+            stackSigs.clear()
+            grid.removeAllViews()
+            scroll.scrollTo(0, 0)
+            fill(null)
+            grid.post { grid.layoutTransition = transition ?: Motion.smoothLayout() }
+        }
+        lateinit var sortBtn: TextView
+        sortBtn = pill(sort.label, R.drawable.ic_chevron_down, primary = false) { anchor ->
+            gridMenu(anchor, listOf("Sortieren nach" to GallerySort.entries.map { option ->
+                Tile(option.label, SORT_ICONS.getValue(option), selected = option == sort) {
+                    if (option != sort) {
+                        sort = option
+                        prefs.edit().putString(GALLERY_SORT_KEY, option.key).apply()
+                        sortBtn.text = option.label
+                        resetGrid()
+                    }
+                }
+            }), columns = 4)
+        }.apply {
+            contentDescription = "Sortieren: ${sort.label}"
+            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, (44 * dp).toInt()).apply { marginStart = (10 * dp).toInt() }
+        }
+        val clearSearch = iconButton(R.drawable.ic_x, "Suche leeren", 36).apply {
+            imageTintList = ColorStateList.valueOf(MUTED)
+            visibility = View.GONE
+        }
+        val search = EditText(this).apply {
+            hint = "Bilder und Stapel suchen"
+            setHintTextColor(MUTED)
+            setTextColor(TEXT)
+            textSize = 15f
+            setSingleLine()
+            background = null
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            setPadding((8 * dp).toInt(), 0, 0, 0)
+            setOnEditorActionListener { v, _, _ ->
+                (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                    .hideSoftInputFromWindow(v.windowToken, 0)
+                v.clearFocus()
+                true
+            }
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(t: android.text.Editable?) {
+                    val q = t?.toString().orEmpty()
+                    if (q == query) return
+                    query = q
+                    clearSearch.visibility = if (q.isEmpty()) View.GONE else View.VISIBLE
+                    fill(null)
+                }
+            })
+        }
+        clearSearch.setOnClickListener { search.setText("") }
+        // Search field (a rounded box with the magnifier) and the order, above the grid.
+        val controls = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, ((if (compact) 14 else 20) * dp).toInt())
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                background = rounded(RAISED, 10f, BORDER)
+                setPadding((12 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_search)
+                    imageTintList = ColorStateList.valueOf(MUTED)
+                }, LinearLayout.LayoutParams((20 * dp).toInt(), (20 * dp).toInt()))
+                addView(search, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                addView(clearSearch)
+            }, LinearLayout.LayoutParams(0, (44 * dp).toInt(), 1f))
+            addView(sortBtn)
+        }
         val emptyBtn = pill(if (!wideHeader) "Papierkorb leeren" else "Leeren", R.drawable.ic_trash, primary = false) {
             confirmCard(
                 "Papierkorb leeren",
@@ -5551,47 +5666,79 @@ class MainActivity : Activity() {
             if (showingTrash != trash) {
                 showingTrash = trash
                 syncBackCallback()
-                val transition = grid.layoutTransition
-                grid.layoutTransition = null
-                cards.clear()
-                grid.removeAllViews()
-                scroll.scrollTo(0, 0)
-                fill(null)
-                grid.post { grid.layoutTransition = transition ?: Motion.smoothLayout() }
+                resetGrid()
+            }
+        }
+        showStack = { stack ->
+            if (openStack != stack) {
+                openStack = stack
+                syncBackCallback()
+                resetGrid()
             }
         }
         // The pictures, the open one first, then the newest (or trashed pictures, newest deleted first).
         // Cards of pictures that stay are kept; renamed: that card is made again in place, without animation.
-        fill = { renamed ->
+        fill = fill@{ renamed ->
             val trashed = listTrash(trashDir)
             trashCount = trashed.size
             trashBtn.text = if (trashCount > 0) "Papierkorb ($trashCount)" else "Papierkorb"
-            trashBtn.visibility = if (showingTrash) View.GONE else View.VISIBLE
-            galleryBtn.visibility = if (showingTrash) View.VISIBLE else View.GONE
+            trashBtn.visibility = if (inSubView()) View.GONE else View.VISIBLE
+            galleryBtn.visibility = if (inSubView()) View.VISIBLE else View.GONE
             emptyBtn.visibility = if (showingTrash && trashCount > 0) View.VISIBLE else View.GONE
-            title.text = if (showingTrash) "Papierkorb" else "Galerie"
+            stackMoreBtn.visibility = if (!showingTrash && openStack != null) View.VISIBLE else View.GONE
+            controls.visibility = if (showingTrash) View.GONE else View.VISIBLE
+            title.text = if (showingTrash) "Papierkorb" else openStack ?: "Galerie"
             fun params() = GridLayout.LayoutParams().apply {
                 width = cellW
                 setMargins(gap / 2, 0, gap / 2, (28 * dp).toInt())
             }
             if (!showingTrash) {
-                val saved = picturesDir.listFiles { f -> f.name.endsWith(".yfpaint") }.orEmpty()
-                    .sortedByDescending { it.lastModified() }.map { it.nameWithoutExtension }
+                val saved = listGallery(picturesDir, ::nameOf)
                 // A new picture may not be saved yet.
-                val ids = if (blank) saved else (listOf(currentId) + saved).distinct()
-                fun newCard(id: String) = pictureCard(id, cellW * 10 / 16, dialog, fill).also { cards[id] = it }
-                renamed?.let { cards.remove(it) }?.let { old ->
+                val all = if (blank || saved.any { it.id == currentId }) saved
+                else saved + GalleryPicture(currentId, nameOf(currentId), stackOf(picturesDir, currentId), System.currentTimeMillis(), 0L)
+                // A stack whose last picture left it is gone: back to the gallery.
+                if (openStack != null && all.none { it.stack == openStack }) {
+                    openStack = null
+                    syncBackCallback()
+                    return@fill resetGrid()
+                }
+                val entries = galleryEntries(all, sort, query, openStack, pinned = currentId.takeIf { !blank })
+                fun keyOf(e: GalleryEntry) = when (e) {
+                    is GalleryEntry.Picture -> e.picture.id
+                    is GalleryEntry.Stack -> "stack:" + e.name
+                }
+                fun sigOf(e: GalleryEntry.Stack) = "${e.pictures.size}:${e.pictures.first().id}:${e.pictures.any { it.id == currentId }}"
+                fun newCard(e: GalleryEntry): View = when (e) {
+                    is GalleryEntry.Picture -> pictureCard(e.picture.id, cellW * 10 / 16, dialog, fill, detailOf(e.picture, sort, showStack = query.isNotBlank() && openStack == null))
+                    is GalleryEntry.Stack -> stackCard(e, cellW * 10 / 16, open = { showStack(e.name) }) { anchor ->
+                        stackMenu(anchor, e.name) { fill(null) }
+                    }.also { stackSigs[keyOf(e)] = sigOf(e) }
+                }.also { cards[keyOf(e)] = it }
+                // Cards that must show something new are made again in place, without animation.
+                val stale = listOfNotNull(renamed) + entries.filterIsInstance<GalleryEntry.Stack>()
+                    .filter { keyOf(it) in cards && stackSigs[keyOf(it)] != sigOf(it) }.map { keyOf(it) }
+                for (key in stale) {
+                    val old = cards.remove(key) ?: continue
+                    val entry = entries.firstOrNull { keyOf(it) == key } ?: continue
                     val transition = grid.layoutTransition
                     grid.layoutTransition = null
                     val i = grid.indexOfChild(old)
                     grid.removeViewAt(i)
-                    grid.addView(newCard(renamed), i, params())
+                    grid.addView(newCard(entry), i, params())
                     grid.layoutTransition = transition
                 }
-                cards.keys.filter { it !in ids }.forEach { grid.removeView(cards.remove(it)) }
-                val order = ids.mapIndexed { k, id -> cards[id] ?: newCard(id).also { grid.addView(it, minOf(k, grid.childCount), params()) } }
+                val keys = entries.map { keyOf(it) }.toSet()
+                cards.keys.filter { it !in keys }.forEach { grid.removeView(cards.remove(it)); stackSigs.remove(it) }
+                val order = entries.mapIndexed { k, e -> cards[keyOf(e)] ?: newCard(e).also { grid.addView(it, minOf(k, grid.childCount), params()) } }
                 if ((0 until grid.childCount).map { grid.getChildAt(it) } != order) order.forEach { grid.bringChildToFront(it) }
-                count.text = if (ids.isEmpty()) "Keine Bilder" else "${pictures(ids.size)} · alles automatisch gespeichert"
+                val shown = entries.sumOf { if (it is GalleryEntry.Stack) it.pictures.size else 1 }
+                count.text = when {
+                    all.isEmpty() -> "Keine Bilder"
+                    query.isNotBlank() -> if (shown == 0) "Nichts gefunden" else "${pictures(shown)} gefunden"
+                    openStack != null -> "Stapel · ${pictures(shown)}"
+                    else -> "${pictures(all.size)} · alles automatisch gespeichert"
+                }
             } else {
                 val ids = trashed.map { it.id }
                 val byId = trashed.associateBy { it.id }
@@ -5658,10 +5805,12 @@ class MainActivity : Activity() {
                         addView(title, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                         addView(trashBtn)
                         addView(galleryBtn)
+                        addView(stackMoreBtn)
                     })
                     addView(count)
                     addView(emptyBtn)
                 })
+                addView(controls)
             } else {
                 addView(LinearLayout(this@MainActivity).apply {
                     gravity = Gravity.CENTER_VERTICAL
@@ -5673,8 +5822,10 @@ class MainActivity : Activity() {
                     }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                     addView(trashBtn)
                     addView(galleryBtn)
+                    addView(stackMoreBtn)
                     addView(emptyBtn)
                 })
+                addView(controls)
             }
             addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply {
                 // The cards' half-gap margins reach into the side padding.
@@ -5762,7 +5913,7 @@ class MainActivity : Activity() {
 
     // One gallery picture: thumbnail (cropped to the card), name and last change. The open one has an accent frame.
     // refill: shows the gallery's changes (see gallery()), with the id of a renamed picture.
-    private fun pictureCard(id: String, thumbH: Int, dialog: Dialog, refill: (String?) -> Unit): View {
+    private fun pictureCard(id: String, thumbH: Int, dialog: Dialog, refill: (String?) -> Unit, detail: String? = null): View {
         val open = id == currentId
         val name = nameOf(id)
         val image = ImageView(this).apply {
@@ -5802,7 +5953,10 @@ class MainActivity : Activity() {
                         setSingleLine()
                         ellipsize = TextUtils.TruncateAt.END
                     })
-                    addView(uiText(if (open) "Wird bearbeitet" else whenText(pictureFile(id).lastModified()), 12f, MUTED))
+                    addView(uiText(if (open) "Wird bearbeitet" else detail ?: whenText(pictureFile(id).lastModified()), 12f, MUTED).apply {
+                        setSingleLine()
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 addView(iconButton(R.drawable.ic_more, "Optionen für ${name ?: "Bild"}", 36) { pictureMenu(it, id, dialog, refill) }.apply {
                     imageTintList = ColorStateList.valueOf(MUTED)
@@ -5814,6 +5968,7 @@ class MainActivity : Activity() {
     // Rename, duplicate and delete change the open gallery in place (refill), so the cards animate.
     private fun pictureMenu(anchor: View, id: String, dialog: Dialog, refill: (String?) -> Unit) = gridMenu(anchor, listOf("Bild" to listOf(
         Tile("Umbenennen", R.drawable.ic_pencil) { renamePicture(id) { refill(id) } },
+        Tile(if (stackOf(picturesDir, id) == null) "In Stapel" else "Stapel ändern", R.drawable.ic_stack) { stackChooser(anchor, id, refill) },
         Tile("Versionen", R.drawable.ic_history) {
             dialog.dismiss()
             versionsDialog(id)
@@ -5826,6 +5981,7 @@ class MainActivity : Activity() {
                     pictureFile(id).copyTo(pictureFile(copy))
                     thumbFile(id).takeIf { it.exists() }?.copyTo(thumbFile(copy))
                     nameOf(id)?.let { setName(copy, "$it Kopie") }
+                    stackOf(picturesDir, id)?.let { setStack(picturesDir, copy, it) }
                 }
                 runOnUiThread { refill(null) }
             }
@@ -5910,6 +6066,126 @@ class MainActivity : Activity() {
                         refill(null)
                         note("Bild endgültig gelöscht")
                     }
+                }
+            }
+        },
+    )), columns = 2)
+
+    // A picture card's second line for the gallery's order: when it was made, its file size, or its last change.
+    // showStack: searching lists pictures out of their stacks, so the card names its stack.
+    private fun detailOf(p: GalleryPicture, sort: GallerySort, showStack: Boolean): String {
+        val text = when (sort) {
+            GallerySort.CREATED -> "Erstellt ${whenText(p.created)}"
+            GallerySort.SIZE -> "${sizeText(p.size)} · ${whenText(p.modified)}"
+            else -> whenText(p.modified)
+        }
+        return if (showStack && p.stack != null) "${p.stack} · $text" else text
+    }
+
+    // A stack in the gallery: its first picture with two sheets peeking out behind it, its name and size.
+    // Tap = look into it; ⋯ or long press = rename or dissolve.
+    private fun stackCard(stack: GalleryEntry.Stack, thumbH: Int, open: () -> Unit, menu: (View) -> Unit): View {
+        val first = stack.pictures.first()
+        val peek = (10 * dp).toInt()
+        val image = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageBitmap(if (first.id == currentId && !blank) paintView.preview(THUMB_SIDE) else BitmapFactory.decodeFile(thumbFile(first.id).path))
+        }
+        val sheets = FrameLayout(this).apply {
+            for ((inset, top) in listOf(16 to 0, 8 to peek / 2)) addView(View(this@MainActivity).apply {
+                background = rounded(RAISED, 14f, BORDER)
+            }, FrameLayout.LayoutParams(MATCH_PARENT, thumbH - peek).apply {
+                leftMargin = (inset * dp).toInt()
+                rightMargin = (inset * dp).toInt()
+                topMargin = top
+            })
+            addView(FrameLayout(this@MainActivity).apply {
+                background = rounded(Color.WHITE, 14f, BORDER)
+                clipToOutline = true
+                foreground = highlight(14f)
+                addView(image, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                addView(uiText(pictures(stack.pictures.size), 11f, TEXT).apply {
+                    typeface = Typeface.DEFAULT_BOLD
+                    background = rounded(SURFACE, 7f, BORDER)
+                    setPadding((9 * dp).toInt(), (5 * dp).toInt(), (9 * dp).toInt(), (5 * dp).toInt())
+                }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                    leftMargin = (12 * dp).toInt()
+                    topMargin = (12 * dp).toInt()
+                })
+                contentDescription = "Stapel ${stack.name} öffnen, ${pictures(stack.pictures.size)}"
+                setOnClickListener { open() }
+                setOnLongClickListener { menu(it); true }
+                springy(0.97f)
+            }, FrameLayout.LayoutParams(MATCH_PARENT, thumbH - peek).apply { topMargin = peek })
+        }
+        val holdsOpen = !blank && stack.pictures.any { it.id == currentId }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(sheets, LinearLayout.LayoutParams(MATCH_PARENT, thumbH))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (10 * dp).toInt(), 0, 0)
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(uiText(stack.name, 14f, TEXT, medium = true).apply {
+                        setSingleLine()
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    addView(uiText(if (holdsOpen) "Stapel · mit dem geöffneten Bild" else "Stapel · ${whenText(stack.pictures.maxOf { it.modified })}", 12f, MUTED).apply {
+                        setSingleLine()
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(iconButton(R.drawable.ic_more, "Optionen für Stapel ${stack.name}", 36) { menu(it) }.apply {
+                    imageTintList = ColorStateList.valueOf(MUTED)
+                })
+            })
+        }
+    }
+
+    // Puts a picture into a stack: an existing one, a new one, or out of its stack. Runs on the save queue, after a
+    // pending save of that picture.
+    private fun stackChooser(anchor: View, id: String, refill: (String?) -> Unit) {
+        val current = stackOf(picturesDir, id)
+        fun move(stack: String?) {
+            autosaveQueue.execute {
+                runCatching { setStack(picturesDir, id, stack) }
+                runOnUiThread {
+                    refill(null)
+                    note(if (stack == null) "Aus dem Stapel genommen" else "In „${cleanStackName(stack)}“ gelegt")
+                }
+            }
+        }
+        val stacks = stackNames(listGallery(picturesDir) { null })
+        val footer = listOfNotNull(
+            Tile("Neuer Stapel", R.drawable.ic_plus) {
+                promptCard("Neuer Stapel", hint = "Name des Stapels", okLabel = "Anlegen") { move(it) }
+            },
+            current?.let { Tile("Aus Stapel nehmen", R.drawable.ic_x) { move(null) } },
+        )
+        val sections = if (stacks.isEmpty()) emptyList()
+        else listOf("In Stapel legen" to stacks.map { name -> Tile(name, R.drawable.ic_stack, selected = name == current) { if (name != current) move(name) } })
+        gridMenu(anchor, sections, footer = footer, columns = 4)
+    }
+
+    // Rename (to another stack's name: merges them) or dissolve a stack; its pictures stay in the gallery.
+    // changed: gets the stack's new name, or null once it is dissolved.
+    private fun stackMenu(anchor: View, stack: String, changed: (String?) -> Unit) = gridMenu(anchor, listOf("Stapel" to listOf(
+        Tile("Umbenennen", R.drawable.ic_pencil) {
+            promptCard("Stapel umbenennen", initial = stack, hint = "Name des Stapels") { name ->
+                val target = cleanStackName(name) ?: return@promptCard
+                autosaveQueue.execute {
+                    runCatching { renameStack(picturesDir, stack, target) }
+                    runOnUiThread { changed(target) }
+                }
+            }
+        },
+        Tile("Auflösen", R.drawable.ic_x) {
+            autosaveQueue.execute {
+                runCatching { dissolveStack(picturesDir, stack) }
+                runOnUiThread {
+                    changed(null)
+                    note("Stapel „$stack“ aufgelöst")
                 }
             }
         },
