@@ -31,6 +31,7 @@ fun writeProject(out: OutputStream, p: PaintView.Project, encoded: (PaintView.La
                 .put("opacity", l.opacity.toDouble())
                 .put("blend", l.blend.name)
                 .put("lockAlpha", l.lockAlpha)
+                .put("reference", l.reference)
                 .put("clip", l.clip)
                 .put("mask", l.mask != null)
             l.adjust?.let { a ->
@@ -141,6 +142,7 @@ fun readProject(input: InputStream): PaintView.Project {
             blend = BlendMode.valueOf(o.getString("blend"))
             // Optional: files from before these settings existed don't have them.
             lockAlpha = o.optBoolean("lockAlpha")
+            reference = o.optBoolean("reference")
             clip = o.optBoolean("clip")
             if (o.optBoolean("mask")) mask = layer("Maske", "mask$i.png")
             group = groups.getOrNull(o.optInt("group", -1))

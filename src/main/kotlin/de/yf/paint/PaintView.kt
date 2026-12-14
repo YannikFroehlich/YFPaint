@@ -220,6 +220,10 @@ class PaintView(context: Context) : View(context) {
         var blend = BlendMode.SRC_OVER
         // Lock transparency: new strokes only paint where the layer already has pixels.
         var lockAlpha = false
+        // Reference layer: fill, magic wand and color range read this layer's colors instead of the active layer's
+        // (or the whole picture), but still change the active layer. At most one layer is marked; not copied by
+        // copyProps, so a duplicate does not become a second reference.
+        var reference = false
         // Clipping mask: only visible where the next unclipped layer below has pixels.
         var clip = false
         // Layer mask: the layer shows where the mask's alpha is. The mask is a Layer of its own (not in the layer
@@ -1697,9 +1701,9 @@ class PaintView(context: Context) : View(context) {
                 if (mode == Mode.SELECT) finishSelection(Masks.place(docW, docH, r.first, r.second, r.third))
             }
             SelTool.RANGE -> {
-                val src = if (fillAll) export() else layers[active].bitmap
+                val (src, exported) = fillSource(layers[active])
                 val m = Masks.colorRange(src, pt[0].toInt(), pt[1].toInt(), fillTolerance)
-                if (fillAll) src.recycle()
+                if (exported) src.recycle()
                 if (m != null) finishSelection(m)
             }
         }
@@ -1798,6 +1802,16 @@ class PaintView(context: Context) : View(context) {
     }
 
     fun cutSelection() = copySelection()?.also { clear() }
+
+    // The active layer's pixels inside the selection (or all it has), cropped, for a brush tip or paper made from
+    // them. Unlike copySelection it leaves the clipboard alone. null = nothing there.
+    fun liftForShape(): Bitmap? {
+        commitSelection()
+        val l = layers[active]
+        val m = selMask
+        val r = (if (m != null) Masks.bounds(m) else Masks.contentBounds(l.bitmap)) ?: return null
+        return Masks.lift(l.bitmap, m, r)
+    }
 
     // The clipboard as a new layer above the active one, at the place it was copied from.
     fun paste() {
@@ -3861,9 +3875,21 @@ class PaintView(context: Context) : View(context) {
     // not change them under the fill), the fill runs on a thread, and apply() gets the result back on the UI thread,
     // unless layer l is gone by then (deleted, other picture). One at a time; taps meanwhile are ignored. A fill
     // that takes a while shows a note. The result is a stored mask, so a stroke drawn meanwhile can't change it.
+    // The layer marked as reference, if any (adjustment layers have no pixels to read).
+    val referenceLayer: Layer? get() = layers.firstOrNull { it.reference && it.adjust == null }
+
+    // Where fill, magic wand and color range read colors for target: the reference layer, else the whole picture
+    // ("Bild als Ganzes füllen") or the target itself. exported = the bitmap is a fresh copy the caller recycles.
+    // A layer mask being painted keeps reading itself: its alpha has nothing to do with the reference's lines.
+    private fun fillSource(target: Layer): Pair<Bitmap, Boolean> {
+        val ref = referenceLayer
+        if (ref != null && layers.any { it === target }) return ref.bitmap to false
+        return if (fillAll) export() to true else target.bitmap to false
+    }
+
     private fun floodLater(x: Float, y: Float, l: Layer, apply: (Triple<Bitmap, Int, Int>) -> Unit) {
         if (flooding) return
-        val src = if (fillAll) export() else l.bitmap
+        val (src, exported) = fillSource(l)
         val w = src.width
         val h = src.height
         val px = try {
@@ -3871,7 +3897,7 @@ class PaintView(context: Context) : View(context) {
         } catch (e: OutOfMemoryError) {
             return onNote("Zu wenig Speicher zum Füllen")
         } finally {
-            if (fillAll) src.recycle()
+            if (exported) src.recycle()
         }
         val tol = fillTolerance
         flooding = true

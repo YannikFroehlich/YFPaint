@@ -110,6 +110,7 @@ class WetLayer(context: Context) {
             grow(predDoc, tail.points, reach)
         }
         if (grain) {
+            grainPaint.shader = Tips.grainOf(b)
             grainPaint.alpha = (b.grain * 255).toInt()
             canvas.drawRect(cull, grainPaint)
         }

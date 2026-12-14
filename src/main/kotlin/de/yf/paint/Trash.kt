@@ -8,7 +8,7 @@ const val TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * TRASH_DAY_MS
 
 data class TrashedPicture(val id: String, val deletedAt: Long, val daysLeft: Int)
 
-private val COMPANION_EXTS = listOf("png", "name")
+private val COMPANION_EXTS = listOf("png", "name", "stack")
 private val COMPANION_DIRS = listOf("frames", "versions")
 
 fun trashThumbFile(trashDir: File, id: String) = File(trashDir, "$id.png")
