@@ -67,6 +67,10 @@ data class Brush(
     val usePressure: Boolean = true,
     val useTilt: Boolean = true,
     val useSpeed: Boolean = true,
+    // Tip made from a picture; replaces tip (and hardness) when set.
+    val shape: BrushShape? = null,
+    // Paper texture made from a picture; replaces the built-in grain when set. Applies through grain.
+    val paper: BrushShape? = null,
     val custom: Boolean = false,
 ) {
     val smooth get() = spacing == 0f && smudge == 0f
@@ -93,6 +97,10 @@ data class Brush(
         .put("smudge", smudge.toDouble()).put("smoothing", smoothing.toDouble())
         .put("taperIn", taperIn.toDouble()).put("taperOut", taperOut.toDouble())
         .put("usePressure", usePressure).put("useTilt", useTilt).put("useSpeed", useSpeed)
+        .apply {
+            shape?.let { put("shape", it.encode()) }
+            paper?.let { put("paper", it.encode()) }
+        }
 
     companion object {
         // Missing fields fall back to the defaults, so brushes saved by older versions still load.
@@ -112,7 +120,11 @@ data class Brush(
                 grain = f("grain", d.grain), smudge = f("smudge", d.smudge), smoothing = f("smoothing", d.smoothing),
                 taperIn = f("taperIn", d.taperIn), taperOut = f("taperOut", d.taperOut),
                 usePressure = o.optBoolean("usePressure", true), useTilt = o.optBoolean("useTilt", true),
-                useSpeed = o.optBoolean("useSpeed", true), custom = true,
+                useSpeed = o.optBoolean("useSpeed", true),
+                // A broken shape falls back to the built-in tip or paper; the brush still loads.
+                shape = o.optString("shape").takeIf { it.isNotEmpty() }?.let { BrushShape.decode(it) },
+                paper = o.optString("paper").takeIf { it.isNotEmpty() }?.let { BrushShape.decode(it) },
+                custom = true,
             )
         }
     }
@@ -213,6 +225,12 @@ object Brushes {
 // Stamp tips as alpha masks, drawn in the paint color. Generated once per shape and hardness.
 object Tips {
     private val cache = HashMap<String, Bitmap>()
+
+    // The tip a brush stamps with: its own shape from a picture, else the built-in one.
+    fun of(b: Brush): Bitmap = b.shape?.bitmap ?: get(b.tip, b.hardness)
+
+    // The paper a brush's grain cuts out: its own texture from a picture, else the built-in grain.
+    fun grainOf(b: Brush): Shader = b.paper?.shader ?: grain
 
     @Synchronized
     fun get(tip: Tip, hardness: Float): Bitmap {
@@ -393,6 +411,7 @@ class StrokeRenderer {
         }
         if (wrap) {
             if (grain) {
+                grainPaint.shader = Tips.grainOf(b)
                 grainPaint.alpha = (b.grain * 255).toInt()
                 canvas.drawRect(bounds, grainPaint)
             }
@@ -506,7 +525,7 @@ class StrokeRenderer {
         val b = s.brush
         val pts = s.points
         // null = smudge, which draws the carried paint instead of a tip
-        val tip = if (b.smudge > 0f && !s.erase) null else Tips.get(b.tip, b.hardness)
+        val tip = if (b.smudge > 0f && !s.erase) null else Tips.of(b)
         stampPaint.color = s.color
         stampPaint.xfermode = if (s.erase) eraseMode else null
         if (c.next == 0 && limit > 0) {

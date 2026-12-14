@@ -1803,6 +1803,16 @@ class PaintView(context: Context) : View(context) {
 
     fun cutSelection() = copySelection()?.also { clear() }
 
+    // The active layer's pixels inside the selection (or all it has), cropped, for a brush tip or paper made from
+    // them. Unlike copySelection it leaves the clipboard alone. null = nothing there.
+    fun liftForShape(): Bitmap? {
+        commitSelection()
+        val l = layers[active]
+        val m = selMask
+        val r = (if (m != null) Masks.bounds(m) else Masks.contentBounds(l.bitmap)) ?: return null
+        return Masks.lift(l.bitmap, m, r)
+    }
+
     // The clipboard as a new layer above the active one, at the place it was copied from.
     fun paste() {
         commitSelection()

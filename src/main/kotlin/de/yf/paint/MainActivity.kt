@@ -106,6 +106,7 @@ private const val REQ_BACKUP = 8
 private const val REQ_RESTORE = 9
 private const val REQ_LIB_EXPORT = 10
 private const val REQ_LIB_IMPORT = 11
+private const val REQ_SHAPE_IMAGE = 12
 // Gallery files that go into a backup, relative to the pictures folder. Restore accepts nothing else (no paths
 // outside the folder, no other files).
 // The gallery's order (GallerySort.key) in the tools prefs, and each order's icon in the sort menu.
@@ -124,6 +125,8 @@ private const val MAX_AUTO_VERSIONS = 20
 // Largest single file a restore writes; anything bigger is not from YFPaint.
 private const val MAX_BACKUP_ENTRY = 1L shl 30
 
+// Long side a picture is read at for a brush tip or paper (BrushShape) before it is cut down further.
+private const val SHAPE_SOURCE_SIDE = 1024
 private fun pictures(n: Int) = if (n == 1) "1 Bild" else "$n Bilder"
 // Gallery thumbnails and timelapse frames: long side in pixels.
 private const val THUMB_SIDE = 400
@@ -197,7 +200,7 @@ private fun withStamps(b: Brush) = if (b.smooth) b.copy(spacing = STAMP_SPACING)
 // Tabs of the brush editor, each with cards: title and sliders.
 private val BRUSH_PARAMS = listOf(
     "Kopf" to listOf("Form" to listOf(
-        Param("Härte", 0f, 1f, { it.hardness }, "Nur bei Form Rund", applies = { !it.smooth && (it.tip == Tip.ROUND || it.smudge > 0f) }) { b, v -> b.copy(hardness = v) },
+        Param("Härte", 0f, 1f, { it.hardness }, "Nur bei Form Rund", applies = { !it.smooth && ((it.tip == Tip.ROUND && it.shape == null) || it.smudge > 0f) }) { b, v -> b.copy(hardness = v) },
         Param("Rundheit", 0.05f, 1f, { it.roundness }, applies = TIPPED) { b, v -> b.copy(roundness = v) },
     ), "Ausrichtung" to listOf(
         Param("Winkel", 0f, 180f, { it.angle }, degrees = true, applies = TIPPED) { b, v -> b.copy(angle = v) },
@@ -767,7 +770,7 @@ private class BrushPreview(context: Context) : View(context) {
             if (b.smooth) c.drawCircle(cx, cy, r, paint)
             else {
                 // The stamp's own matrix (StrokeRenderer.stamp), in document px, then through the view.
-                val tip = Tips.get(b.tip, b.hardness)
+                val tip = Tips.of(b)
                 matrix.setTranslate(-tip.width / 2f, -tip.height / 2f)
                 matrix.postScale(size / tip.width, size * b.roundness / tip.height)
                 matrix.postRotate(b.angle)
@@ -776,6 +779,7 @@ private class BrushPreview(context: Context) : View(context) {
                 c.drawBitmap(tip, matrix, paint)
             }
             if (grain) {
+                grainPaint.shader = Tips.grainOf(b)
                 grainPaint.alpha = (b.grain * 255).toInt()
                 c.translate(cx, cy)
                 c.concat(view)
@@ -3645,6 +3649,17 @@ class MainActivity : Activity() {
             setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
         }
 
+        // A tip or paper from a picture: what the brush has now, and where to take a new one from.
+        lateinit var tipMark: () -> Unit
+        val shapeRow = ShapeSourceRow(paper = false, { edited.shape }) { s ->
+            change(edited.copy(shape = s), TIPPED)
+            tipMark()
+        }
+        val paperRow = ShapeSourceRow(paper = true, { edited.paper }) { s ->
+            // A new paper shows at once: without grain it would cut nothing out.
+            change(edited.copy(paper = s, grain = if (s != null && edited.grain == 0f) 0.5f else edited.grain)) { true }
+        }
+
         // The tips as small sample strokes.
         val tipRow = LinearLayout(this).apply {
             val tiles = Tip.entries.map { tip ->
@@ -3662,19 +3677,22 @@ class MainActivity : Activity() {
                 }
             }
             fun mark() = tiles.forEachIndexed { i, v ->
-                v.isSelected = i == edited.tip.ordinal
+                v.isSelected = i == edited.tip.ordinal && edited.shape == null
                 v.background = rounded(SURFACE, 10f).apply { if (v.isSelected) setStroke((2 * dp).toInt(), ACCENT) }
             }
             tiles.forEachIndexed { i, v ->
                 v.setOnClickListener {
-                    change(edited.copy(tip = Tip.entries[i]), TIPPED)
+                    change(edited.copy(tip = Tip.entries[i], shape = null), TIPPED)
                     mark()
+                    shapeRow.refill()
                 }
                 addView(v, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (i > 0) marginStart = (6 * dp).toInt() })
             }
             mark()
+            tipMark = ::mark
         }
         rows += tipRow to TIPPED
+        rows += shapeRow.view to TIPPED
         val followRow = switchRow("Winkel folgt der Strichrichtung", edited.followStroke) {
             change(edited.copy(followStroke = it), TIPPED)
         }
@@ -3728,8 +3746,12 @@ class MainActivity : Activity() {
                     background = rounded(RAISED, 14f)
                     setPadding((16 * dp).toInt(), (12 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
                     addView(title(name))
-                    if (name == "Form") addView(tipRow, gap(8))
+                    if (name == "Form") {
+                        addView(tipRow, gap(8))
+                        addView(shapeRow.view, gap(8))
+                    }
                     for (p in params) addView(sliderRow(p), gap(10))
+                    if (name == "Wirkung") addView(paperRow.view, gap(10))
                     if (name == "Ausrichtung") addView(followRow, gap(4))
                 }, gap(12))
             }
@@ -3903,6 +3925,98 @@ class MainActivity : Activity() {
                 addView(pill("Fertig", 0, primary = true) { dialog.dismiss() })
             }, gap(12))
         }, 560)
+    }
+
+    // Waits for the picture picked for a brush tip or paper (REQ_SHAPE_IMAGE).
+    private var pendingShapeImage: ((Bitmap) -> Unit)? = null
+
+    // In the brush editor: the tip (or paper) the brush has from a picture, if any, and buttons to make one from a
+    // picture file, the selection or the active layer. set gets the new shape, or null for the built-in one.
+    private inner class ShapeSourceRow(val paper: Boolean, val current: () -> BrushShape?, val set: (BrushShape?) -> Unit) {
+        val view = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+
+        fun refill() {
+            view.removeAllViews()
+            val s = current()
+            view.addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                if (s != null) {
+                    addView(ImageView(context).apply {
+                        setImageBitmap(shapeThumb(s))
+                        background = rounded(SURFACE, 8f, ACCENT)
+                        contentDescription = if (paper) "Eigenes Papier" else "Eigene Form"
+                    }, LinearLayout.LayoutParams((36 * dp).toInt(), (36 * dp).toInt()).apply { marginEnd = (8 * dp).toInt() })
+                }
+                addView(uiText(
+                    when {
+                        paper && s != null -> "Eigenes Papier"
+                        paper -> "Papier: Standard"
+                        s != null -> "Eigene Form"
+                        else -> "Form aus einem Bild"
+                    }, 13f, if (s != null) TEXT else MUTED,
+                ), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                if (s != null) addView(iconButton(R.drawable.ic_x, if (paper) "Standard-Papier" else "Eigene Form entfernen") { set(null); refill() })
+            })
+            val fromPicture = paintView.selMask != null
+            view.addView(HorizontalScrollView(this@MainActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(LinearLayout(this@MainActivity).apply {
+                    addView(pill("Aus Bild…", R.drawable.ic_image, primary = false) {
+                        pendingShapeImage = { b -> make(b, recycle = true) }
+                        startActivityForResult(
+                            Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
+                            REQ_SHAPE_IMAGE,
+                        )
+                    })
+                    addView(pill(if (fromPicture) "Aus Auswahl" else "Aus Ebene", if (fromPicture) R.drawable.ic_lasso else R.drawable.ic_layers, primary = false) {
+                        val b = paintView.liftForShape()
+                        if (b == null) note(if (fromPicture) "Die Auswahl ist leer" else "Die Ebene ist leer")
+                        else make(b, recycle = true)
+                    }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = (8 * dp).toInt() })
+                })
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (6 * dp).toInt() })
+        }
+
+        // Pixels → shape off the UI thread (a big layer takes a moment), then into the brush.
+        private fun make(b: Bitmap, recycle: Boolean) {
+            val small = scaledForShape(b)
+            if (recycle && small !== b) b.recycle()
+            thread {
+                val r = runCatching {
+                    val w = small.width
+                    val h = small.height
+                    val px = IntArray(w * h).also { small.getPixels(it, 0, w, 0, 0, w, h) }
+                    small.recycle()
+                    if (paper) BrushShape.paper(px, w, h) else BrushShape.tip(px, w, h)
+                }
+                runOnUiThread {
+                    val s = r.getOrNull()
+                    when {
+                        r.isFailure -> note("Fehlgeschlagen: ${r.exceptionOrNull()?.message}")
+                        s == null -> note(if (paper) "Im Bild ist keine Struktur zu erkennen" else "Im Bild ist nichts zu erkennen")
+                        else -> {
+                            set(s)
+                            refill()
+                        }
+                    }
+                }
+            }
+        }
+
+        init { refill() }
+    }
+
+    // At most SHAPE_SOURCE_SIDE on the long side: shapes are tiny, the rest would only cost memory and time.
+    private fun scaledForShape(b: Bitmap): Bitmap {
+        val s = minOf(1f, SHAPE_SOURCE_SIDE.toFloat() / maxOf(b.width, b.height))
+        if (s >= 1f) return b
+        return Bitmap.createScaledBitmap(b, maxOf(1, (b.width * s).roundToInt()), maxOf(1, (b.height * s).roundToInt()), true)
+    }
+
+    // A shape for its button: ink in the text color on transparent.
+    private fun shapeThumb(s: BrushShape): Bitmap {
+        val px = IntArray(s.w * s.h) { ((s.alpha[it].toInt() and 255) shl 24) or (TEXT and 0xFFFFFF) }
+        return Bitmap.createBitmap(px, s.w, s.h, Bitmap.Config.ARGB_8888)
     }
 
     private fun uniqueBrushName(name: String, except: Brush?): String {
@@ -6575,6 +6689,13 @@ class MainActivity : Activity() {
             REQ_RESTORE -> restoreGallery(uri)
             REQ_LIB_EXPORT -> exportLibrary(uri)
             REQ_LIB_IMPORT -> importLibrary(uri)
+            REQ_SHAPE_IMAGE -> pendingShapeImage?.let { done ->
+                pendingShapeImage = null
+                background("Bild gelesen", "Bild lässt sich nicht lesen") {
+                    val b = decodeImage(uri, SHAPE_SOURCE_SIDE, SHAPE_SOURCE_SIDE)
+                    runOnUiThread { done(b) }
+                }
+            }
             REQ_REFERENCE -> background("Referenzbild geöffnet", "Öffnen fehlgeschlagen") {
                 val b = decodeImage(uri, 2048, 2048)
                 refFile.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
