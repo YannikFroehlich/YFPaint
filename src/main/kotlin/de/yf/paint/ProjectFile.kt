@@ -56,7 +56,9 @@ fun writeProject(out: OutputStream, p: PaintView.Project, encoded: (PaintView.La
                 val m = FloatArray(9).also { t.matrix.getValues(it) }
                 o.put("text", JSONObject()
                     .put("text", t.text).put("size", t.size.toDouble()).put("color", t.color).put("family", t.family)
-                    .put("bold", t.bold).put("pad", t.pad).put("w", t.w).put("h", t.h)
+                    .put("bold", t.bold).put("italic", t.italic).put("align", t.align.name)
+                    .put("lineSpacing", t.lineSpacing.toDouble()).put("letterSpacing", t.letterSpacing.toDouble())
+                    .put("pad", t.pad).put("w", t.w).put("h", t.h)
                     .put("matrix", JSONArray(m.map { it.toDouble() })))
             }
             layers.put(o)
@@ -94,6 +96,18 @@ fun writeProject(out: OutputStream, p: PaintView.Project, encoded: (PaintView.La
                 .put("opacity", gr.opacity.toDouble())
                 .put("color", gr.color)
                 .put("snap", gr.snap))
+        }
+        p.reference?.let { ref ->
+            val refBytes = ref.png ?: java.io.ByteArrayOutputStream().also {
+                ref.bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+            }.toByteArray()
+            json.put("reference", JSONObject()
+                .put("x", ref.x.toDouble())
+                .put("y", ref.y.toDouble())
+                .put("w", ref.w))
+            zip.putNextEntry(ZipEntry("reference.png"))
+            zip.write(refBytes)
+            zip.closeEntry()
         }
         zip.putNextEntry(ZipEntry("project.json"))
         zip.write(json.toString().toByteArray())
@@ -157,6 +171,10 @@ fun readProject(input: InputStream): PaintView.Project {
                         t.getString("family"), t.getBoolean("bold"), t.getInt("pad").coerceIn(0, 1000),
                         t.getInt("w").coerceIn(1, MAX_SIDE), t.getInt("h").coerceIn(1, MAX_SIDE),
                         android.graphics.Matrix().apply { setValues(m) },
+                        italic = t.optBoolean("italic", false),
+                        align = runCatching { TextAlign.valueOf(t.optString("align", "LEFT")) }.getOrDefault(TextAlign.LEFT),
+                        lineSpacing = t.optDouble("lineSpacing", 1.0).toFloat().coerceIn(0.6f, 3.0f),
+                        letterSpacing = t.optDouble("letterSpacing", 0.0).toFloat().coerceIn(-0.15f, 0.8f),
                     )
                 }.getOrNull()
             }
@@ -244,5 +262,22 @@ fun readProject(input: InputStream): PaintView.Project {
             )
         }.getOrNull()
     }
-    return PaintView.Project(w, h, layers, json.getInt("active").coerceIn(layers.indices), json.getInt("layerCount"), paper, guide, ruler, grid)
+    val reference = json.optJSONObject("reference")?.let { ro ->
+        files["reference.png"]?.let { refBytes ->
+            runCatching {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(refBytes, 0, refBytes.size, bounds)
+                require(bounds.outWidth in 1..4096 && bounds.outHeight in 1..4096)
+                val bmp = BitmapFactory.decodeByteArray(refBytes, 0, refBytes.size) ?: error("reference.png unlesbar")
+                PaintView.ReferenceImage(
+                    bitmap = bmp,
+                    x = ro.optDouble("x", 0.0).toFloat().takeIf { it.isFinite() } ?: 0f,
+                    y = ro.optDouble("y", 0.0).toFloat().takeIf { it.isFinite() } ?: 0f,
+                    w = ro.optInt("w", 240).coerceIn(40, 4096),
+                    png = refBytes,
+                )
+            }.getOrNull()
+        }
+    }
+    return PaintView.Project(w, h, layers, json.getInt("active").coerceIn(layers.indices), json.getInt("layerCount"), paper, guide, ruler, grid, reference)
 }

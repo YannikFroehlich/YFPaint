@@ -756,26 +756,72 @@ fun floodFill(px: IntArray, w: Int, h: Int, x: Int, y: Int, tolerance: Float): T
     return Triple(Bitmap.createBitmap(out, bw, bh, Bitmap.Config.ARGB_8888).extractAlpha(), left, topY)
 }
 
+enum class TextAlign(val label: String) {
+    LEFT("Links"),
+    CENTER("Zentriert"),
+    RIGHT("Rechts");
+
+    fun toLayoutAlignment(): Layout.Alignment = when (this) {
+        LEFT -> Layout.Alignment.ALIGN_NORMAL
+        CENTER -> Layout.Alignment.ALIGN_CENTER
+        RIGHT -> Layout.Alignment.ALIGN_OPPOSITE
+    }
+}
+
+fun textStyle(bold: Boolean, italic: Boolean): Int = when {
+    bold && italic -> Typeface.BOLD_ITALIC
+    bold -> Typeface.BOLD
+    italic -> Typeface.ITALIC
+    else -> Typeface.NORMAL
+}
+
+// Safe file name for an imported .ttf / .otf font stored in filesDir/fonts/.
+fun sanitizeFontFileName(raw: String): String {
+    val trimmed = raw.trim().substringAfterLast('/').substringAfterLast('\\')
+    val ext = trimmed.substringAfterLast('.', "").lowercase().takeIf { it == "ttf" || it == "otf" } ?: "ttf"
+    val base = trimmed.substringBeforeLast('.', trimmed)
+        .replace(Regex("[^A-Za-z0-9._ -]"), "_")
+        .trim(' ', '.', '_')
+        .take(48)
+        .ifEmpty { "Schrift_${System.currentTimeMillis()}" }
+    return "$base.$ext"
+}
+
 // What a text layer was made of, so the text can be edited again: textBitmap's input, its size (w × h, margin pad)
 // and where it sits in the document (matrix, from that bitmap into the document).
 data class TextSpec(
     val text: String, val size: Float, val color: Int, val family: String, val bold: Boolean,
     val pad: Int, val w: Int, val h: Int, val matrix: Matrix,
+    val italic: Boolean = false,
+    val align: TextAlign = TextAlign.LEFT,
+    val lineSpacing: Float = 1.0f,
+    val letterSpacing: Float = 0.0f,
 )
 
 fun textName(text: String) = "Text: ${text.lines().first().take(16)}"
 
-// Text (may have several lines) as a bitmap, with a margin for glyphs that reach past their advance (cursive).
+// Text (may have several lines) as a bitmap, with a margin for glyphs that reach past their advance (italic/cursive).
 // pad = that margin; the text's top-left is at (pad, pad).
-fun textBitmap(text: String, size: Float, color: Int, typeface: Typeface): Pair<Bitmap, Int> {
+fun textBitmap(
+    text: String, size: Float, color: Int, typeface: Typeface,
+    align: TextAlign = TextAlign.LEFT,
+    lineSpacing: Float = 1.0f,
+    letterSpacing: Float = 0.0f,
+): Pair<Bitmap, Int> {
+    val cleanLine = lineSpacing.coerceIn(0.6f, 3.0f)
+    val cleanLetter = letterSpacing.coerceIn(-0.15f, 0.8f)
     val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         this.color = color
         textSize = size
         this.typeface = typeface
+        this.letterSpacing = cleanLetter
     }
     val w = ceil(text.lines().maxOf { Layout.getDesiredWidth(it, paint) }).toInt().coerceIn(1, 8192)
-    val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, w).build()
-    val pad = (size / 4).toInt()
+    val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, w)
+        .setAlignment(align.toLayoutAlignment())
+        .setLineSpacing(0f, cleanLine)
+        .build()
+    val pad = maxOf(4, (size / 3f).toInt())
     val bw = w + 2 * pad
     val bh = layout.height + 2 * pad
     require(bw.toLong() * bh <= 4096L * 4096) { "Text zu groß" }
