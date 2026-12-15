@@ -6284,6 +6284,7 @@ class MainActivity : Activity() {
             statusLabel.text = "Bild ${i + 1} / ${frames.size}  •  ~%.1f s  •  $sizeText".format(secs)
         }
         var scrubber: View? = null
+        var updatingSlider = false
         var setScrubberProgress: (Int) -> Unit = {}
         lateinit var playBtn: TextView
         val tick = object : Runnable {
@@ -6292,7 +6293,7 @@ class MainActivity : Activity() {
                 val next = if (currentIndex >= frames.lastIndex) 0 else currentIndex + 1
                 showFrame(next)
                 setScrubberProgress(next)
-                handler.postDelayed(this, 60L)
+                handler.postDelayed(this, 80L)
             }
         }
         fun stopPlayback() {
@@ -6300,27 +6301,37 @@ class MainActivity : Activity() {
             handler.removeCallbacks(tick)
             playBtn.text = "Abspielen"
         }
+        fun startPlayback() {
+            if (frames.size < 2) return
+            if (currentIndex >= frames.lastIndex) {
+                currentIndex = 0
+                showFrame(0)
+                setScrubberProgress(0)
+            }
+            playing = true
+            playBtn.text = "Pause"
+            handler.removeCallbacks(tick)
+            handler.postDelayed(tick, 80L)
+        }
         playBtn = chip(R.drawable.ic_video, "Abspielen").apply {
             isEnabled = frames.size >= 2
             alpha = if (frames.size >= 2) 1f else 0.45f
             setOnClickListener {
-                if (playing) {
-                    stopPlayback()
-                } else {
-                    if (currentIndex >= frames.lastIndex) currentIndex = 0
-                    playing = true
-                    text = "Pause"
-                    handler.post(tick)
-                }
+                if (playing) stopPlayback() else startPlayback()
             }
         }
         if (frames.size >= 2) {
             val slider = modernSlider(min = 0, max = frames.lastIndex, progress = currentIndex, label = "Zeitraffer-Vorschau") { pos ->
+                if (updatingSlider) return@modernSlider
                 if (playing) stopPlayback()
                 showFrame(pos)
             }
             scrubber = slider
-            setScrubberProgress = { pos -> slider.progress = pos }
+            setScrubberProgress = { pos ->
+                updatingSlider = true
+                slider.progress = pos
+                updatingSlider = false
+            }
         }
         lateinit var dlg: Dialog
         val box = LinearLayout(this).apply {
@@ -6403,6 +6414,7 @@ class MainActivity : Activity() {
             shownBitmap?.recycle()
             shownBitmap = null
         }
+        if (frames.size >= 2) startPlayback()
     }
 
     private fun exportTimelapse(targetSeconds: Int? = null) {
