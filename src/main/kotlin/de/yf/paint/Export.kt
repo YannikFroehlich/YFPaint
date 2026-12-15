@@ -436,10 +436,25 @@ fun readPsd(input: InputStream): PaintView.Project {
 
 // --- Timelapse ---
 
+// Picks evenly spaced frames (always keeping the first and last) so the 30 fps timelapse plus the final hold
+// fits within targetSeconds. Returns frames unchanged when targetSeconds is null or already short enough.
+fun <T> selectTimelapseFrames(frames: List<T>, targetSeconds: Int? = null, fps: Int = 30, holdFrames: Int = 60): List<T> {
+    if (targetSeconds == null || frames.size <= 2) return frames
+    val maxUnique = (targetSeconds * fps - holdFrames).coerceAtLeast(2)
+    if (frames.size <= maxUnique) return frames
+    val last = frames.lastIndex
+    return List(maxUnique) { i ->
+        val idx = ((i.toLong() * last) / (maxUnique - 1)).toInt().coerceIn(0, last)
+        frames[idx]
+    }
+}
+
 // Frames (JPEGs, oldest first) as an H.264 MP4 at 30 frames per second, each drawn fitted on white; the last frame
 // stays for two seconds. Video size: long side up to 1280, both sides a multiple of 16.
-fun encodeTimelapse(frames: List<File>, out: FileDescriptor) {
-    val first = frames.firstNotNullOfOrNull { BitmapFactory.decodeFile(it.path) } ?: error("keine Bilder")
+// targetSeconds: optional cap (e.g. 30 for a 30-second social-media cut).
+fun encodeTimelapse(frames: List<File>, out: FileDescriptor, targetSeconds: Int? = null) {
+    val selected = selectTimelapseFrames(frames, targetSeconds)
+    val first = selected.firstNotNullOfOrNull { BitmapFactory.decodeFile(it.path) } ?: error("keine Bilder")
     val s = minOf(1f, 1280f / maxOf(first.width, first.height))
     val w = maxOf(16, (first.width * s).toInt() / 16 * 16)
     val h = maxOf(16, (first.height * s).toInt() / 16 * 16)
@@ -521,7 +536,7 @@ fun encodeTimelapse(frames: List<File>, out: FileDescriptor) {
             }
         }
         var last = false
-        for ((k, f) in frames.withIndex()) {
+        for ((k, f) in selected.withIndex()) {
             val b = BitmapFactory.decodeFile(f.path) ?: continue
             canvas.drawColor(Color.WHITE)
             val fs = minOf(w.toFloat() / b.width, h.toFloat() / b.height)
@@ -530,7 +545,7 @@ fun encodeTimelapse(frames: List<File>, out: FileDescriptor) {
             canvas.drawBitmap(b, null, android.graphics.RectF((w - dw) / 2, (h - dh) / 2, (w + dw) / 2, (h + dh) / 2), paint)
             b.recycle()
             frame.getPixels(px, 0, w, 0, 0, w, h)
-            last = k == frames.lastIndex
+            last = k == selected.lastIndex
             repeat(if (last) 60 else 1) { queue(false) }
         }
         if (n == 0L) error("keine Bilder")

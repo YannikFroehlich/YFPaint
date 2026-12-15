@@ -45,6 +45,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.InputType
 import android.text.SpannableString
@@ -104,9 +105,10 @@ private const val REQ_PSD = 6
 private const val REQ_ZIP = 7
 private const val REQ_BACKUP = 8
 private const val REQ_RESTORE = 9
+private const val REQ_FONT = 10
 // Gallery files that go into a backup, relative to the pictures folder. Restore accepts nothing else (no paths
 // outside the folder, no other files).
-private val BACKUP_NAME = Regex("""\d+(\.yfpaint|\.png|\.name|-frames/\d+\.jpg|-versions/\d+\.(yfpaint|png|name))""")
+private val BACKUP_NAME = Regex("""\d+(\.yfpaint|\.png|\.name|-frames/(\d+\.jpg|\.paused)|-versions/\d+\.(yfpaint|png|name))""")
 // Versions: one when you leave a changed picture (other picture, app in background) and at most every
 // VERSION_EVERY_MS while painting. The newest MAX_AUTO_VERSIONS automatic ones are kept, named ones until deleted.
 private const val VERSION_EVERY_MS = 10 * 60_000L
@@ -1024,6 +1026,20 @@ class MainActivity : Activity() {
         if (name.isNullOrBlank()) nameFile(id).delete() else nameFile(id).writeText(name.trim().take(100))
     }
     private fun framesDir(id: String) = File(picturesDir, "$id-frames")
+    private fun timelapsePausedFile(id: String) = File(framesDir(id), ".paused")
+    private fun isTimelapsePaused(id: String) = timelapsePausedFile(id).exists()
+    private fun setTimelapsePaused(id: String, paused: Boolean) {
+        val f = timelapsePausedFile(id)
+        if (paused) {
+            f.parentFile?.mkdirs()
+            runCatching { f.writeText("1") }
+        } else {
+            f.delete()
+        }
+    }
+    private fun timelapseFrames(id: String): List<File> =
+        framesDir(id).listFiles { f -> f.isFile && f.name.endsWith(".jpg", ignoreCase = true) }
+            ?.sortedBy { it.name }.orEmpty()
     // Earlier states of a picture: <id>-versions/<time>.yfpaint with <time>.png thumbnail and optional <time>.name.
     private fun versionsDir(id: String) = File(picturesDir, "$id-versions")
     private fun newId() = System.currentTimeMillis().toString()
@@ -1040,13 +1056,18 @@ class MainActivity : Activity() {
     private var lastVersionTime = System.currentTimeMillis()
     // Timelapse: a small frame of the picture after each change (debounced), written on the save queue.
     private val captureFrame = Runnable {
-        if (!restored || paintView.docW == 0) return@Runnable
+        if (!restored || paintView.docW == 0 || isTimelapsePaused(currentId)) return@Runnable
         val b = paintView.preview(FRAME_SIDE)
-        val dir = framesDir(currentId)
+        val id = currentId
+        val dir = framesDir(id)
         autosaveQueue.execute {
             try {
-                dir.mkdirs()
-                File(dir, "%06d.jpg".format(dir.list()?.size ?: 0)).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+                if (!isTimelapsePaused(id)) {
+                    dir.mkdirs()
+                    val next = (dir.listFiles { f -> f.isFile && f.name.endsWith(".jpg", ignoreCase = true) }
+                        ?.mapNotNull { it.nameWithoutExtension.toIntOrNull() }?.maxOrNull() ?: -1) + 1
+                    File(dir, "%06d.jpg".format(next)).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+                }
             } catch (e: Throwable) {
                 Log.w("YFPaint", "timelapse frame failed", e)
             }
@@ -1087,7 +1108,6 @@ class MainActivity : Activity() {
     // Reference picture over the canvas: drag to move, pinch to resize, tap to pick a color from it.
     private lateinit var refView: ImageView
     private var refBitmap: Bitmap? = null
-    private val refFile by lazy { File(filesDir, "reference.png") }
     // Floating Navigator preview card: shows the whole picture + live viewport polygon, tap/drag to pan, pinch to resize.
     private var navigatorOpen = false
     private var navigatorCard: LinearLayout? = null
@@ -1098,9 +1118,36 @@ class MainActivity : Activity() {
     // Camera photo target while the camera app is open.
     // ponytail: lost if Android kills the app while the camera is open; keep it in onSaveInstanceState if that happens.
     private var pendingPhoto: Uri? = null
+    private val fontsDir by lazy { File(filesDir, "fonts").apply { mkdirs() } }
+    private var pendingFontImport: ((String) -> Unit)? = null
     private var textSize = 96f
-    private var textFont = 0
+    private var textFamily = "sans-serif"
     private var textBold = false
+    private var textItalic = false
+    private var textAlign = TextAlign.LEFT
+    private var textLineSpacing = 1.0f
+    private var textLetterSpacing = 0.0f
+
+    private fun availableFonts(): List<Pair<String, String>> {
+        val custom = fontsDir.listFiles { f ->
+            f.isFile && (f.name.endsWith(".ttf", ignoreCase = true) || f.name.endsWith(".otf", ignoreCase = true))
+        }?.sortedBy { it.name.lowercase() }?.map { f ->
+            f.nameWithoutExtension.replace('_', ' ').take(18) to "file:${f.name}"
+        }.orEmpty()
+        return FONTS + custom
+    }
+
+    private fun resolveTypeface(family: String, bold: Boolean, italic: Boolean): Typeface {
+        val style = textStyle(bold, italic)
+        if (family.startsWith("file:")) {
+            val file = File(fontsDir, family.removePrefix("file:"))
+            if (file.isFile) {
+                runCatching { return Typeface.create(Typeface.createFromFile(file), style) }
+            }
+            return Typeface.create("sans-serif", style)
+        }
+        return Typeface.create(family, style)
+    }
     private var fullscreen = false
     private var applyFullscreen: (Boolean) -> Unit = {}
     private var fullscreenBackRegistered = false
@@ -1191,15 +1238,12 @@ class MainActivity : Activity() {
             }
         }
         paintView.onText = { x, y -> textDialog(x, y) }
+        paintView.onReferenceChange = { ref -> syncReferenceView(ref) }
         navigatorOpen = prefs.getBoolean("navigatorOpen", false)
         wet = WetLayer(this)
         paintView.wet = wet
         refView = referenceView()
         buildUi()
-        thread {
-            val b = runCatching { if (refFile.exists()) BitmapFactory.decodeFile(refFile.path) else null }.getOrNull()
-            if (b != null) runOnUiThread { showReference(b) }
-        }
 
         // Restore the last picture. Until this is done, onStop must not overwrite the autosave with the empty start canvas.
         // Before the gallery there was one autosave.yfpaint; it becomes the first gallery picture.
@@ -4775,6 +4819,10 @@ class MainActivity : Activity() {
                 Tile("Raster-Optionen…", R.drawable.ic_sliders) { gridOptionsDialog() }.takeIf { gr != null },
             ),
             "Ansicht & Referenz" to listOfNotNull(
+                Tile("Tonwert-\u00ADCheck", R.drawable.ic_eye, selected = pv.grayscalePreview) {
+                    pv.grayscalePreview = !pv.grayscalePreview
+                    note(if (pv.grayscalePreview) "Tonwert-Check an (Graustufen)" else "Tonwert-Check aus")
+                },
                 Tile("Navigator-Vorschau", R.drawable.ic_navigator, selected = navigatorOpen) {
                     setNavigatorOpen(!navigatorOpen)
                 },
@@ -4787,8 +4835,9 @@ class MainActivity : Activity() {
                 // The reference picture itself, as the picture of the tile that closes it.
                 refBitmap?.let { b ->
                     Tile("Referenz schließen", picture = b) {
-                        showReference(null)
-                        refFile.delete()
+                        paintView.reference = null
+                        syncReferenceView(null)
+                        paintView.onEdit()
                     }
                 },
             ),
@@ -5060,6 +5109,10 @@ class MainActivity : Activity() {
                 MotionEvent.ACTION_UP -> if (moved) {
                     prefs.edit().putFloat("refX", v.translationX).putFloat("refY", v.translationY)
                         .putInt("refW", v.layoutParams.width).apply()
+                    paintView.reference?.let { cur ->
+                        paintView.reference = cur.copy(x = v.translationX, y = v.translationY, w = v.layoutParams.width)
+                        paintView.onEdit()
+                    }
                 } else refBitmap?.let { b ->
                     // A tap takes the color under it.
                     val x = (e.x / v.width * b.width).toInt().coerceIn(0, b.width - 1)
@@ -5074,45 +5127,90 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showReference(b: Bitmap?) {
+    private fun syncReferenceView(ref: PaintView.ReferenceImage?) {
+        val b = ref?.bitmap
         refBitmap = b
         refView.setImageBitmap(b)
         refView.visibility = if (b == null) View.GONE else View.VISIBLE
-        if (b != null) refView.layoutParams = refView.layoutParams.apply {
-            width = prefs.getInt("refW", (240 * dp).toInt())
-            height = width * b.height / b.width
+        if (ref != null && b != null) {
+            val dm = resources.displayMetrics
+            val w = ref.w.coerceIn((80 * dp).toInt(), maxOf((80 * dp).toInt(), dm.widthPixels))
+            refView.layoutParams = refView.layoutParams.apply {
+                width = w
+                height = maxOf(1, w * b.height / b.width)
+            }
+            refView.translationX = ref.x.coerceIn(0f, maxOf(0f, dm.widthPixels - 80 * dp))
+            refView.translationY = ref.y.coerceIn(0f, maxOf(0f, dm.heightPixels - 80 * dp))
         }
-        // Still within reach after the window got smaller (DeX, split screen) since it was placed.
-        val dm = resources.displayMetrics
-        refView.translationX = refView.translationX.coerceIn(0f, maxOf(0f, dm.widthPixels - 80 * dp))
-        refView.translationY = refView.translationY.coerceIn(0f, maxOf(0f, dm.heightPixels - 80 * dp))
         paintView.onChange()
     }
 
     // Text at document point (x, y): it becomes a new layer in free transform. On a text layer that is still text,
     // its text is edited instead, in its place.
-    private fun textDialog(x: Float, y: Float) {
+    private fun textDialog(x: Float, y: Float, draftText: String? = null) {
         val editing = paintView.textAt(x, y)
         val old = editing?.let { paintView.textOf(it) }
-        if (old != null) {
+        if (old != null && draftText == null) {
             textSize = old.size
-            textFont = FONTS.indexOfFirst { it.second == old.family }.coerceAtLeast(0)
+            textFamily = old.family
             textBold = old.bold
+            textItalic = old.italic
+            textAlign = old.align
+            textLineSpacing = old.lineSpacing
+            textLetterSpacing = old.letterSpacing
         }
-        val input = cardField(old?.text.orEmpty(), "Text eingeben…", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE, singleLine = false)
+        val fonts = availableFonts()
+        var chosenFont = fonts.indexOfFirst { it.second == textFamily }.coerceAtLeast(0)
+        var chosenBold = textBold
+        var chosenItalic = textItalic
+        var chosenAlign = textAlign
+        var chosenLine = textLineSpacing
+        var chosenLetter = textLetterSpacing
+        val input = cardField(draftText ?: old?.text.orEmpty(), "Text eingeben…", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE, singleLine = false)
         // Editing keeps the text's color unless asked; the color may have changed since it was placed.
         var useCurrentColor = false
         val recolorRow = if (old != null && old.color != paintView.color) {
             switchRow("Aktuelle Farbe nehmen", false) { useCurrentColor = it }
         } else null
-        val sizeVal = uiText("", 13f, TEXT, medium = true).apply {
+        fun valueLabel() = uiText("", 13f, TEXT, medium = true).apply {
             gravity = Gravity.END
             fontFeatureSettings = "tnum"
         }
+        val sizeVal = valueLabel()
         fun showSize() { sizeVal.text = "${textSize.roundToInt()}${Typography.nbsp}px" }
         showSize()
-        var chosenFont = textFont
-        var chosenBold = textBold
+        val lineVal = valueLabel()
+        fun showLine() { lineVal.text = "${(chosenLine * 100).roundToInt()}${Typography.nbsp}%" }
+        showLine()
+        val letterVal = valueLabel()
+        fun showLetter() {
+            val pct = (chosenLetter * 100).roundToInt()
+            letterVal.text = "${if (pct > 0) "+" else ""}$pct${Typography.nbsp}%"
+        }
+        showLetter()
+        lateinit var dlg: Dialog
+        val importFontBtn = chip(R.drawable.ic_plus, "Schrift (.ttf/.otf)").apply {
+            setOnClickListener {
+                val curText = input.text.toString()
+                textFamily = fonts[chosenFont].second
+                textBold = chosenBold
+                textItalic = chosenItalic
+                textAlign = chosenAlign
+                textLineSpacing = chosenLine
+                textLetterSpacing = chosenLetter
+                pendingFontImport = { newFamily ->
+                    textFamily = newFamily
+                    textDialog(x, y, draftText = curText)
+                }
+                dlg.dismiss()
+                startActivityForResult(
+                    Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").apply {
+                        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("font/ttf", "font/otf", "application/x-font-ttf", "application/x-font-opentype", "application/octet-stream"))
+                    },
+                    REQ_FONT,
+                )
+            }
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(input)
@@ -5125,29 +5223,62 @@ class MainActivity : Activity() {
             addView(modernSlider(min = 8, max = 400, progress = textSize.roundToInt(), label = "Textgröße") {
                 textSize = it.toFloat(); showSize()
             })
-            addView(uiText("Schriftart", 13f, MUTED, medium = true).apply { setPadding(0, (8 * dp).toInt(), 0, (6 * dp).toInt()) })
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (8 * dp).toInt(), 0, (6 * dp).toInt())
+                addView(uiText("Schriftart", 13f, MUTED, medium = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(importFontBtn)
+            })
             addView(HorizontalScrollView(this@MainActivity).apply {
                 isHorizontalScrollBarEnabled = false
-                addView(segmented(FONTS.map { it.first }, chosenFont) { chosenFont = it })
+                addView(segmented(fonts.map { it.first }, chosenFont) { chosenFont = it })
             })
-            addView(switchRow("Fett", chosenBold) { chosenBold = it }.apply { setPadding(0, (10 * dp).toInt(), 0, (4 * dp).toInt()) })
-            recolorRow?.let { addView(it.apply { setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt()) }) }
+            addView(uiText("Ausrichtung", 13f, MUTED, medium = true).apply { setPadding(0, (10 * dp).toInt(), 0, (6 * dp).toInt()) })
+            addView(segmented(TextAlign.entries.map { it.label }, chosenAlign.ordinal) { chosenAlign = TextAlign.entries[it] })
+            addView(switchRow("Fett", chosenBold) { chosenBold = it }.apply { setPadding(0, (8 * dp).toInt(), 0, (2 * dp).toInt()) })
+            addView(switchRow("Kursiv", chosenItalic) { chosenItalic = it }.apply { setPadding(0, (2 * dp).toInt(), 0, (4 * dp).toInt()) })
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (6 * dp).toInt(), 0, 0)
+                addView(uiText("Zeilenabstand", 14f, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(lineVal, LinearLayout.LayoutParams((64 * dp).toInt(), WRAP_CONTENT))
+            })
+            addView(modernSlider(min = 70, max = 220, progress = (chosenLine * 100).roundToInt(), label = "Zeilenabstand") {
+                chosenLine = it / 100f; showLine()
+            })
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (6 * dp).toInt(), 0, 0)
+                addView(uiText("Buchstabenabstand", 14f, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(letterVal, LinearLayout.LayoutParams((64 * dp).toInt(), WRAP_CONTENT))
+            })
+            addView(modernSlider(min = -10, max = 50, progress = (chosenLetter * 100).roundToInt(), label = "Buchstabenabstand") {
+                chosenLetter = it / 100f; showLetter()
+            })
+            recolorRow?.let { addView(it.apply { setPadding(0, (6 * dp).toInt(), 0, (4 * dp).toInt()) }) }
             if (old == null) addView(uiText(
                 "Danach mit dem Stift verschieben, mit zwei Fingern drehen und skalieren, Auswahl ▸ Fertig. " +
                     "Später mit dem Text-Werkzeug darauf tippen, um ihn zu ändern.",
                 12f, MUTED,
             ).apply { setPadding(0, (8 * dp).toInt(), 0, 0) })
         }
-        cardDialog(title = if (old != null) "Text ändern" else "Text", body = box, widthDp = 420) {
+        dlg = cardDialog(title = if (old != null) "Text ändern" else "Text", body = box, widthDp = 440) {
             val text = input.text.toString().trimEnd()
-            textFont = chosenFont
+            textFamily = fonts[chosenFont].second
             textBold = chosenBold
+            textItalic = chosenItalic
+            textAlign = chosenAlign
+            textLineSpacing = chosenLine
+            textLetterSpacing = chosenLetter
             if (text.isBlank()) return@cardDialog true
             try {
-                val family = FONTS[textFont].second
                 val color = if (old != null && !useCurrentColor) old.color else paintView.color
-                val (b, pad) = textBitmap(text, textSize, color, Typeface.create(family, if (textBold) Typeface.BOLD else Typeface.NORMAL))
-                val spec = TextSpec(text, textSize, color, family, textBold, pad, b.width, b.height, Matrix())
+                val tf = resolveTypeface(textFamily, textBold, textItalic)
+                val (b, pad) = textBitmap(text, textSize, color, tf, textAlign, textLineSpacing, textLetterSpacing)
+                val spec = TextSpec(
+                    text, textSize, color, textFamily, textBold, pad, b.width, b.height, Matrix(),
+                    italic = textItalic, align = textAlign, lineSpacing = textLineSpacing, letterSpacing = textLetterSpacing,
+                )
                 if (editing != null) paintView.editText(editing, spec, b) else paintView.placeImage(b, x - pad, y - pad, textName(text), spec)
                 b.recycle()
             } catch (e: Throwable) {
@@ -6108,27 +6239,192 @@ class MainActivity : Activity() {
                 Tile("Ebenen als PNGs (ZIP)", R.drawable.ic_archive) { create("application/zip", "Zeichnung-Ebenen.zip", REQ_ZIP) },
                 Tile("Projekt (.yfpaint)", R.drawable.ic_file) { create("application/octet-stream", "Zeichnung.yfpaint", REQ_SAVE) },
             ),
-            "Video (in Filme/YFPaint)" to listOf(Tile("Zeitraffer", R.drawable.ic_video) { exportTimelapse() }),
+            "Video (in Filme/YFPaint)" to listOf(Tile("Zeitraffer", R.drawable.ic_video) { timelapseDialog() }),
         ))
     }
 
-    private fun exportTimelapse() {
-        val frames = framesDir(currentId).listFiles()?.sortedBy { it.name }.orEmpty()
+    private fun timelapseDialog() {
+        val id = currentId
+        val frames = timelapseFrames(id)
+        var currentIndex = frames.lastIndex.coerceAtLeast(0)
+        var playing = false
+        var shownBitmap: Bitmap? = null
+        val handler = android.os.Handler(mainLooper)
+        val preview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            background = GradientDrawable().apply {
+                setColor(BG)
+                cornerRadius = 12 * dp
+            }
+            clipToOutline = true
+        }
+        val statusLabel = uiText("", 12f, MUTED).apply { fontFeatureSettings = "tnum" }
+        val totalBytes = frames.sumOf { it.length() }
+        val sizeText = when {
+            totalBytes >= 1_048_576L -> "%.1f MB".format(totalBytes / 1_048_576.0)
+            totalBytes >= 1024L -> "${totalBytes / 1024L} KB"
+            else -> "$totalBytes B"
+        }
+        fun showFrame(index: Int) {
+            if (frames.isEmpty()) {
+                preview.setImageBitmap(null)
+                statusLabel.text = "Noch keine Einzelbilder aufgenommen"
+                return
+            }
+            val i = index.coerceIn(0, frames.lastIndex)
+            currentIndex = i
+            val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+            val next = runCatching { BitmapFactory.decodeFile(frames[i].path, opts) }.getOrNull()
+            if (next != null) {
+                preview.setImageBitmap(next)
+                shownBitmap?.recycle()
+                shownBitmap = next
+            }
+            val secs = (frames.size / 30.0) + 2.0
+            statusLabel.text = "Bild ${i + 1} / ${frames.size}  •  ~%.1f s  •  $sizeText".format(secs)
+        }
+        var scrubber: View? = null
+        var setScrubberProgress: (Int) -> Unit = {}
+        lateinit var playBtn: TextView
+        val tick = object : Runnable {
+            override fun run() {
+                if (!playing || frames.size < 2) return
+                val next = if (currentIndex >= frames.lastIndex) 0 else currentIndex + 1
+                showFrame(next)
+                setScrubberProgress(next)
+                handler.postDelayed(this, 60L)
+            }
+        }
+        fun stopPlayback() {
+            playing = false
+            handler.removeCallbacks(tick)
+            playBtn.text = "Abspielen"
+        }
+        playBtn = chip(R.drawable.ic_video, "Abspielen").apply {
+            isEnabled = frames.size >= 2
+            alpha = if (frames.size >= 2) 1f else 0.45f
+            setOnClickListener {
+                if (playing) {
+                    stopPlayback()
+                } else {
+                    if (currentIndex >= frames.lastIndex) currentIndex = 0
+                    playing = true
+                    text = "Pause"
+                    handler.post(tick)
+                }
+            }
+        }
+        if (frames.size >= 2) {
+            val slider = modernSlider(min = 0, max = frames.lastIndex, progress = currentIndex, label = "Zeitraffer-Vorschau") { pos ->
+                if (playing) stopPlayback()
+                showFrame(pos)
+            }
+            scrubber = slider
+            setScrubberProgress = { pos -> slider.progress = pos }
+        }
+        lateinit var dlg: Dialog
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            if (frames.isNotEmpty()) {
+                addView(preview, LinearLayout.LayoutParams(MATCH_PARENT, (220 * dp).toInt()))
+                addView(LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, (10 * dp).toInt(), 0, (4 * dp).toInt())
+                    addView(playBtn)
+                    addView(statusLabel.apply { setPadding((12 * dp).toInt(), 0, 0, 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                })
+                scrubber?.let { addView(it) }
+            } else {
+                addView(statusLabel.apply { setPadding(0, (4 * dp).toInt(), 0, (8 * dp).toInt()) })
+            }
+            addView(switchRow("Aufnahme für dieses Bild pausieren", isTimelapsePaused(id)) { paused ->
+                setTimelapsePaused(id, paused)
+                note(if (paused) "Zeitraffer-Aufnahme pausiert" else "Zeitraffer-Aufnahme aktiv")
+            }.apply { setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt()) })
+            if (frames.size >= 2) {
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+                    addView(chip(R.drawable.ic_video, "Volle Länge").apply {
+                        setOnClickListener {
+                            stopPlayback()
+                            dlg.dismiss()
+                            exportTimelapse(targetSeconds = null)
+                        }
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
+                    addView(chip(R.drawable.ic_video, "30-Sek.-Export").apply {
+                        setOnClickListener {
+                            stopPlayback()
+                            dlg.dismiss()
+                            exportTimelapse(targetSeconds = 30)
+                        }
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = (6 * dp).toInt() })
+                })
+            }
+            if (frames.isNotEmpty()) {
+                addView(chip(R.drawable.ic_trash, "Aufgenommene Frames löschen ($sizeText)").apply {
+                    setTextColor(DANGER)
+                    compoundDrawableTintList = ColorStateList.valueOf(DANGER)
+                    setOnClickListener {
+                        stopPlayback()
+                        confirmCard(
+                            title = "Zeitraffer-Frames löschen?",
+                            message = "Alle ${frames.size} Einzelbilder ($sizeText) dieses Projekts werden entfernt. Das Bild selbst bleibt unverändert.",
+                            okLabel = "Löschen",
+                            danger = true,
+                        ) {
+                            dlg.dismiss()
+                            autosaveQueue.execute {
+                                frames.forEach { it.delete() }
+                                runOnUiThread { note("Zeitraffer-Frames gelöscht") }
+                            }
+                        }
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (8 * dp).toInt() }
+                })
+            }
+        }
+        showFrame(currentIndex)
+        dlg = cardDialog(
+            title = "Zeitraffer",
+            body = box,
+            widthDp = 460,
+            okLabel = null,
+            cancelLabel = "Schließen",
+            onCancel = {
+                stopPlayback()
+                shownBitmap?.recycle()
+                shownBitmap = null
+            },
+        )
+        dlg.setOnDismissListener {
+            stopPlayback()
+            shownBitmap?.recycle()
+            shownBitmap = null
+        }
+    }
+
+    private fun exportTimelapse(targetSeconds: Int? = null) {
+        val frames = timelapseFrames(currentId)
         if (frames.size < 2) {
             note("Noch kein Zeitraffer: er wird beim Malen aufgenommen", long = true)
             return
         }
-        note("Zeitraffer wird erstellt (${frames.size} Bilder)…")
+        val selected = selectTimelapseFrames(frames, targetSeconds)
+        val suffix = if (targetSeconds != null) " (${targetSeconds}s-Kurzfassung, ${selected.size} Bilder)" else " (${frames.size} Bilder)"
+        note("Zeitraffer wird erstellt$suffix…")
         background("Zeitraffer gespeichert in Filme/YFPaint", "Video fehlgeschlagen") {
+            val name = if (targetSeconds != null) "yfpaint_${targetSeconds}s_${System.currentTimeMillis()}.mp4" else "yfpaint_${System.currentTimeMillis()}.mp4"
             val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, "yfpaint_${System.currentTimeMillis()}.mp4")
+                put(MediaStore.Video.Media.DISPLAY_NAME, name)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
                 put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/YFPaint")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             }
             val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: error("MediaStore insert failed")
             try {
-                contentResolver.openFileDescriptor(uri, "rw")?.use { encodeTimelapse(frames, it.fileDescriptor) } ?: error("Datei nicht beschreibbar")
+                contentResolver.openFileDescriptor(uri, "rw")?.use { encodeTimelapse(frames, it.fileDescriptor, targetSeconds) } ?: error("Datei nicht beschreibbar")
                 contentResolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
             } catch (e: Throwable) {
                 contentResolver.delete(uri, null, null)
@@ -6195,8 +6491,47 @@ class MainActivity : Activity() {
             REQ_RESTORE -> restoreGallery(uri)
             REQ_REFERENCE -> background("Referenzbild geöffnet", "Öffnen fehlgeschlagen") {
                 val b = decodeImage(uri, 2048, 2048)
-                refFile.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
-                runOnUiThread { showReference(b) }
+                val png = java.io.ByteArrayOutputStream().also { b.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+                val ref = PaintView.ReferenceImage(
+                    bitmap = b,
+                    x = prefs.getFloat("refX", 88 * dp),
+                    y = prefs.getFloat("refY", 76 * dp),
+                    w = prefs.getInt("refW", (240 * dp).toInt()),
+                    png = png,
+                )
+                runOnUiThread {
+                    paintView.reference = ref
+                    syncReferenceView(ref)
+                    paintView.onEdit()
+                }
+            }
+            REQ_FONT -> {
+                val cb = pendingFontImport
+                pendingFontImport = null
+                background("Schriftart importiert", "Schriftart ungültig") {
+                    val rawName = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    } ?: "Schrift.ttf"
+                    val fileName = sanitizeFontFileName(rawName)
+                    val dest = File(fontsDir, fileName)
+                    val tmp = File(fontsDir, "$fileName.tmp")
+                    try {
+                        contentResolver.openInputStream(uri)?.use { input ->
+                            tmp.outputStream().use { out -> input.copyTo(out) }
+                        } ?: error("Datei nicht lesbar")
+                        require(tmp.length() in 1..(20L * 1024 * 1024)) { "Schriftdatei zu groß" }
+                        // Validate that Android can load the font before keeping it.
+                        Typeface.createFromFile(tmp)
+                        if (!tmp.renameTo(dest)) {
+                            tmp.copyTo(dest, overwrite = true)
+                            tmp.delete()
+                        }
+                    } catch (e: Throwable) {
+                        tmp.delete()
+                        throw e
+                    }
+                    runOnUiThread { cb?.invoke("file:$fileName") }
+                }
             }
         }
     }

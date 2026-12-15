@@ -272,10 +272,19 @@ class PaintView(context: Context) : View(context) {
 
     class Adjust(val kind: FilterKind, val params: FloatArray)
 
+    // Per-project reference image saved inside .yfpaint (position and display width in screen pixels).
+    data class ReferenceImage(
+        val bitmap: Bitmap,
+        val x: Float,
+        val y: Float,
+        val w: Int,
+        val png: ByteArray? = null,
+    )
+
     class Project(
         val w: Int, val h: Int, val layers: List<Layer>, val active: Int, val layerCount: Int,
         val paper: Int = Color.WHITE, val guide: Guide? = null, val ruler: Ruler? = null,
-        val grid: DrawingGrid? = null,
+        val grid: DrawingGrid? = null, val reference: ReferenceImage? = null,
     )
 
     // History entries. Undo replays all ops of a layer, so every op must render the same way every time.
@@ -445,6 +454,19 @@ class PaintView(context: Context) : View(context) {
     private var snapDir: PointF? = null
     // Text tool: a touch at this document point asks for the text.
     var onText: (Float, Float) -> Unit = { _, _ -> }
+    // Non-destructive grayscale preview ("Tonwert-Check") for the on-screen canvas only.
+    var grayscalePreview = false
+        set(v) {
+            if (field == v) return
+            field = v
+            invalidate()
+        }
+    private val grayPaint = Paint().apply {
+        colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+    }
+    // Optional per-project reference image saved in .yfpaint.
+    var reference: ReferenceImage? = null
+    var onReferenceChange: (ReferenceImage?) -> Unit = {}
     var liquifyMode = LiquifyMode.PUSH
     var liquifyStrength = 0.5f
     // Paint on the active layer's mask instead of its pixels (paint shows, eraser hides).
@@ -886,8 +908,10 @@ class PaintView(context: Context) : View(context) {
         canvas.save()
         canvas.clipRect(docRect)
         hwFrame = canvas.isHardwareAccelerated
+        val grayLayer = if (grayscalePreview) canvas.saveLayer(docRect, grayPaint) else -1
         if (hwFrame) compositeScreen(canvas) else composite(canvas, live = true)
         flash?.let { drawFlash(canvas, it) }
+        if (grayLayer >= 0) canvas.restoreToCount(grayLayer)
         hwFrame = false
         // Copies of layers that were not drawn (hidden, deleted, undone) go; the GC frees them.
         gpu.keys.retainAll(gpuUsed)
@@ -2514,7 +2538,7 @@ class PaintView(context: Context) : View(context) {
             }
         }
         if (forSave) savedPngs.keys.retainAll(layers.flatMap { l -> listOfNotNull(l.bitmap, l.mask?.bitmap) }.toSet())
-        return Project(docW, docH, copies, active, layerCount, paper, guide?.copy(), ruler?.copy(), grid)
+        return Project(docW, docH, copies, active, layerCount, paper, guide?.copy(), ruler?.copy(), grid, reference?.copy())
     }
 
     // Starts over with one empty layer.
@@ -2559,8 +2583,10 @@ class PaintView(context: Context) : View(context) {
         active = p.active
         editMask = false
         ruler = p.ruler
+        reference = p.reference
         selMask = null
         mode = Mode.DRAW // also notifies onChange
+        onReferenceChange(reference)
         fit()
     }
 
@@ -3594,7 +3620,7 @@ class PaintView(context: Context) : View(context) {
         val idx = layers.indexOf(s.layer)
         if (idx < 0) return false
         val above = layers.subList(idx + 1, layers.size)
-        return !s.erase && !s.lockAlpha && s.brush.smudge == 0f && s.clone == null &&
+        return !grayscalePreview && !s.erase && !s.lockAlpha && s.brush.smudge == 0f && s.clone == null &&
             s.sym == null && !s.fill && s.mask == null && s.layer.mask == null &&
             s.layer.opacity == 1f && !s.layer.clip && s.layer.effects?.active != true &&
             s.layer.blend == BlendMode.SRC_OVER && above.none { it.visible } &&
