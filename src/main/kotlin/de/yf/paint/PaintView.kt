@@ -157,11 +157,12 @@ private const val TAP_MS = 250L
 // slops long. Tuned by feel.
 private const val ADJUST_LEAD = 1.7f
 private const val ADJUST_SWITCH_SLOPS = 12
-// Undo replays ops of a layer worth at most about this much, starting from the newest checkpoint: a stroke counts 1,
-// slow ops more (PaintView.weight).
+// Undo replays ops of a layer worth at most about this much, starting from the newest checkpoint: a plain stroke
+// counts 1, slow ops (airbrush, smudge, filter, liquify) scale with their measured render time (PaintView.weight).
 private const val CHECKPOINT_EVERY = 25
+private const val MS_PER_WEIGHT = 8L
 // ponytail: checkpoints are full-size bitmap copies (~18 MB each); fewer per layer = less memory, slower deep undo.
-private const val MAX_CHECKPOINTS = 3
+private const val MAX_CHECKPOINTS = 8
 // All checkpoints together may take this share of the device's memory, within these limits.
 private const val CHECKPOINT_RAM_SHARE = 16
 private const val MIN_CHECKPOINT_BYTES = 128L shl 20
@@ -297,6 +298,8 @@ class PaintView(context: Context) : View(context) {
     // back and bring them back together.
     sealed class Op(val layer: Layer) {
         var batch: Any? = null
+        // Measured full render duration in ms (used only for checkpoint weighting, never affects pixels).
+        var renderMs: Long = -1L
     }
     // seed: stamp randomness, identical on every replay. lockAlpha, curves, sym: as they were when the stroke was drawn.
     // fill: also fill the area inside the points (filled shapes). outline = false: only the fill (lasso fill).
@@ -2393,7 +2396,7 @@ class PaintView(context: Context) : View(context) {
         do {
             op = history.removeAt(history.lastIndex)
             redoStack.add(op)
-            if (undoState(op)) rebuild(op.layer)
+            if (undoState(op) && !restoreUndoPatch(op)) rebuild(op.layer)
         } while (batch != null && history.lastOrNull()?.batch === batch)
         if (op !is Select) onEdit()
         onNote("Rückgängig: " + stepLabel(history.size))
@@ -2408,6 +2411,7 @@ class PaintView(context: Context) : View(context) {
             op = redoStack.removeAt(redoStack.lastIndex)
             history.add(op)
             if (redoState(op)) {
+                saveUndoPatch(op)
                 render(op.layer.canvas, op)
                 checkpoint(op.layer)
                 invalidate()
@@ -2473,6 +2477,7 @@ class PaintView(context: Context) : View(context) {
         while (history.size > n) {
             val op = history.removeAt(history.lastIndex)
             redoStack.add(op)
+            dropUndoPatch(op)
             if (undoState(op)) touched += op.layer
         }
         touched.forEach { rebuild(it) }
@@ -2480,6 +2485,7 @@ class PaintView(context: Context) : View(context) {
             val op = redoStack.removeAt(redoStack.lastIndex)
             history.add(op)
             if (redoState(op)) {
+                saveUndoPatch(op)
                 render(op.layer.canvas, op)
                 checkpoint(op.layer)
             }
@@ -2578,7 +2584,9 @@ class PaintView(context: Context) : View(context) {
         release()
         smalls.clear()
         savedPngs.clear()
+        checkpoints.forEach { it.bitmap.recycle() }
         checkpoints.clear()
+        clearUndoPatches()
         clearStackCaches()
         clearEffectCaches()
         gpu.clear()
@@ -3644,6 +3652,7 @@ class PaintView(context: Context) : View(context) {
     private fun push(op: Op) {
         history.add(op)
         redoStack.clear()
+        saveUndoPatch(op)
         render(op.layer.canvas, op)
         checkpoint(op.layer)
         invalidate()
@@ -3979,65 +3988,161 @@ class PaintView(context: Context) : View(context) {
     // Pixels of a layer after its first n ops. All layers' checkpoints, oldest first; those of one layer have rising n.
     private class Checkpoint(val layer: Layer, val n: Int, val bitmap: Bitmap)
     private val checkpoints = ArrayList<Checkpoint>()
+    // Cropped pixels of op.layer right before op was drawn: lets undo restore a stroke/fill in ~1 ms without
+    // replaying earlier strokes (PAINT-19). Shares the checkpointBytes memory budget with checkpoints.
+    private class UndoPatch(val op: Op, val layer: Layer, val left: Int, val top: Int, val bitmap: Bitmap)
+    private val undoPatches = ArrayList<UndoPatch>()
+    private val patchRestorePaint = Paint().apply { blendMode = BlendMode.SRC }
+    private val patchBounds = RectF()
     private val checkpointBytes by lazy {
         val info = ActivityManager.MemoryInfo()
         context.getSystemService(ActivityManager::class.java).getMemoryInfo(info)
         (info.totalMem / CHECKPOINT_RAM_SHARE).coerceIn(MIN_CHECKPOINT_BYTES, MAX_CHECKPOINT_BYTES)
     }
 
-    // How long an op takes to replay, in plain strokes, roughly. Filters and liquify can take a second each, so each
-    // gets a checkpoint right after it.
+    private fun undoMemoryBytes(): Long =
+        checkpoints.sumOf { it.bitmap.allocationByteCount.toLong() } +
+            undoPatches.sumOf { it.bitmap.allocationByteCount.toLong() }
+
+    private fun trimUndoMemory() {
+        while (undoMemoryBytes() > checkpointBytes) {
+            val redundantCp = checkpoints.firstOrNull { c -> checkpoints.last { it.layer === c.layer } !== c }
+            if (redundantCp != null) {
+                checkpoints.remove(redundantCp)
+                redundantCp.bitmap.recycle()
+                continue
+            }
+            if (undoPatches.size > 1) {
+                undoPatches.removeAt(0).bitmap.recycle()
+                continue
+            }
+            if (checkpoints.size > 1) {
+                checkpoints.removeAt(0).bitmap.recycle()
+                continue
+            }
+            break
+        }
+    }
+
+    // Saves the cropped layer pixels that op is about to overwrite so undo can restore them directly.
+    private fun saveUndoPatch(op: Op) {
+        val bmp = op.layer.bitmap
+        val l: Int
+        val t: Int
+        val r: Int
+        val b: Int
+        when (op) {
+            is Stroke -> {
+                if (op.brush.smudge > 0f && !op.erase) return
+                StrokeRenderer.strokeBounds(op, patchBounds)
+                if (patchBounds.isEmpty) return
+                l = floor(patchBounds.left - 2f).toInt().coerceIn(0, bmp.width)
+                t = floor(patchBounds.top - 2f).toInt().coerceIn(0, bmp.height)
+                r = ceil(patchBounds.right + 2f).toInt().coerceIn(0, bmp.width)
+                b = ceil(patchBounds.bottom + 2f).toInt().coerceIn(0, bmp.height)
+            }
+            is Fill -> {
+                l = op.left.coerceIn(0, bmp.width)
+                t = op.top.coerceIn(0, bmp.height)
+                r = (op.left + op.area.width).coerceIn(0, bmp.width)
+                b = (op.top + op.area.height).coerceIn(0, bmp.height)
+            }
+            else -> return
+        }
+        val rw = r - l
+        val rh = b - t
+        if (rw <= 0 || rh <= 0) return
+        val copy = try {
+            Bitmap.createBitmap(bmp, l, t, rw, rh)
+        } catch (_: OutOfMemoryError) {
+            null
+        } ?: return
+        undoPatches.add(UndoPatch(op, op.layer, l, t, copy))
+        trimUndoMemory()
+    }
+
+    private fun restoreUndoPatch(op: Op): Boolean {
+        val idx = undoPatches.indexOfLast { it.op === op && it.layer === op.layer }
+        if (idx < 0) return false
+        val patch = undoPatches.removeAt(idx)
+        val count = layerOps(op.layer).size
+        checkpoints.removeAll { c -> (c.layer === op.layer && c.n > count).also { if (it) c.bitmap.recycle() } }
+        op.layer.canvas.drawBitmap(patch.bitmap, patch.left.toFloat(), patch.top.toFloat(), patchRestorePaint)
+        patch.bitmap.recycle()
+        invalidate()
+        return true
+    }
+
+    private fun dropUndoPatch(op: Op) {
+        val idx = undoPatches.indexOfLast { it.op === op }
+        if (idx >= 0) undoPatches.removeAt(idx).bitmap.recycle()
+    }
+
+    private fun clearUndoPatches() {
+        undoPatches.forEach { it.bitmap.recycle() }
+        undoPatches.clear()
+    }
+
+    // How long an op takes to replay, in plain strokes, roughly. Filters, liquify and slow brush strokes (e.g.
+    // large airbrush) scale up so checkpoints land right after them.
     private fun weight(op: Op) = when {
         op is Filter || op is Liquify -> CHECKPOINT_EVERY
+        op.renderMs >= 0L -> weightFromRenderMs(op.renderMs, MS_PER_WEIGHT, CHECKPOINT_EVERY)
         op is Stroke && op.brush.smudge > 0f && !op.erase -> CHECKPOINT_EVERY / 5
         else -> 1
     }
 
     // After an op is drawn into its layer: keeps a copy of the pixels if replaying from the last one got slow.
     // ops = the layer's ops drawn so far.
-    // ponytail: with a huge picture only a few copies fit; painting on several layers in turn then copies after every
-    // op. Tiles (copy only what changed) if that lags.
     private fun checkpoint(l: Layer, ops: List<Op> = layerOps(l)) {
         val last = checkpoints.lastOrNull { it.layer === l }?.n ?: 0
         if (ops.subList(last, ops.size).sumOf { weight(it) } < CHECKPOINT_EVERY) return
+        saveCheckpoint(l, ops.size)
+    }
+
+    private fun saveCheckpoint(l: Layer, n: Int) {
         val b = try {
             l.bitmap.copy(Bitmap.Config.ARGB_8888, false)
-        } catch (e: OutOfMemoryError) {
+        } catch (_: OutOfMemoryError) {
             null // undo is slower without it, nothing else
         } ?: return
-        checkpoints.add(Checkpoint(l, ops.size, b))
-        fun drop(c: Checkpoint) {
+        checkpoints.add(Checkpoint(l, n, b))
+        checkpoints.filter { it.layer === l }.dropLast(MAX_CHECKPOINTS).forEach { c ->
             checkpoints.remove(c)
             c.bitmap.recycle()
         }
-        checkpoints.filter { it.layer === l }.dropLast(MAX_CHECKPOINTS).forEach(::drop)
-        // Over the limit: first the older ones of layers that keep a newer one, then the oldest; the new one stays.
-        while (checkpoints.size > 1 && checkpoints.sumOf { it.bitmap.allocationByteCount.toLong() } > checkpointBytes) {
-            drop(checkpoints.firstOrNull { c -> checkpoints.last { it.layer === c.layer } !== c } ?: checkpoints[0])
-        }
+        trimUndoMemory()
     }
 
-    // Undo: start from the newest checkpoint that is still in the history (or the base), replay the ops after it.
+    // Undo fallback: start from the newest checkpoint that is still in the history (or the base), replay the ops after it.
     private fun rebuild(l: Layer) {
         val ops = layerOps(l)
+        val opSet = ops.toHashSet()
+        undoPatches.removeAll { p -> (p.layer === l && p.op !in opSet).also { if (it) p.bitmap.recycle() } }
         checkpoints.removeAll { c -> (c.layer === l && c.n > ops.size).also { if (it) c.bitmap.recycle() } }
         val canvas = l.canvas // makes l.base, so before erasing
         l.bitmap.eraseColor(Color.TRANSPARENT)
         val cp = checkpoints.lastOrNull { it.layer === l }
+        val start = cp?.n ?: 0
         (cp?.bitmap ?: l.base)?.let { canvas.drawBitmap(it, 0f, 0f, null) }
-        for (i in (cp?.n ?: 0) until ops.size) {
+        // Plan checkpoint positions upfront so a long replay of heavy ops only allocates the last MAX_CHECKPOINTS copies.
+        val planned = planCheckpoints(ops, start)
+        for (i in start until ops.size) {
             render(canvas, ops[i])
-            // Again on the way, so the next undo doesn't start as far back.
-            checkpoint(l, ops.subList(0, i + 1))
+            if (i in planned) saveCheckpoint(l, i + 1)
         }
         invalidate()
     }
+
+    private fun planCheckpoints(ops: List<Op>, start: Int): Set<Int> =
+        planCheckpointIndices(ops.map(::weight), start, CHECKPOINT_EVERY, MAX_CHECKPOINTS)
 
     // An op limited to a selection is drawn as plain paint into an offscreen layer, cut to the mask, and then put
     // on the layer in one go: normally, with SRC_ATOP for locked transparency, or with DST_OUT to erase.
     // Smudge strokes apply their mask and lock themselves, pixel by pixel.
     // ink: the start of op already drawn, for the stroke in progress.
     private fun render(canvas: Canvas, op: Op, ink: Ink? = null) {
+        val t0 = if (ink == null) System.nanoTime() else 0L
         val mask = when (op) {
             is Stroke -> op.mask.takeIf { op.brush.smudge == 0f || op.erase }
             is Gradient -> op.mask
@@ -4045,19 +4150,20 @@ class PaintView(context: Context) : View(context) {
         }
         if (mask == null) {
             draw(canvas, op, plain = false, ink)
-            return
+        } else {
+            val erase = op is Stroke && op.erase || op is Gradient && op.erase
+            val lock = op is Stroke && op.lockAlpha || op is Gradient && op.lockAlpha
+            stencilPaint.blendMode = when {
+                erase -> BlendMode.DST_OUT
+                lock -> BlendMode.SRC_ATOP
+                else -> BlendMode.SRC_OVER
+            }
+            canvas.saveLayer(null, stencilPaint)
+            draw(canvas, op, plain = true, ink)
+            Masks.keepInside(canvas, mask)
+            canvas.restore()
         }
-        val erase = op is Stroke && op.erase || op is Gradient && op.erase
-        val lock = op is Stroke && op.lockAlpha || op is Gradient && op.lockAlpha
-        stencilPaint.blendMode = when {
-            erase -> BlendMode.DST_OUT
-            lock -> BlendMode.SRC_ATOP
-            else -> BlendMode.SRC_OVER
-        }
-        canvas.saveLayer(null, stencilPaint)
-        draw(canvas, op, plain = true, ink)
-        Masks.keepInside(canvas, mask)
-        canvas.restore()
+        if (ink == null) op.renderMs = (System.nanoTime() - t0) / 1_000_000L
     }
 
     // plain: ignore erase and lock (the caller applies them).
