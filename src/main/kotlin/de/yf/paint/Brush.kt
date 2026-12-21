@@ -344,6 +344,22 @@ class StrokeRenderer {
             val b = s.brush
             return s.size * (1 + maxOf(0f, b.tiltSize)) * (1 + maxOf(0f, b.velocitySize)) * (1 + 2 * b.scatter) + 2
         }
+
+        // Everything the stroke and its symmetric copies can touch, with room for tilt, scatter and size jitter.
+        fun strokeBounds(s: PaintView.Stroke, out: RectF) {
+            val p0 = s.points.firstOrNull() ?: return out.setEmpty()
+            out.set(p0.x, p0.y, p0.x, p0.y)
+            for (p in s.points) out.union(p.x, p.y)
+            val m = reach(s)
+            out.inset(-m, -m)
+            val sym = s.sym ?: return
+            val one = RectF(out)
+            val r = RectF()
+            for (mx in sym.matrices) {
+                mx.mapRect(r, one)
+                out.union(r)
+            }
+        }
     }
 
     private val path = Path()
@@ -430,22 +446,6 @@ class StrokeRenderer {
         fillPaint.color = s.color
         fillPaint.xfermode = if (s.erase) eraseMode else null
         canvas.drawPath(path, fillPaint)
-    }
-
-    // Everything the stroke and its symmetric copies can touch, with room for tilt, scatter and size jitter.
-    private fun strokeBounds(s: PaintView.Stroke, out: RectF) {
-        val p0 = s.points.firstOrNull() ?: return out.setEmpty()
-        out.set(p0.x, p0.y, p0.x, p0.y)
-        for (p in s.points) out.union(p.x, p.y)
-        val m = reach(s)
-        out.inset(-m, -m)
-        val sym = s.sym ?: return
-        val one = RectF(out)
-        val r = RectF()
-        for (mx in sym.matrices) {
-            mx.mapRect(r, one)
-            out.union(r)
-        }
     }
 
     // complete = no more points will come, so the end of the stroke can be drawn too.
