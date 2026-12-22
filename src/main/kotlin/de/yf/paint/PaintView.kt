@@ -171,6 +171,8 @@ private const val MAX_CHECKPOINT_BYTES = 512L shl 20
 private const val SHAPE_HOLD_MS = 450L
 // A flood fill still running after this long says so in a note.
 private const val FILL_NOTE_MS = 300L
+// Dragging a fill sideways this far changes its tolerance by 100 %.
+private const val FILL_DRAG_DP = 400
 // Screen distance within which the pen grabs a transform handle or closes a polygon.
 private const val GRAB_PX = 48f
 // Screen distance of a shape's rotation handle above its top edge.
@@ -515,6 +517,8 @@ class PaintView(context: Context) : View(context) {
     // A short message for the user: which step undo or redo (button or finger tap) took back or brought back,
     // a fill that takes a while.
     var onNote: (String) -> Unit = {}
+    // The fill tolerance (0..1) while a held or dragged fill shows it; null = the fill ended.
+    var onFillTolerance: (Float?) -> Unit = {}
     var mode = Mode.DRAW
         private set(v) {
             field = v
@@ -541,6 +545,9 @@ class PaintView(context: Context) : View(context) {
     // gradientSpec == null means active color -> transparent; non-null draws a multi-stop gradient.
     var gradientSpec: GradSpec? = null
     private var preview: Gradient? = null
+    // The operation in progress that drawing the picture has to add to its layer, if any.
+    private val liveOp: Op?
+        get() = current?.takeIf { !wetActive && direct == null } ?: shapeStroke?.takeIf { shapeDrag == -1 } ?: preview ?: filling?.shown
     private var startX = 0f
     private var startY = 0f
     // Unsmoothed points of the brush stroke in progress; its smoothed ones are made from them (smoothLast).
@@ -1232,9 +1239,7 @@ class PaintView(context: Context) : View(context) {
                             return true
                         }
                         val erase = erasingActive || tool == MotionEvent.TOOL_TYPE_ERASER
-                        val layer = layers[active].also { it.visible = true; it.group?.visible = true }
-                        // Editing the mask: everything below paints on the mask layer instead.
-                        val l = if (editMask) layer.mask ?: layer else layer
+                        val l = paintTarget()
                         startX = pt[0]
                         startY = pt[1]
                         // this.tool: the local `tool` here is the pointer's tool type.
@@ -1253,8 +1258,8 @@ class PaintView(context: Context) : View(context) {
                                 liquifyAdd(pt[0], pt[1])
                             }
                             t == Tool.FILL -> {
-                                fillAt(pt[0], pt[1], erase, l)
-                                pointerId = -1 // the rest of this touch does nothing
+                                // Refused (still computing, off the picture): the rest of this touch does nothing.
+                                if (!startFill(e.getX(i), pt[0], pt[1], erase, l)) pointerId = -1
                             }
                             t.gradient -> preview = Gradient(l, t, startX, startY, startX, startY, color, erase, l.lockAlpha, selMask, if (erase) null else gradientSpec)
                             t.shape -> {
@@ -1319,6 +1324,7 @@ class PaintView(context: Context) : View(context) {
                                 }
                             }
                         }
+                        tool == Tool.FILL || filling?.lifted == false -> fillMove(e.getX(i))
                         tool == Tool.LIQUIFY -> {
                             for (h in 0 until e.historySize) {
                                 toDoc(e.getHistoricalX(i, h), e.getHistoricalY(i, h))
@@ -1439,6 +1445,7 @@ class PaintView(context: Context) : View(context) {
                         liquify = null
                         liquifyWalker = null
                     }
+                    fillUp()
                     preview?.let { if (hypot(it.x1 - it.x0, it.y1 - it.y0) > 2) push(it) }
                     current?.let { s ->
                         if (shaped && shapeEdit != null) {
@@ -1696,6 +1703,12 @@ class PaintView(context: Context) : View(context) {
         selPts = null
         if (mode == Mode.SELECT) mode = Mode.DRAW
         invalidate()
+    }
+
+    // What the pen paints on: the active layer, shown if it was hidden, or its mask while that is edited.
+    private fun paintTarget(): Layer {
+        val layer = layers[active].also { it.visible = true; it.group?.visible = true }
+        return if (editMask) layer.mask ?: layer else layer
     }
 
     private fun selectDown(sx: Float, sy: Float) {
@@ -2581,6 +2594,7 @@ class PaintView(context: Context) : View(context) {
         cloneOffset = null
         cloneEnd = null
         polyPts = null
+        cancelFill()
         release()
         smalls.clear()
         savedPngs.clear()
@@ -2856,7 +2870,7 @@ class PaintView(context: Context) : View(context) {
             composite(canvas, live = true)
             return
         }
-        val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: shapeStroke?.takeIf { shapeDrag == -1 } ?: preview
+        val cur = liveOp
         val liveLayer = when {
             liquify != null -> liquify!!.layer
             direct != null -> current?.layer
@@ -3059,7 +3073,7 @@ class PaintView(context: Context) : View(context) {
     private fun drawLayers(target: Canvas, list: List<Layer>, live: Boolean, g: Group?, withPaper: Boolean = true) {
         // Where drawing goes now: an open adjustment may draw what lies below it somewhere else first.
         var canvas = target
-        val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: shapeStroke?.takeIf { shapeDrag == -1 } ?: preview
+        val cur = liveOp
         val closes = ArrayList<() -> Canvas>()
         for (i in list.indices.reversed()) {
             val a = list[i]
@@ -3322,7 +3336,7 @@ class PaintView(context: Context) : View(context) {
             }
         }
         val below = list.subList(0, list.indexOf(a))
-        val liveLayer = if (live) (current ?: shapeStroke ?: preview)?.layer ?: liquify?.layer else null
+        val liveLayer = if (live) (current ?: shapeStroke ?: preview ?: filling?.shown)?.layer ?: liquify?.layer else null
         val drawing = live && below.any { l -> (liveLayer != null && (liveLayer === l || liveLayer === l.mask)) || floating?.of(l) != null }
         val small = smallFrame || drawing
         val k = if (small) minOf(1f, SMALL_SIDE.toFloat() / maxOf(docW, docH)) else 1f
@@ -3570,6 +3584,7 @@ class PaintView(context: Context) : View(context) {
         current = null
         ink = null
         preview = null
+        if (filling?.lifted == false) cancelFill() // a lifted one is only still computing
         snapGuide = null
         rulerLine = null
         shaped = false
@@ -3890,26 +3905,130 @@ class PaintView(context: Context) : View(context) {
         }
     }
 
-    // Fills the connected area under the point; inside a selection only the part of it that is selected.
-    // Color, selection and lock are taken at the tap, not when the fill is done.
-    private fun fillAt(x: Float, y: Float, erase: Boolean, l: Layer) {
-        val c = color
-        val sel = selMask
-        val lock = l.lockAlpha
-        floodLater(x, y, l) { r ->
-            // Floating pixels go down first, so the fill lands after the transform in the history as on screen.
-            commitSelection()
-            val area = sel?.let { Masks.intersect(r.first, r.second, r.third, it) } ?: r.first
-            push(Fill(l, area, r.second, r.third, c, erase, lock))
+    // A fill from the touch to its end: shown at once with fillTolerance, which a sideways drag changes (right = more),
+    // recorded as one Fill when the pen lifts. Color, selection and lock are taken at the touch. The work runs on a
+    // thread, one tolerance at a time, always going on to the newest.
+    private inner class LiveFill(val layer: Layer, val erase: Boolean, val px: IntArray, val x: Int, val y: Int, var anchorX: Float) {
+        val color = this@PaintView.color
+        val mask = selMask
+        val lockAlpha = layer.lockAlpha
+        val from = fillTolerance
+        var flood: Flood? = null // only touched by the running thread
+        var dragging = false
+        var busy = false
+        var lifted = false
+        var shown: Fill? = null
+    }
+
+    private var filling: LiveFill? = null
+    private val showTolerance = Runnable { onFillTolerance(fillTolerance) }
+
+    // Whether a color dropped on the picture fills there (dropping from the color chip, MainActivity).
+    val canDropFill get() = mode == Mode.DRAW && tool == Tool.FILL
+
+    // A color dropped at screen point (sx, sy). It fills even with the eraser on. fillMove and fillUp go on with it.
+    fun dropFill(sx: Float, sy: Float): Boolean {
+        if (!canDropFill || pointerId != -1) return false
+        commitShape()
+        val l = paintTarget()
+        toDoc(sx, sy)
+        return l.adjust == null && startFill(sx, pt[0], pt[1], erase = false, l)
+    }
+
+    private fun startFill(sx: Float, x: Float, y: Float, erase: Boolean, l: Layer): Boolean {
+        if (flooding || filling != null || x < 0 || y < 0 || x >= docW || y >= docH) return false
+        val px = fillPixels(l) ?: return false
+        val f = LiveFill(l, erase, px, x.toInt(), y.toInt(), sx)
+        filling = f
+        postDelayed(showTolerance, SHAPE_HOLD_MS)
+        runFill(f)
+        return true
+    }
+
+    // Shows the fill with the current tolerance, then again while that changed meanwhile.
+    // A tap needs one fill only (floodFill, the fastest for one); Flood is for the ones after it.
+    private fun runFill(f: LiveFill) {
+        val first = f.shown == null
+        val tol = fillTolerance
+        f.busy = true
+        val slow = Runnable { onNote("Wird berechnet…") }
+        postDelayed(slow, FILL_NOTE_MS)
+        val w = docW
+        val h = docH
+        Thread {
+            val r = runCatching {
+                val (b, left, top) = if (first) floodFill(f.px, w, h, f.x, f.y, tol)!! else {
+                    val flood = f.flood ?: Flood(f.px, w, h, f.x, f.y).also { f.flood = it }
+                    flood.area(tol).let { Triple(it.bitmap(), it.left, it.top) }
+                }
+                Fill(f.layer, f.mask?.let { Masks.intersect(b, left, top, it) } ?: b, left, top, f.color, f.erase, f.lockAlpha)
+            }
+            post {
+                removeCallbacks(slow)
+                f.busy = false
+                if (filling !== f) return@post // cancelled, or another picture
+                r.onSuccess { f.shown = it }.onFailure {
+                    onNote("Füllen fehlgeschlagen: ${it.message ?: it.javaClass.simpleName}")
+                    cancelFill()
+                    return@post
+                }
+                when {
+                    fillTolerance != tol -> runFill(f)
+                    f.lifted -> commitFill(f)
+                }
+                invalidate()
+            }
+        }.start()
+    }
+
+    fun fillMove(sx: Float) {
+        val f = filling?.takeIf { !it.lifted } ?: return
+        if (!f.dragging) {
+            val d = sx - f.anchorX
+            if (abs(d) <= slop) return
+            f.dragging = true
+            f.anchorX += if (d > 0) slop else -slop
         }
+        // Whole percents: fine enough, and fewer fills to compute.
+        fillTolerance = ((f.from + (sx - f.anchorX) / (FILL_DRAG_DP * resources.displayMetrics.density)) * 100)
+            .roundToInt().coerceIn(0, 100) / 100f
+        removeCallbacks(showTolerance)
+        onFillTolerance(fillTolerance)
+        if (!f.busy) runFill(f)
+    }
+
+    fun fillUp() {
+        val f = filling?.takeIf { !it.lifted } ?: return
+        f.lifted = true
+        endTolerance()
+        if (!f.busy) commitFill(f)
+    }
+
+    // Takes back a fill whose touch turned out to be none (pinch, palm); also its tolerance.
+    fun cancelFill() {
+        val f = filling ?: return
+        filling = null
+        fillTolerance = f.from
+        endTolerance()
+        invalidate()
+    }
+
+    private fun endTolerance() {
+        removeCallbacks(showTolerance)
+        onFillTolerance(null)
+    }
+
+    private fun commitFill(f: LiveFill) {
+        val op = f.shown
+        filling = null
+        if (op == null || layers.none { it === f.layer || it.mask === f.layer }) return
+        // Floating pixels go down first, so the fill lands after the transform in the history as on screen.
+        commitSelection()
+        push(op)
     }
 
     private var flooding = false
 
-    // Flood fill for the fill tool and the magic wand. The pixels are read here (drawing goes on meanwhile and must
-    // not change them under the fill), the fill runs on a thread, and apply() gets the result back on the UI thread,
-    // unless layer l is gone by then (deleted, other picture). One at a time; taps meanwhile are ignored. A fill
-    // that takes a while shows a note. The result is a stored mask, so a stroke drawn meanwhile can't change it.
     // The layer marked as reference, if any (adjustment layers have no pixels to read).
     val referenceLayer: Layer? get() = layers.firstOrNull { it.reference && it.adjust == null }
 
@@ -3922,18 +4041,30 @@ class PaintView(context: Context) : View(context) {
         return if (fillAll) export() to true else target.bitmap to false
     }
 
-    private fun floodLater(x: Float, y: Float, l: Layer, apply: (Triple<Bitmap, Int, Int>) -> Unit) {
-        if (flooding) return
+    // The pixels a fill for l reads, or null (and a note) without the memory for them. Read on the UI thread: drawing
+    // goes on meanwhile and must not change them under the fill.
+    private fun fillPixels(l: Layer): IntArray? {
         val (src, exported) = fillSource(l)
         val w = src.width
         val h = src.height
-        val px = try {
+        return try {
             IntArray(w * h).also { src.getPixels(it, 0, w, 0, 0, w, h) }
         } catch (e: OutOfMemoryError) {
-            return onNote("Zu wenig Speicher zum Füllen")
+            onNote("Zu wenig Speicher zum Füllen")
+            null
         } finally {
             if (exported) src.recycle()
         }
+    }
+
+    // Flood fill for the magic wand: runs on a thread, and apply() gets the result back on the UI thread, unless
+    // layer l is gone by then (deleted, other picture). One at a time; taps meanwhile are ignored. A fill that takes
+    // a while shows a note.
+    private fun floodLater(x: Float, y: Float, l: Layer, apply: (Triple<Bitmap, Int, Int>) -> Unit) {
+        if (flooding || filling != null || x < 0 || y < 0 || x >= docW || y >= docH) return
+        val px = fillPixels(l) ?: return
+        val w = docW
+        val h = docH
         val tol = fillTolerance
         flooding = true
         val slow = Runnable { onNote("Wird berechnet…") }
