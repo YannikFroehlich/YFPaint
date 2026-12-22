@@ -171,6 +171,8 @@ private const val MAX_CHECKPOINT_BYTES = 512L shl 20
 private const val SHAPE_HOLD_MS = 450L
 // A flood fill still running after this long says so in a note.
 private const val FILL_NOTE_MS = 300L
+// Dragging a fill sideways this far changes its tolerance by 100 %.
+private const val FILL_DRAG_DP = 400
 // Screen distance within which the pen grabs a transform handle or closes a polygon.
 private const val GRAB_PX = 48f
 // Screen distance of a shape's rotation handle above its top edge.
@@ -265,12 +267,15 @@ class PaintView(context: Context) : View(context) {
         var visible = true
         var opacity = 1f
         var blend = BlendMode.SRC_OVER
+        // "Hindurchwirken": the layers act on everything below the group, as if they were not in one. blend is then SRC_OVER.
+        var passThrough = false
         var collapsed = false // in the layer panel
 
         fun copy() = Group(name).also {
             it.visible = visible
             it.opacity = opacity
             it.blend = blend
+            it.passThrough = passThrough
             it.collapsed = collapsed
         }
     }
@@ -515,6 +520,8 @@ class PaintView(context: Context) : View(context) {
     // A short message for the user: which step undo or redo (button or finger tap) took back or brought back,
     // a fill that takes a while.
     var onNote: (String) -> Unit = {}
+    // The fill tolerance (0..1) while a held or dragged fill shows it; null = the fill ended.
+    var onFillTolerance: (Float?) -> Unit = {}
     var mode = Mode.DRAW
         private set(v) {
             field = v
@@ -541,6 +548,9 @@ class PaintView(context: Context) : View(context) {
     // gradientSpec == null means active color -> transparent; non-null draws a multi-stop gradient.
     var gradientSpec: GradSpec? = null
     private var preview: Gradient? = null
+    // The operation in progress that drawing the picture has to add to its layer, if any.
+    private val liveOp: Op?
+        get() = current?.takeIf { !wetActive && direct == null } ?: shapeStroke?.takeIf { shapeDrag == -1 } ?: preview ?: filling?.shown
     private var startX = 0f
     private var startY = 0f
     // Unsmoothed points of the brush stroke in progress; its smoothed ones are made from them (smoothLast).
@@ -1232,9 +1242,7 @@ class PaintView(context: Context) : View(context) {
                             return true
                         }
                         val erase = erasingActive || tool == MotionEvent.TOOL_TYPE_ERASER
-                        val layer = layers[active].also { it.visible = true; it.group?.visible = true }
-                        // Editing the mask: everything below paints on the mask layer instead.
-                        val l = if (editMask) layer.mask ?: layer else layer
+                        val l = paintTarget()
                         startX = pt[0]
                         startY = pt[1]
                         // this.tool: the local `tool` here is the pointer's tool type.
@@ -1253,8 +1261,8 @@ class PaintView(context: Context) : View(context) {
                                 liquifyAdd(pt[0], pt[1])
                             }
                             t == Tool.FILL -> {
-                                fillAt(pt[0], pt[1], erase, l)
-                                pointerId = -1 // the rest of this touch does nothing
+                                // Refused (still computing, off the picture): the rest of this touch does nothing.
+                                if (!startFill(e.getX(i), pt[0], pt[1], erase, l)) pointerId = -1
                             }
                             t.gradient -> preview = Gradient(l, t, startX, startY, startX, startY, color, erase, l.lockAlpha, selMask, if (erase) null else gradientSpec)
                             t.shape -> {
@@ -1319,6 +1327,7 @@ class PaintView(context: Context) : View(context) {
                                 }
                             }
                         }
+                        tool == Tool.FILL || filling?.lifted == false -> fillMove(e.getX(i))
                         tool == Tool.LIQUIFY -> {
                             for (h in 0 until e.historySize) {
                                 toDoc(e.getHistoricalX(i, h), e.getHistoricalY(i, h))
@@ -1439,6 +1448,7 @@ class PaintView(context: Context) : View(context) {
                         liquify = null
                         liquifyWalker = null
                     }
+                    fillUp()
                     preview?.let { if (hypot(it.x1 - it.x0, it.y1 - it.y0) > 2) push(it) }
                     current?.let { s ->
                         if (shaped && shapeEdit != null) {
@@ -1696,6 +1706,12 @@ class PaintView(context: Context) : View(context) {
         selPts = null
         if (mode == Mode.SELECT) mode = Mode.DRAW
         invalidate()
+    }
+
+    // What the pen paints on: the active layer, shown if it was hidden, or its mask while that is edited.
+    private fun paintTarget(): Layer {
+        val layer = layers[active].also { it.visible = true; it.group?.visible = true }
+        return if (editMask) layer.mask ?: layer else layer
     }
 
     private fun selectDown(sx: Float, sy: Float) {
@@ -2335,7 +2351,7 @@ class PaintView(context: Context) : View(context) {
         restructure(list, (r.first - 1).coerceIn(0, list.lastIndex))
     }
 
-    // The group as it looks now, as one layer with the group's name, opacity, blend mode and visibility.
+    // The group composited on its own (also a "Hindurchwirken" one, whose effect on the layers below is lost), as one layer with the group's name, opacity, blend mode and visibility.
     fun mergeGroup(g: Group) {
         commitSelection()
         val r = members(g)
@@ -2581,6 +2597,7 @@ class PaintView(context: Context) : View(context) {
         cloneOffset = null
         cloneEnd = null
         polyPts = null
+        cancelFill()
         release()
         smalls.clear()
         savedPngs.clear()
@@ -2662,7 +2679,7 @@ class PaintView(context: Context) : View(context) {
                 k.add(m?.generationId ?: -1)
                 k.add(l.adjust?.kind); k.add(l.adjust?.params?.contentHashCode() ?: 0)
                 k.add(l.effects)
-                k.add(g); if (g != null) { k.add(g.opacity); k.add(g.blend) }
+                k.add(g); if (g != null) { k.add(g.opacity); k.add(g.blend); k.add(g.passThrough) }
             }
             if (visible < 2 || !ready) {
                 clear()
@@ -2838,8 +2855,12 @@ class PaintView(context: Context) : View(context) {
             val l = slice[i]
             val lg = l.group
             if (lg != null) {
-                if (lg.visible && lg.blend != BlendMode.SRC_OVER) return false
-                while (i < slice.size && slice[i].group === lg) i++
+                val end = groupEnd(slice, i)
+                if (lg.visible) {
+                    if (lg.blend != BlendMode.SRC_OVER) return false
+                    if (!isolated(slice, i) && slice.subList(i, end).any { it.visible && (it.adjust != null || it.blend != BlendMode.SRC_OVER) }) return false
+                }
+                i = end
                 continue
             }
             if (l.visible && !l.clip && (l.adjust != null || l.blend != BlendMode.SRC_OVER)) return false
@@ -2856,7 +2877,7 @@ class PaintView(context: Context) : View(context) {
             composite(canvas, live = true)
             return
         }
-        val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: shapeStroke?.takeIf { shapeDrag == -1 } ?: preview
+        val cur = liveOp
         val liveLayer = when {
             liquify != null -> liquify!!.layer
             direct != null -> current?.layer
@@ -2872,22 +2893,15 @@ class PaintView(context: Context) : View(context) {
             composite(canvas, live = true)
             return
         }
-        // Expand [midStart, midEnd) to a clean top-level boundary (whole group, or clipping base + clipped layers).
-        var midStart = idx
-        var midEnd = idx + 1
-        val lg = layers[idx].group
-        if (lg != null) {
-            while (midStart > 0 && layers[midStart - 1].group === lg) midStart--
-            while (midEnd < layers.size && layers[midEnd].group === lg) midEnd++
-        } else {
-            while (midStart > 0 && layers[midStart].clip) midStart--
-            while (midEnd < layers.size && layers[midEnd].clip && layers[midEnd].group == null) midEnd++
-        }
+        // [midStart, midEnd): a clean top-level part (whole group, clipping base with everything clipped to it).
+        val span = clipSpan(layers, idx)
+        val midStart = span.first
+        val midEnd = span.last + 1
         // A visible unclipped top-level adjustment layer at or above midStart wraps everything below it: cache the
         // whole picture while idle, or draw uncached while painting live. Clipped adjustments stay inside their group.
         for (i in midStart until layers.size) {
             val l = layers[i]
-            if (l.group == null && l.adjust != null && l.visible && !l.clip) {
+            if (l.adjust != null && l.shownIn(null) && !isolated(layers, i) && !isClippedAdjust(layers, i)) {
                 belowCache.clear()
                 aboveCache.clear()
                 if (liveLayer != null || !fullCache.draw(canvas, layers, withPaper = true)) composite(canvas, live = true)
@@ -2916,34 +2930,40 @@ class PaintView(context: Context) : View(context) {
     // Adjustment layers: unclipped ones open up front (topmost outermost) and close where they sit, applying to paper
     // and everything below; clipped ones wrap only their clipping group.
     // Groups: each is drawn into an offscreen layer with the group's opacity and blend mode, so blend modes,
-    // clipping and adjustments inside a group only reach the group's own layers.
+    // clipping and adjustments inside a group only reach the group's own layers. The layers of a "Hindurchwirken" group
+    // (not isolated()) are drawn like layers outside groups; only clipping still stays inside the group.
     private fun composite(canvas: Canvas, live: Boolean, withPaper: Boolean = true) = drawLayers(canvas, layers, live, null, withPaper)
 
-    // True when list[idx] is a clipped adjustment that actually has an unclipped pixel base below it in the same level.
-    private fun isClippedAdjustAt(list: List<Layer>, idx: Int, g: Group?): Boolean {
-        val l = list[idx]
-        if (l.adjust == null || !l.clip) return false
-        var j = idx - 1
-        while (j >= 0 && list[j].group === g) {
-            if (!list[j].clip) return list[j].adjust == null
-            j--
+    // What a clipping mask clips to: a pixel layer, or all layers of a group.
+    private class ClipBase(val layers: List<Layer>, val group: Group?, val visible: Boolean)
+
+    // Keeps only what lies inside the base, in the offscreen layer just being drawn. A group's shape is what its layers
+    // make together, without the group's own opacity (a layer's own opacity doesn't count either).
+    private fun clipToBase(canvas: Canvas, base: ClipBase, live: Boolean) {
+        if (base.group != null) {
+            canvas.saveLayer(docRect, maskPaint)
+            drawLayers(canvas, base.layers, live, base.group)
+            canvas.restore()
+            return
         }
-        return false
+        val l = base.layers[0]
+        drawPixels(canvas, l.bitmap, maskPaint)
+        l.mask?.let { drawPixels(canvas, it.bitmap, maskPaint) }
     }
 
     // Draws a single pixel layer (with optional floating selection, live stroke, mask, clipTo, and layer effects).
     private fun drawSingleLayer(
-        canvas: Canvas, l: Layer, clipTo: Layer?, cur: Op?, live: Boolean, blendOverride: BlendMode? = null,
+        canvas: Canvas, l: Layer, opacity: Float, clipTo: ClipBase?, cur: Op?, live: Boolean, blendOverride: BlendMode? = null,
     ) {
         val m = l.mask
         val fx = l.effects?.takeIf { it.active }
         val liveOp = cur?.takeIf { live && (it.layer === l || (m != null && it.layer === m)) }
         val fl = floating?.takeIf { live && it.of(l) != null }
         val blend = blendOverride ?: l.blend
-        layerPaint.alpha = (l.opacity * 255).toInt()
+        layerPaint.alpha = (opacity * 255).toInt()
         layerPaint.blendMode = blend
         if (fx != null) {
-            drawLayerWithEffects(canvas, l, fx, liveOp, fl, clipTo, blend)
+            drawLayerWithEffects(canvas, l, opacity, fx, liveOp, fl, clipTo, live, blend)
             return
         }
         if (liveOp == null && fl == null && clipTo == null && m == null) {
@@ -2953,10 +2973,7 @@ class PaintView(context: Context) : View(context) {
         // Offscreen layer: the eraser cuts only into this layer, and opacity/blend apply to the result.
         canvas.saveLayer(docRect, layerPaint)
         drawLayerContent(canvas, l, m, liveOp, fl)
-        clipTo?.let {
-            drawPixels(canvas, it.bitmap, maskPaint)
-            it.mask?.let { cm -> drawPixels(canvas, cm.bitmap, maskPaint) }
-        }
+        clipTo?.let { clipToBase(canvas, it, live) }
         canvas.restore()
     }
 
@@ -2989,10 +3006,10 @@ class PaintView(context: Context) : View(context) {
 
     // Draws a layer with non-destructive effects: cached GPU RenderNode on screen, or CPU renderer for export/previews/API < 31/33.
     private fun drawLayerWithEffects(
-        canvas: Canvas, l: Layer, fx: LayerEffects, liveOp: Op?, fl: Floating?, clipTo: Layer?, blend: BlendMode,
+        canvas: Canvas, l: Layer, opacity: Float, fx: LayerEffects, liveOp: Op?, fl: Floating?, clipTo: ClipBase?, live: Boolean, blend: BlendMode,
     ) {
         val m = l.mask
-        val needLayer = l.opacity < 1f || blend != BlendMode.SRC_OVER || clipTo != null
+        val needLayer = opacity < 1f || blend != BlendMode.SRC_OVER || clipTo != null
         if (canvas.isHardwareAccelerated && hwFrame && Effects.canUseGpu(fx)) {
             if (needLayer) canvas.saveLayer(docRect, layerPaint)
             val cache = effectCaches.getOrPut(l) { EffectCache() }
@@ -3009,10 +3026,7 @@ class PaintView(context: Context) : View(context) {
                 }
                 recordGpuEffects(canvas, srcNode, fx)
             }
-            clipTo?.let {
-                drawPixels(canvas, it.bitmap, maskPaint)
-                it.mask?.let { cm -> drawPixels(canvas, cm.bitmap, maskPaint) }
-            }
+            clipTo?.let { clipToBase(canvas, it, live) }
             if (needLayer) canvas.restore()
             return
         }
@@ -3044,10 +3058,7 @@ class PaintView(context: Context) : View(context) {
         if (needLayer) {
             canvas.saveLayer(docRect, layerPaint)
             canvas.drawBitmap(if (staticKey != null && hwFrame) shown(rendered) else rendered, null, docRect, bitmapPaint)
-            clipTo?.let {
-                drawPixels(canvas, it.bitmap, maskPaint)
-                it.mask?.let { cm -> drawPixels(canvas, cm.bitmap, maskPaint) }
-            }
+            clipTo?.let { clipToBase(canvas, it, live) }
             canvas.restore()
         } else {
             canvas.drawBitmap(if (staticKey != null && hwFrame) shown(rendered) else rendered, null, docRect, layerPaint)
@@ -3059,86 +3070,85 @@ class PaintView(context: Context) : View(context) {
     private fun drawLayers(target: Canvas, list: List<Layer>, live: Boolean, g: Group?, withPaper: Boolean = true) {
         // Where drawing goes now: an open adjustment may draw what lies below it somewhere else first.
         var canvas = target
-        val cur: Op? = current?.takeIf { !wetActive && direct == null } ?: shapeStroke?.takeIf { shapeDrag == -1 } ?: preview
+        val cur = liveOp
         val closes = ArrayList<() -> Canvas>()
         for (i in list.indices.reversed()) {
             val a = list[i]
-            if (a.group === g && a.adjust != null && a.visible && !isClippedAdjustAt(list, i, g)) {
+            if (a.adjust != null && a.shownIn(g) && (a.group === g || !isolated(list, i)) && !isClippedAdjust(list, i)) {
                 val (inner, close) = openAdjust(canvas, a, list, g, live, withPaper, clipBase = null, cur = cur)
                 closes += close
                 canvas = inner
             }
         }
         if (g == null && withPaper) canvas.drawColor(paper)
-        var base: Layer? = null // bottom layer of the current clipping group
-        var skip = 0
-        for ((i, l) in list.withIndex()) {
-            if (i < skip) continue
-            val lg = l.group
-            if (lg != null && lg !== g) {
-                skip = i
-                while (skip < list.size && list[skip].group === lg) skip++
-                if (lg.visible) {
-                    canvas.saveLayer(docRect, Paint().apply { alpha = (lg.opacity * 255).toInt(); blendMode = lg.blend })
-                    drawLayers(canvas, list.subList(i, skip), live, lg)
-                    canvas.restore()
-                }
-                base = null // nothing clips to a group
+        var base: ClipBase? = null // bottom layer (or group) of the current clipping group
+        var baseGroup: Group? = null // the group whose layers can clip to it
+        var i = 0
+        while (i < list.size) {
+            val l = list[i]
+            val alone = l.group !== g && isolated(list, i) // a group composited on its own, drawn as one piece
+            val end = if (alone) groupEnd(list, i) else i + 1
+            if (!alone && l.adjust != null) {
+                if (l.shownIn(g)) canvas = closes.removeAt(closes.lastIndex)()
+                i = end
                 continue
             }
-            if (l.adjust != null) {
-                if (l.visible) canvas = closes.removeAt(closes.lastIndex)()
-                continue
-            }
-            if (!l.clip) {
-                // Check if this unclipped base has any visible clipped adjustment layer above it.
-                var clipEnd = i + 1
+            if (alone || !l.clip) {
+                val b = ClipBase(list.subList(i, end), l.group.takeIf { alone }, if (alone) l.group!!.visible else l.shownIn(g))
+                base = b
+                baseGroup = if (alone) g else l.group
+                // Any visible clipped adjustment layer above this base?
+                var clipEnd = end
                 var hasClippedAdjust = false
-                while (clipEnd < list.size && list[clipEnd].group === g && list[clipEnd].clip) {
-                    if (list[clipEnd].adjust != null && list[clipEnd].visible) hasClippedAdjust = true
+                while (clipEnd < list.size && list[clipEnd].group === baseGroup && list[clipEnd].clip) {
+                    if (list[clipEnd].adjust != null && list[clipEnd].shownIn(g)) hasClippedAdjust = true
                     clipEnd++
                 }
+                fun drawBase(c: Canvas, blend: BlendMode?) {
+                    if (b.group == null) return drawSingleLayer(c, l, l.opacityIn(g), clipTo = null, cur = cur, live = live, blendOverride = blend)
+                    c.saveLayer(docRect, Paint().apply { alpha = (b.group.opacity * 255).toInt(); blendMode = blend ?: b.group.blend })
+                    drawLayers(c, b.layers, live, b.group)
+                    c.restore()
+                }
                 if (hasClippedAdjust) {
-                    if (l.visible) {
+                    if (b.visible) {
                         // Composite the whole clipping group into its own offscreen layer so clipped adjustments
                         // affect only this base and its clipped layers, not the paper or layers below.
-                        canvas.saveLayer(docRect, Paint().apply { blendMode = l.blend })
-                        val groupSlice = list.subList(i, clipEnd)
+                        canvas.saveLayer(docRect, Paint().apply { blendMode = b.group?.blend ?: l.blend })
+                        val slice = list.subList(i, clipEnd)
                         var gc = canvas
                         val clipCloses = ArrayList<() -> Canvas>()
-                        for (k in groupSlice.indices.reversed()) {
-                            val ca = groupSlice[k]
-                            if (ca.adjust != null && ca.visible) {
-                                val (inner, close) = openAdjust(gc, ca, groupSlice, g, live, withPaper = false, clipBase = l, cur = cur)
+                        for (k in slice.indices.reversed()) {
+                            val ca = slice[k]
+                            if (k >= end - i && ca.adjust != null && ca.shownIn(g)) {
+                                val (inner, close) = openAdjust(gc, ca, slice, g, live, withPaper = false, clipBase = b, cur = cur)
                                 clipCloses += close
                                 gc = inner
                             }
                         }
-                        drawSingleLayer(gc, l, clipTo = null, cur = cur, live = live, blendOverride = BlendMode.SRC_OVER)
-                        for (k in 1 until groupSlice.size) {
-                            val cl = groupSlice[k]
-                            if (cl.adjust != null) {
-                                if (cl.visible) gc = clipCloses.removeAt(clipCloses.lastIndex)()
-                            } else if (cl.visible) {
-                                drawSingleLayer(gc, cl, clipTo = l, cur = cur, live = live)
-                            }
+                        drawBase(gc, BlendMode.SRC_OVER)
+                        for (k in end - i until slice.size) {
+                            val cl = slice[k]
+                            if (!cl.shownIn(g)) continue
+                            if (cl.adjust != null) gc = clipCloses.removeAt(clipCloses.lastIndex)()
+                            else drawSingleLayer(gc, cl, cl.opacityIn(g), clipTo = b, cur = cur, live = live)
                         }
                         canvas.restore()
                     }
-                    base = l
-                    skip = clipEnd
+                    i = clipEnd
                     continue
                 }
-                base = l
+                if (b.visible) drawBase(canvas, null)
+            } else {
+                val clipTo = base.takeIf { baseGroup === l.group }
+                if (l.shownIn(g) && clipTo?.visible != false) drawSingleLayer(canvas, l, l.opacityIn(g), clipTo = clipTo, cur = cur, live = live)
             }
-            val clipTo = base.takeIf { l.clip && it != null }
-            if (!l.visible || clipTo?.visible == false) continue
-            drawSingleLayer(canvas, l, clipTo = clipTo, cur = cur, live = live)
+            i = end
         }
     }
 
     // Applies an adjustment layer's mask (including live mask stroke) and optional clipping base inside an open saveLayer.
-    private fun applyAdjustMasks(canvas: Canvas, a: Layer, clipBase: Layer?, liveMaskOp: Op?) {
+    private fun applyAdjustMasks(canvas: Canvas, a: Layer, clipBase: ClipBase?, liveMaskOp: Op?, live: Boolean) {
         val m = a.mask
         if (m != null) {
             if (liveMaskOp != null) {
@@ -3150,10 +3160,7 @@ class PaintView(context: Context) : View(context) {
                 drawPixels(canvas, m.bitmap, maskPaint)
             }
         }
-        clipBase?.let {
-            drawPixels(canvas, it.bitmap, maskPaint)
-            it.mask?.let { cm -> drawPixels(canvas, cm.bitmap, maskPaint) }
-        }
+        clipBase?.let { clipToBase(canvas, it, live) }
     }
 
     // An adjustment layer's effect on what lies below it: opened before that is drawn, closed (the returned function,
@@ -3164,14 +3171,15 @@ class PaintView(context: Context) : View(context) {
     // on top with opacity, blend mode, mask and clipping base.
     private fun openAdjust(
         parent: Canvas, a: Layer, list: List<Layer>, g: Group?, live: Boolean, withPaper: Boolean,
-        clipBase: Layer? = null, cur: Op? = null,
+        clipBase: ClipBase? = null, cur: Op? = null,
     ): Pair<Canvas, () -> Canvas> {
         val adj = a.adjust!!
         val table = Filters.table(adj.kind, adj.params)
         val colorLut = Filters.colorLut(adj.kind, adj.params)
         val isLut = table != null || colorLut != null
         val liveMaskOp = cur?.takeIf { live && a.mask != null && it.layer === a.mask }
-        val needsComp = a.opacity < 1f || a.blend != BlendMode.SRC_OVER || a.mask != null || clipBase != null
+        val opacity = a.opacityIn(g)
+        val needsComp = opacity < 1f || a.blend != BlendMode.SRC_OVER || a.mask != null || clipBase != null
         if (!isLut && !adj.kind.matrix) return openFilter(parent, a, list, g, live, withPaper, clipBase, liveMaskOp, needsComp)
         fun gpuLut(): RenderEffect = if (table != null) lutEffect(adj, table) else gradMapEffect(adj, colorLut!!)
         fun applyCpuLut(b: Bitmap) {
@@ -3212,7 +3220,7 @@ class PaintView(context: Context) : View(context) {
                 srcNode.setUseCompositingLayer(true, null)
                 parent.drawRenderNode(srcNode)
                 parent.saveLayer(docRect, Paint().apply {
-                    alpha = (a.opacity * 255).toInt()
+                    alpha = (opacity * 255).toInt()
                     blendMode = a.blend
                 })
                 if (!isLut) {
@@ -3234,7 +3242,7 @@ class PaintView(context: Context) : View(context) {
                     }
                     parent.drawRenderNode(fxNode)
                 }
-                applyAdjustMasks(parent, a, clipBase, liveMaskOp)
+                applyAdjustMasks(parent, a, clipBase, liveMaskOp, live)
                 parent.restore()
                 parent
             }
@@ -3253,7 +3261,7 @@ class PaintView(context: Context) : View(context) {
             val dst = RectF(r)
             parent.drawBitmap(b, null, dst, bitmapPaint)
             parent.saveLayer(docRect, Paint().apply {
-                alpha = (a.opacity * 255).toInt()
+                alpha = (opacity * 255).toInt()
                 blendMode = a.blend
             })
             if (!isLut) {
@@ -3264,7 +3272,7 @@ class PaintView(context: Context) : View(context) {
                 applyCpuLut(b)
                 parent.drawBitmap(b, null, dst, bitmapPaint)
             }
-            applyAdjustMasks(parent, a, clipBase, liveMaskOp)
+            applyAdjustMasks(parent, a, clipBase, liveMaskOp, live)
             parent.restore()
             b.recycle()
             parent
@@ -3283,8 +3291,9 @@ class PaintView(context: Context) : View(context) {
 
     private fun openFilter(
         parent: Canvas, a: Layer, list: List<Layer>, g: Group?, live: Boolean, withPaper: Boolean,
-        clipBase: Layer?, liveMaskOp: Op?, needsComp: Boolean,
+        clipBase: ClipBase?, liveMaskOp: Op?, needsComp: Boolean,
     ): Pair<Canvas, () -> Canvas> {
+        val opacity = a.opacityIn(g)
         val adj = a.adjust!!
         if (parent.isHardwareAccelerated) filterEffect(adj)?.let { fx ->
             if (!needsComp) {
@@ -3302,7 +3311,7 @@ class PaintView(context: Context) : View(context) {
                 srcNode.setUseCompositingLayer(true, null)
                 parent.drawRenderNode(srcNode)
                 parent.saveLayer(docRect, Paint().apply {
-                    alpha = (a.opacity * 255).toInt()
+                    alpha = (opacity * 255).toInt()
                     blendMode = a.blend
                 })
                 val fxNode = RenderNode("filterFx").apply {
@@ -3316,19 +3325,19 @@ class PaintView(context: Context) : View(context) {
                     fxNode.endRecording()
                 }
                 parent.drawRenderNode(fxNode)
-                applyAdjustMasks(parent, a, clipBase, liveMaskOp)
+                applyAdjustMasks(parent, a, clipBase, liveMaskOp, live)
                 parent.restore()
                 parent
             }
         }
         val below = list.subList(0, list.indexOf(a))
-        val liveLayer = if (live) (current ?: shapeStroke ?: preview)?.layer ?: liquify?.layer else null
+        val liveLayer = if (live) (current ?: shapeStroke ?: preview ?: filling?.shown)?.layer ?: liquify?.layer else null
         val drawing = live && below.any { l -> (liveLayer != null && (liveLayer === l || liveLayer === l.mask)) || floating?.of(l) != null }
         val small = smallFrame || drawing
         val k = if (small) minOf(1f, SMALL_SIDE.toFloat() / maxOf(docW, docH)) else 1f
         val stamp = if (drawing) null else listOf<Any?>(k, docW, docH, if (g == null && withPaper) paper else null) + below.flatMap { l ->
             listOf(l, l.bitmap.generationId, l.visible, l.opacity, l.blend, l.clip, l.mask?.bitmap?.generationId, l.adjust, l.effects,
-                l.group, l.group?.visible, l.group?.opacity, l.group?.blend)
+                l.group, l.group?.visible, l.group?.opacity, l.group?.blend, l.group?.passThrough)
         }
         val kept = filterCaches[adj]?.takeIf { stamp != null && it.stamp == stamp }
         if (kept != null && !needsComp) {
@@ -3363,11 +3372,11 @@ class PaintView(context: Context) : View(context) {
                 parent.drawBitmap(b, null, docRect, bitmapPaint)
                 b.recycle()
                 parent.saveLayer(docRect, Paint().apply {
-                    alpha = (a.opacity * 255).toInt()
+                    alpha = (opacity * 255).toInt()
                     blendMode = a.blend
                 })
                 parent.drawBitmap(if (stamp != null) shown(out) else out, null, docRect, bitmapPaint)
-                applyAdjustMasks(parent, a, clipBase, liveMaskOp)
+                applyAdjustMasks(parent, a, clipBase, liveMaskOp, live)
                 parent.restore()
                 if (stamp == null && kept == null) out.recycle()
             }
@@ -3570,6 +3579,7 @@ class PaintView(context: Context) : View(context) {
         current = null
         ink = null
         preview = null
+        if (filling?.lifted == false) cancelFill() // a lifted one is only still computing
         snapGuide = null
         rulerLine = null
         shaped = false
@@ -3890,26 +3900,130 @@ class PaintView(context: Context) : View(context) {
         }
     }
 
-    // Fills the connected area under the point; inside a selection only the part of it that is selected.
-    // Color, selection and lock are taken at the tap, not when the fill is done.
-    private fun fillAt(x: Float, y: Float, erase: Boolean, l: Layer) {
-        val c = color
-        val sel = selMask
-        val lock = l.lockAlpha
-        floodLater(x, y, l) { r ->
-            // Floating pixels go down first, so the fill lands after the transform in the history as on screen.
-            commitSelection()
-            val area = sel?.let { Masks.intersect(r.first, r.second, r.third, it) } ?: r.first
-            push(Fill(l, area, r.second, r.third, c, erase, lock))
+    // A fill from the touch to its end: shown at once with fillTolerance, which a sideways drag changes (right = more),
+    // recorded as one Fill when the pen lifts. Color, selection and lock are taken at the touch. The work runs on a
+    // thread, one tolerance at a time, always going on to the newest.
+    private inner class LiveFill(val layer: Layer, val erase: Boolean, val px: IntArray, val x: Int, val y: Int, var anchorX: Float) {
+        val color = this@PaintView.color
+        val mask = selMask
+        val lockAlpha = layer.lockAlpha
+        val from = fillTolerance
+        var flood: Flood? = null // only touched by the running thread
+        var dragging = false
+        var busy = false
+        var lifted = false
+        var shown: Fill? = null
+    }
+
+    private var filling: LiveFill? = null
+    private val showTolerance = Runnable { onFillTolerance(fillTolerance) }
+
+    // Whether a color dropped on the picture fills there (dropping from the color chip, MainActivity).
+    val canDropFill get() = mode == Mode.DRAW && tool == Tool.FILL
+
+    // A color dropped at screen point (sx, sy). It fills even with the eraser on. fillMove and fillUp go on with it.
+    fun dropFill(sx: Float, sy: Float): Boolean {
+        if (!canDropFill || pointerId != -1) return false
+        commitShape()
+        val l = paintTarget()
+        toDoc(sx, sy)
+        return l.adjust == null && startFill(sx, pt[0], pt[1], erase = false, l)
+    }
+
+    private fun startFill(sx: Float, x: Float, y: Float, erase: Boolean, l: Layer): Boolean {
+        if (flooding || filling != null || x < 0 || y < 0 || x >= docW || y >= docH) return false
+        val px = fillPixels(l) ?: return false
+        val f = LiveFill(l, erase, px, x.toInt(), y.toInt(), sx)
+        filling = f
+        postDelayed(showTolerance, SHAPE_HOLD_MS)
+        runFill(f)
+        return true
+    }
+
+    // Shows the fill with the current tolerance, then again while that changed meanwhile.
+    // A tap needs one fill only (floodFill, the fastest for one); Flood is for the ones after it.
+    private fun runFill(f: LiveFill) {
+        val first = f.shown == null
+        val tol = fillTolerance
+        f.busy = true
+        val slow = Runnable { onNote("Wird berechnet…") }
+        postDelayed(slow, FILL_NOTE_MS)
+        val w = docW
+        val h = docH
+        Thread {
+            val r = runCatching {
+                val (b, left, top) = if (first) floodFill(f.px, w, h, f.x, f.y, tol)!! else {
+                    val flood = f.flood ?: Flood(f.px, w, h, f.x, f.y).also { f.flood = it }
+                    flood.area(tol).let { Triple(it.bitmap(), it.left, it.top) }
+                }
+                Fill(f.layer, f.mask?.let { Masks.intersect(b, left, top, it) } ?: b, left, top, f.color, f.erase, f.lockAlpha)
+            }
+            post {
+                removeCallbacks(slow)
+                f.busy = false
+                if (filling !== f) return@post // cancelled, or another picture
+                r.onSuccess { f.shown = it }.onFailure {
+                    onNote("Füllen fehlgeschlagen: ${it.message ?: it.javaClass.simpleName}")
+                    cancelFill()
+                    return@post
+                }
+                when {
+                    fillTolerance != tol -> runFill(f)
+                    f.lifted -> commitFill(f)
+                }
+                invalidate()
+            }
+        }.start()
+    }
+
+    fun fillMove(sx: Float) {
+        val f = filling?.takeIf { !it.lifted } ?: return
+        if (!f.dragging) {
+            val d = sx - f.anchorX
+            if (abs(d) <= slop) return
+            f.dragging = true
+            f.anchorX += if (d > 0) slop else -slop
         }
+        // Whole percents: fine enough, and fewer fills to compute.
+        fillTolerance = ((f.from + (sx - f.anchorX) / (FILL_DRAG_DP * resources.displayMetrics.density)) * 100)
+            .roundToInt().coerceIn(0, 100) / 100f
+        removeCallbacks(showTolerance)
+        onFillTolerance(fillTolerance)
+        if (!f.busy) runFill(f)
+    }
+
+    fun fillUp() {
+        val f = filling?.takeIf { !it.lifted } ?: return
+        f.lifted = true
+        endTolerance()
+        if (!f.busy) commitFill(f)
+    }
+
+    // Takes back a fill whose touch turned out to be none (pinch, palm); also its tolerance.
+    fun cancelFill() {
+        val f = filling ?: return
+        filling = null
+        fillTolerance = f.from
+        endTolerance()
+        invalidate()
+    }
+
+    private fun endTolerance() {
+        removeCallbacks(showTolerance)
+        onFillTolerance(null)
+    }
+
+    private fun commitFill(f: LiveFill) {
+        val op = f.shown
+        filling = null
+        if (op == null || layers.none { it === f.layer || it.mask === f.layer }) return
+        // Floating pixels go down first, so the fill lands after the transform in the history as on screen.
+        commitSelection()
+        push(op)
     }
 
     private var flooding = false
 
-    // Flood fill for the fill tool and the magic wand. The pixels are read here (drawing goes on meanwhile and must
-    // not change them under the fill), the fill runs on a thread, and apply() gets the result back on the UI thread,
-    // unless layer l is gone by then (deleted, other picture). One at a time; taps meanwhile are ignored. A fill
-    // that takes a while shows a note. The result is a stored mask, so a stroke drawn meanwhile can't change it.
     // The layer marked as reference, if any (adjustment layers have no pixels to read).
     val referenceLayer: Layer? get() = layers.firstOrNull { it.reference && it.adjust == null }
 
@@ -3922,18 +4036,30 @@ class PaintView(context: Context) : View(context) {
         return if (fillAll) export() to true else target.bitmap to false
     }
 
-    private fun floodLater(x: Float, y: Float, l: Layer, apply: (Triple<Bitmap, Int, Int>) -> Unit) {
-        if (flooding) return
+    // The pixels a fill for l reads, or null (and a note) without the memory for them. Read on the UI thread: drawing
+    // goes on meanwhile and must not change them under the fill.
+    private fun fillPixels(l: Layer): IntArray? {
         val (src, exported) = fillSource(l)
         val w = src.width
         val h = src.height
-        val px = try {
+        return try {
             IntArray(w * h).also { src.getPixels(it, 0, w, 0, 0, w, h) }
         } catch (e: OutOfMemoryError) {
-            return onNote("Zu wenig Speicher zum Füllen")
+            onNote("Zu wenig Speicher zum Füllen")
+            null
         } finally {
             if (exported) src.recycle()
         }
+    }
+
+    // Flood fill for the magic wand: runs on a thread, and apply() gets the result back on the UI thread, unless
+    // layer l is gone by then (deleted, other picture). One at a time; taps meanwhile are ignored. A fill that takes
+    // a while shows a note.
+    private fun floodLater(x: Float, y: Float, l: Layer, apply: (Triple<Bitmap, Int, Int>) -> Unit) {
+        if (flooding || filling != null || x < 0 || y < 0 || x >= docW || y >= docH) return
+        val px = fillPixels(l) ?: return
+        val w = docW
+        val h = docH
         val tol = fillTolerance
         flooding = true
         val slow = Runnable { onNote("Wird berechnet…") }

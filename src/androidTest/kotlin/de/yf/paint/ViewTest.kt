@@ -2,6 +2,7 @@ package de.yf.paint
 
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -290,6 +291,51 @@ class ViewTest {
         ui { pv.goTo(start + 7) }
         assertEquals("jump to step 7", states[7], state())
         ui { pv.newPicture(1080, 1920, -1) }
+    }
+
+    // "Hindurchwirken" lets blend modes and adjustments in a group reach the layers below it, and a layer clipped to a
+    // group shows only where the group has pixels.
+    @Test
+    fun groupsPassThroughAndClip() {
+        val (a, pv) = open()
+        ui {
+            fun layer(c: Int, w: Int = 40) = PaintView.Layer("", Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888).also { b ->
+                Canvas(b).apply { clipRect(0, 0, w, 40); drawColor(c) }
+            }, filled = true)
+            fun at(x: Int) = pv.export().getPixel(x, 20)
+            fun near(what: String, want: Int, got: Int) =
+                assertTrue("$what: ${Integer.toHexString(got)}", (0..16 step 8).all { abs((want shr it and 255) - (got shr it and 255)) <= 2 })
+            val g = PaintView.Group("G")
+            val gray = 0xFF808080.toInt()
+            val shade = layer(gray, 20).apply { group = g; blend = BlendMode.MULTIPLY }
+            fun show(vararg l: PaintView.Layer) = pv.load(PaintView.Project(40, 40, l.toList(), 0, l.size))
+            show(layer(gray), shade)
+            near("isolated", gray, at(5))
+            g.passThrough = true
+            near("multiplied with the layer below", 0xFF404040.toInt(), at(5))
+            g.opacity = 0.5f
+            near("half of it", 0xFF606060.toInt(), at(5))
+            g.opacity = 1f
+            val invert = PaintView.Layer("", Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888)).apply {
+                adjust = PaintView.Adjust(FilterKind.INVERT, FilterKind.INVERT.defaults())
+            }
+            show(layer(Color.RED), layer(Color.BLUE, 20).apply { group = g }, invert.apply { group = g })
+            near("adjustment on the layer below", Color.CYAN, at(30))
+            g.passThrough = false
+            near("adjustment inside only", Color.RED, at(30))
+            near("adjustment on its group", Color.YELLOW, at(5))
+            invert.group = null
+            invert.clip = true
+            near("adjustment clipped to the group", Color.YELLOW, at(5))
+            near("and to nothing else", Color.RED, at(30))
+            show(layer(Color.RED), layer(gray, 10).apply { group = g }, layer(gray, 20).apply { group = g }, layer(Color.BLUE).apply { clip = true })
+            near("clipped to all layers of the group", Color.BLUE, at(15))
+            near("nothing beside the group", Color.RED, at(30))
+            g.visible = false
+            near("hidden with its group", Color.RED, at(15))
+            pv.newPicture(1080, 1920, -1)
+        }
+        ui { a.finish() }
     }
 
     @Test
