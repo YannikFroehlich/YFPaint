@@ -805,6 +805,9 @@ private fun Animator.then(f: () -> Unit) = apply {
     })
 }
 
+// A color dragged from the chip with the fill tool shows its fill after resting this long on the picture.
+private const val DROP_REST_MS = 400L
+
 // The ring that follows the pen while a color is dragged from the color chip onto the picture: top half the color
 // under the pen (null off the picture or back on the rail, then the current one), bottom half the current color, a
 // small ring marks the point it reads. It springs open from the pen (start), the top half fades between colors
@@ -1636,6 +1639,10 @@ class MainActivity : Activity() {
         // (100 % over 400 dp). Measured from the values when the gesture started.
         var adjustFrom: Pair<Float, Float>? = null
         paintView.onNote = { note(it) }
+        paintView.onFillTolerance = { t ->
+            if (t != null) hud.text = "Toleranz ${(t * 100).roundToInt()} %"
+            hud.reveal(t != null)
+        }
         paintView.onAdjust = { axis, delta ->
             val pv = paintView
             val (size0, opacity0) = adjustFrom ?: (pv.size to pv.opacity).also { adjustFrom = it }
@@ -1906,6 +1913,16 @@ class MainActivity : Activity() {
         var dragging = false
         var downX = 0f
         var downY = 0f
+        // With the fill tool the chip drops its color instead (ColorDrop): letting go fills the area there. Resting
+        // on the picture shows the fill already, then dragging sideways changes its tolerance (PaintView.fillMove).
+        var dropping = false
+        var filling = false
+        var restX = 0f
+        var restY = 0f
+        val rested = Runnable {
+            filling = paintView.dropFill(restX, restY)
+            if (filling) loupe.cancel()
+        }
         colorChip.setOnTouchListener { v, e ->
             // Loupe and picture share the window's content frame, so view coordinates are the same for both.
             paintView.getLocationOnScreen(viewAt)
@@ -1926,14 +1943,37 @@ class MainActivity : Activity() {
                     if (!dragging && hypot(e.rawX - downX, e.rawY - downY) > slop) {
                         dragging = true
                         MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL }.also { v.onTouchEvent(it) }.recycle()
+                        dropping = paintView.canDropFill
+                        filling = false
+                        restX = Float.NaN
                         loupe.start(x, y, paintView.color)
                     }
-                    if (dragging) loupe.move(x, y, if (onRail) null else paintView.colorAt(x, y))
+                    if (dragging && dropping) {
+                        if (filling) paintView.fillMove(x)
+                        else {
+                            loupe.move(x, y, null)
+                            if (onRail || !(hypot(x - restX, y - restY) <= slop)) { // also true for the first point (NaN)
+                                restX = x
+                                restY = y
+                                paintView.removeCallbacks(rested)
+                                if (!onRail) paintView.postDelayed(rested, DROP_REST_MS)
+                            }
+                        }
+                    } else if (dragging) loupe.move(x, y, if (onRail) null else paintView.colorAt(x, y))
                     dragging
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     val was = dragging
-                    if (dragging) {
+                    if (dragging && dropping) {
+                        dragging = false
+                        paintView.removeCallbacks(rested)
+                        val up = e.actionMasked == MotionEvent.ACTION_UP
+                        if (!filling) {
+                            loupe.cancel()
+                            if (up && !onRail) filling = paintView.dropFill(x, y)
+                        }
+                        if (filling) if (up) paintView.fillUp() else paintView.cancelFill()
+                    } else if (dragging) {
                         dragging = false
                         val picked = if (e.actionMasked == MotionEvent.ACTION_UP && !onRail) paintView.colorAt(x, y) else null
                         if (picked == null) loupe.cancel()

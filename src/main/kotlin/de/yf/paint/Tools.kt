@@ -756,6 +756,85 @@ fun floodFill(px: IntArray, w: Int, h: Int, x: Int, y: Int, tolerance: Float): T
     return Triple(Bitmap.createBitmap(out, bw, bh, Bitmap.Config.ARGB_8888).extractAlpha(), left, topY)
 }
 
+// Flood fill from (x, y) that can be asked for any tolerance again and again (dragging it live). Every pixel gets the
+// smallest tolerance that reaches it: the lowest "highest color difference on the way" over all paths from the start.
+// The fill for a tolerance is then every pixel up to it. Pixels wait in one stack per tolerance, so a higher one only
+// goes on where the last one stopped and a lower one costs no new search. The first area takes up to four times as long
+// as floodFill, which gives the same pixels; every further one a fraction of it. px: the image's pixels (w × h). Touches only
+// its own fields and px, so it runs on any thread, one call at a time.
+class Flood(private val px: IntArray, private val w: Int, private val h: Int, x: Int, y: Int) {
+    // The pixels filled: a w × h mask (opaque black or 0) with its place in the picture.
+    class Area(val left: Int, val top: Int, val w: Int, val h: Int, val px: IntArray) {
+        fun bitmap(): Bitmap = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888).extractAlpha()
+    }
+
+    private val target = px[y * w + x]
+    private val level = ShortArray(w * h) // tolerance (0..255) that reaches the pixel + 1; 0 = not reached so far
+    private val stacks = arrayOfNulls<IntArray>(256)
+    private val tops = IntArray(256)
+    // Bounds of the pixels first reached at each tolerance.
+    private val minX = IntArray(256) { w }
+    private val minY = IntArray(256) { h }
+    private val maxX = IntArray(256) { -1 }
+    private val maxY = IntArray(256) { -1 }
+
+    init {
+        reach(y * w + x, 0)
+    }
+
+    private fun reach(i: Int, from: Int) {
+        if (level[i] != 0.toShort()) return
+        val c = px[i]
+        val v = maxOf(
+            maxOf(from, abs((c ushr 24) - (target ushr 24))),
+            abs((c shr 16 and 255) - (target shr 16 and 255)),
+            maxOf(abs((c shr 8 and 255) - (target shr 8 and 255)), abs((c and 255) - (target and 255))),
+        )
+        level[i] = (v + 1).toShort()
+        val s = stacks[v] ?: IntArray(256).also { stacks[v] = it }
+        val n = tops[v]++
+        (if (n < s.size) s else s.copyOf(n * 2).also { stacks[v] = it })[n] = i
+    }
+
+    // Pixels connected to the start whose color is within tolerance (0..1, per channel) of it, grown by 1 px so
+    // anti-aliased edges get covered too, cropped to their bounds.
+    fun area(tolerance: Float): Area {
+        val tol = (tolerance * 255).roundToInt().coerceIn(0, 255)
+        for (v in 0..tol) {
+            // Neighbors land in this stack or a later one, never an earlier one.
+            while (tops[v] > 0) {
+                val i = stacks[v]!![--tops[v]]
+                val yy = i / w
+                val xx = i - yy * w
+                if (xx < minX[v]) minX[v] = xx
+                if (xx > maxX[v]) maxX[v] = xx
+                if (yy < minY[v]) minY[v] = yy
+                if (yy > maxY[v]) maxY[v] = yy
+                if (xx > 0) reach(i - 1, v)
+                if (xx < w - 1) reach(i + 1, v)
+                if (yy > 0) reach(i - w, v)
+                if (yy < h - 1) reach(i + w, v)
+            }
+            stacks[v] = null
+        }
+        val left = maxOf((0..tol).minOf { minX[it] } - 1, 0)
+        val top = maxOf((0..tol).minOf { minY[it] } - 1, 0)
+        val bw = minOf((0..tol).maxOf { maxX[it] } + 1, w - 1) - left + 1
+        val bh = minOf((0..tol).maxOf { maxY[it] } + 1, h - 1) - top + 1
+        val out = IntArray(bw * bh)
+        fun on(i: Int) = level[i].toInt() in 1..tol + 1
+        for (j in 0 until bh) for (i in 0 until bw) {
+            val gx = left + i
+            val gy = top + j
+            val g = gy * w + gx
+            if (on(g) || (gx > 0 && on(g - 1)) || (gx < w - 1 && on(g + 1)) || (gy > 0 && on(g - w)) || (gy < h - 1 && on(g + w))) {
+                out[j * bw + i] = 0xFF000000.toInt()
+            }
+        }
+        return Area(left, top, bw, bh, out)
+    }
+}
+
 enum class TextAlign(val label: String) {
     LEFT("Links"),
     CENTER("Zentriert"),
