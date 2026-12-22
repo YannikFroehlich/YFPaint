@@ -75,7 +75,7 @@ fun writeLayersZip(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
 // above the group's layers and holding its settings; 3 = the end marker below them.
 private class PsdLayer(
     val name: String, val pixels: Bitmap?, val color: Int, val opacity: Float, val blend: BlendMode,
-    val clip: Boolean, val visible: Boolean, val lockAlpha: Boolean, val section: Int = 0,
+    val clip: Boolean, val visible: Boolean, val lockAlpha: Boolean, val section: Int = 0, val passThrough: Boolean = false,
 )
 
 // PackBits as Photoshop writes it: a run of 3 or more equal bytes as (1 - n, byte), everything else as literal
@@ -119,7 +119,7 @@ private fun rle(plane: ByteArray, w: Int, h: Int): Pair<ByteArray, ByteArray> {
 
 // Photoshop file, 8 bit RGB, RLE compressed like Photoshop's own files. Every layer covers the whole canvas; masks
 // are applied to the pixels, adjustment layers are left out. Groups become Photoshop groups (one level, like here);
-// a group's blend mode stays as it is, which composites the group on its own like here (not "pass through").
+// a group's blend mode stays as it is, "Hindurchwirken" is Photoshop's "pass" in the group marker.
 // The paper becomes the bottom layer "Papier".
 // All channels are compressed in memory first, because the layer records before them need their sizes.
 fun writePsd(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
@@ -131,7 +131,7 @@ fun writePsd(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
     var open: PaintView.Group? = null
     fun close() {
         val g = open ?: return
-        layers += PsdLayer(g.name, null, 0, g.opacity, g.blend, false, g.visible, false, if (g.collapsed) 2 else 1)
+        layers += PsdLayer(g.name, null, 0, g.opacity, g.blend, false, g.visible, false, if (g.collapsed) 2 else 1, g.passThrough)
         open = null
     }
     for (l in p.layers) {
@@ -189,7 +189,7 @@ fun writePsd(out: OutputStream, p: PaintView.Project, merged: Bitmap) {
                 writeInt(12)
                 writeInt(l.section)
                 writeBytes("8BIM")
-                writeBytes(PSD_BLENDS[l.blend] ?: "norm")
+                writeBytes(if (l.passThrough) "pass" else PSD_BLENDS[l.blend] ?: "norm")
             }
         }
         return o.toByteArray()
@@ -333,7 +333,7 @@ fun readPsd(input: InputStream): PaintView.Project {
                 require(nch <= 64) { "ungültige Ebene" }
                 val ch = List(nch) { d.readShort().toInt() to (d.readInt().toLong() and 0xFFFFFFFFL) }
                 require(d.key() == "8BIM") { "ungültige Ebene" }
-                val blend = d.key()
+                var blend = d.key()
                 val opacity = d.readUnsignedByte()
                 val clip = d.readUnsignedByte() != 0
                 val flags = d.readUnsignedByte()
@@ -357,7 +357,13 @@ fun readPsd(input: InputStream): PaintView.Project {
                             val chars = d.readInt()
                             if (chars in 0..((len - 4) / 2)) name = String(CharArray(chars) { d.readChar() })
                         }
-                        "lsct" -> if (len >= 4) section = d.readInt()
+                        "lsct" -> if (len >= 4) {
+                            section = d.readInt()
+                            if (len >= 12) {
+                                d.key() // 8BIM
+                                blend = d.key() // the group's; the record's own can differ ("norm" for "pass")
+                            }
+                        }
                     }
                     d.skipFully(end - c.pos)
                 }
@@ -394,7 +400,8 @@ fun readPsd(input: InputStream): PaintView.Project {
                         if (mine.isNotEmpty() && mine.all { it.group == null }) {
                             val g = PaintView.Group(rec.name.ifBlank { "Gruppe" }).apply {
                                 opacity = rec.opacity / 255f
-                                blend = blends[rec.blend] ?: BlendMode.SRC_OVER // "pass" (pass through) as normal
+                                blend = blends[rec.blend] ?: BlendMode.SRC_OVER
+                                passThrough = rec.blend == "pass"
                                 visible = rec.flags and 2 == 0
                                 collapsed = rec.section == 2
                             }
