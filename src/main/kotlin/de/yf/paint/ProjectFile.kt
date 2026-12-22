@@ -85,6 +85,7 @@ fun writeProject(out: OutputStream, p: PaintView.Project, encoded: (PaintView.La
                     .put("visible", g.visible)
                     .put("opacity", g.opacity.toDouble())
                     .put("blend", g.blend.name)
+                    .put("passThrough", g.passThrough)
                     .put("collapsed", g.collapsed)
             }))
         p.guide?.let { g -> json.put("guide", JSONObject().put("type", g.type.name).put("points", JSONArray(g.pts.map { it.toDouble() }))) }
@@ -145,6 +146,7 @@ fun readProject(input: InputStream): PaintView.Project {
             visible = o.optBoolean("visible", true)
             opacity = o.optDouble("opacity", 1.0).toFloat().coerceIn(0f, 1f)
             blend = BlendMode.valueOf(o.optString("blend", "SRC_OVER"))
+            passThrough = o.optBoolean("passThrough")
             collapsed = o.optBoolean("collapsed")
         }
     }

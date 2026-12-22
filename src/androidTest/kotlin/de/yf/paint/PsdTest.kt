@@ -34,7 +34,16 @@ class PsdTest {
         assertEquals(BlendMode.MULTIPLY, bg.blend)
         assertEquals(false, bg.visible)
         assertEquals(true, bg.collapsed)
+        assertEquals(false, bg.passThrough)
         assertEquals(0.8f, back[2].opacity, 0.01f)
         assertEquals(Color.GREEN, back[2].bitmap.getPixel(5, 5))
+
+        g.passThrough = true
+        g.blend = BlendMode.SRC_OVER
+        out.reset()
+        writePsd(out, p, Bitmap.createBitmap(40, 30, Bitmap.Config.ARGB_8888))
+        val through = readPsd(ByteArrayInputStream(out.toByteArray())).layers[2].group!!
+        assertEquals(true, through.passThrough)
+        assertEquals(BlendMode.SRC_OVER, through.blend)
     }
 }

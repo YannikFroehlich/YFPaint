@@ -2536,7 +2536,7 @@ class MainActivity : Activity() {
     )
 
     private fun groupRowKey(g: PaintView.Group) = listOf<Any?>(
-        g.name, paintView.layers.count { it.group === g }, g.opacity, g.blend, g.visible, g.collapsed,
+        g.name, paintView.layers.count { it.group === g }, g.opacity, g.blend, g.passThrough, g.visible, g.collapsed,
         g.collapsed && paintView.layers.getOrNull(paintView.active)?.group === g,
     )
 
@@ -2837,7 +2837,7 @@ class MainActivity : Activity() {
         val details = listOfNotNull(
             if (n == 1) "1 Ebene" else "$n Ebenen",
             "${(g.opacity * 100).roundToInt()} %",
-            blendName(g.blend).takeIf { g.blend != BlendMode.SRC_OVER },
+            if (g.passThrough) "Hindurchwirken" else blendName(g.blend).takeIf { g.blend != BlendMode.SRC_OVER },
         ).joinToString(" · ")
         rowEnd(row, g.name, details, g.visible, {
             groupSetting(g, if (g.visible) "Ausblenden" else "Einblenden", g.visible, !g.visible) { g.visible = it }
@@ -3150,7 +3150,14 @@ class MainActivity : Activity() {
         val opacity = g?.opacity ?: l.opacity
         val blend = g?.blend ?: l.blend
         val setOpacity: (Float) -> Unit = { if (g != null) g.opacity = it else l.opacity = it }
-        val setBlend: (BlendMode) -> Unit = { if (g != null) g.blend = it else l.blend = it }
+        // A group's "Hindurchwirken" and its blend mode are one choice.
+        val pass = g?.passThrough == true
+        val setMode: (Pair<Boolean, BlendMode>) -> Unit = { (p, b) ->
+            if (g != null) {
+                g.passThrough = p
+                g.blend = b
+            } else l.blend = b
+        }
         fun <T> step(what: String, old: T, new: T, set: (T) -> Unit) =
             if (g != null) groupSetting(g, what, old, new, set) else layerSetting(l, what, old, new, set)
         return listOf(
@@ -3189,11 +3196,14 @@ class MainActivity : Activity() {
                     true
                 }
             },
-            Tile("Modus: ${blendName(blend)}", R.drawable.ic_blend) {
-                gridMenu(anchor, listOf("Modus" to BLENDS.map { (label, mode) ->
+            Tile("Modus: ${if (pass) "Hindurch${Char(0xAD)}wirken" else blendName(blend)}", R.drawable.ic_blend) {
+                val through = Tile("Hindurch${Char(0xAD)}wirken", R.drawable.ic_layers, selected = pass) {
+                    step("Modus Hindurchwirken", pass to blend, true to BlendMode.SRC_OVER, setMode)
+                }.takeIf { g != null }
+                gridMenu(anchor, listOf("Modus" to listOfNotNull(through) + BLENDS.map { (label, mode) ->
                     // Soft hyphen: the automatic one splits "Ineinanderko-pieren".
-                    Tile(label.replace("Ineinanderkopieren", "Ineinander${Char(0xAD)}kopieren"), picture = blendSample(mode), selected = blend == mode) {
-                        step("Modus $label", blend, mode, setBlend)
+                    Tile(label.replace("Ineinanderkopieren", "Ineinander${Char(0xAD)}kopieren"), picture = blendSample(mode), selected = !pass && blend == mode) {
+                        step("Modus $label", pass to blend, false to mode, setMode)
                     }
                 }))
             },
