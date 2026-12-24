@@ -1025,7 +1025,7 @@ class MainActivity : Activity() {
     // foldable opened or closed, a DeX window resized past the line).
     private val compact get() = resources.configuration.smallestScreenWidthDp < 600
     // Phone upright: the drawing tools get a second row at the bottom. Lying (landscape), the window is too low for
-    // two rows, so they join the top row as on a tablet (which scrolls sideways if it is too narrow for them).
+    // two rows, so they join the top row as on a tablet.
     private val toolsBelow get() = compact && resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE
     // Dark mode the toolbars were built for; onConfigurationChanged rebuilds them when it changes.
     private var builtNight = false
@@ -1464,7 +1464,8 @@ class MainActivity : Activity() {
             setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, if (compact) 0 else R.drawable.ic_chevron_down, 0)
             compoundDrawablePadding = (6 * dp).toInt()
             compoundDrawableTintList = ColorStateList.valueOf(MUTED)
-            setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
+            val side = ((if (compact) 6 else 10) * dp).toInt()
+            setPadding(side, 0, side, 0)
             foreground = highlight(10f)
             springy(0.95f)
             tooltipText = "Datei"
@@ -1839,7 +1840,7 @@ class MainActivity : Activity() {
         }
         val margin = ((if (compact) 8 else 16) * dp).toInt()
         val gap = ((if (compact) 8 else 12) * dp).toInt()
-        // Scrolls sideways only when the toolbars don't fit (portrait, small DeX window, narrow phone). Otherwise it
+        // Tablet: scrolls sideways only when the toolbars don't fit (portrait, small DeX window). Otherwise it
         // ignores touches, so the gaps between the toolbars still belong to the canvas.
         fun scroller(row: View) = object : HorizontalScrollView(this) {
             override fun onTouchEvent(e: MotionEvent) = (canScrollHorizontally(1) || canScrollHorizontally(-1)) && super.onTouchEvent(e)
@@ -1851,7 +1852,8 @@ class MainActivity : Activity() {
             isHorizontalScrollBarEnabled = false
             addView(row)
         }
-        val topRow = LinearLayout(this).apply {
+        // Phone: the rows never scroll; the picture name is cut and buttons get narrower until they fit.
+        val topRow = (if (compact) FittedRow(this, bar, titleView) else LinearLayout(this)).apply {
             setPadding(margin, gap, margin, gap)
             addView(left)
             addView(Space(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f).apply { marginStart = gap })
@@ -1862,12 +1864,12 @@ class MainActivity : Activity() {
             }
             addView(right)
         }
-        val top = scroller(topRow)
-        val bottom = if (toolsBelow) scroller(LinearLayout(this).apply {
+        val top = if (compact) topRow else scroller(topRow)
+        val bottom = if (toolsBelow) FittedRow(this, bar, null).apply {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(margin, gap, margin, gap)
             addView(middle)
-        }) else null
+        } else null
         // Toolbar row height: island = button + 2 × 4 dp padding.
         val rowH = 2 * gap + bar + (8 * dp).toInt()
         // Color, recent colors, palette, size and opacity. The card scrolls if the window is too short for it. Its
