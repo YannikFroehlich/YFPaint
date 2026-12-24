@@ -213,7 +213,7 @@ private val BRUSH_PARAMS = listOf(
         Param("Dünner Anfang", 0f, 1f, { it.taperIn }, "Der Strich beginnt spitz und wird bis zur eingestellten Größe dicker", applies = { it.smudge == 0f }) { b, v -> b.copy(taperIn = v) },
         Param("Dünnes Ende", 0f, 1f, { it.taperOut }, "Der Strich läuft zum Stift hin spitz aus", applies = { it.smudge == 0f }) { b, v -> b.copy(taperOut = v) },
     ), "Abdrücke" to listOf(
-        Param("Abstand", 0f, 1f, { it.spacing }, "0 = glatte Linie ohne Kopf, am schnellsten") { b, v -> b.copy(spacing = v) },
+        Param("Abstand", 0f, 2f, { it.spacing }, "0 = glatte Linie ohne Kopf, am schnellsten") { b, v -> b.copy(spacing = v) },
         Param("Streuung", 0f, 2f, { it.scatter }, applies = STAMPED) { b, v -> b.copy(scatter = v) },
         Param("Größe-Zufall", 0f, 1f, { it.sizeJitter }, applies = STAMPED) { b, v -> b.copy(sizeJitter = v) },
     )),
@@ -3545,6 +3545,16 @@ class MainActivity : Activity() {
         runCatching {
             val arr = JSONArray(prefs.getString("brushes", "[]"))
             for (i in 0 until arr.length()) customBrushes += Brush.fromJson(arr.getJSONObject(i))
+            // A newer version can bring a preset with the name of an own brush: the own one gets a number, since the
+            // last brush and the sizes are found by name.
+            for (i in customBrushes.indices) {
+                val b = customBrushes[i]
+                val name = uniqueBrushName(b.name, b)
+                if (name == b.name) continue
+                customBrushes[i] = b.copy(name = name)
+                storeCustomBrushes()
+                if (prefs.getString("brush", null) == b.name) prefs.edit().putString("brush", name).apply()
+            }
         }.onFailure { Log.w("YFPaint", "custom brushes unreadable", it) }
     }
 
@@ -3565,6 +3575,10 @@ class MainActivity : Activity() {
         val ph = (28 * dp).toInt()
         val groups = Brushes.groups + listOfNotNull(("Eigene" to customBrushes.toList()).takeIf { customBrushes.isNotEmpty() })
         val grids = FrameLayout(this)
+        val gridScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(grids)
+        }
         val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val previews = groups.map { ArrayList<Pair<ImageView, Brush>>() }
         for ((gi, group) in groups.withIndex()) {
@@ -3604,6 +3618,7 @@ class MainActivity : Activity() {
             }, LinearLayout.LayoutParams(MATCH_PARENT, (40 * dp).toInt()).apply { bottomMargin = (2 * dp).toInt() })
         }
         fun show(i: Int) {
+            gridScroll.scrollTo(0, 0)
             for (k in groups.indices) {
                 grids.getChildAt(k).visibility = if (k == i) View.VISIBLE else View.INVISIBLE
                 (labels.getChildAt(k) as TextView).apply {
@@ -3633,10 +3648,7 @@ class MainActivity : Activity() {
                     isVerticalScrollBarEnabled = false
                     addView(labels)
                 }, LinearLayout.LayoutParams(labelW, MATCH_PARENT).apply { marginEnd = (8 * dp).toInt() })
-                addView(ScrollView(this@MainActivity).apply {
-                    isVerticalScrollBarEnabled = false
-                    addView(grids)
-                }, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                addView(gridScroll, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
             }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(LinearLayout(this@MainActivity).apply {
                 gravity = Gravity.CENTER_VERTICAL
