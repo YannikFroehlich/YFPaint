@@ -115,6 +115,18 @@ class GalleryTest {
     }
 
     @Test
+    fun hiddenBrokenPicturesComeBackWithoutReplacingAny() {
+        val dir = tmp.newFolder("broken")
+        File(dir, "5.yfpaint").writeText("new")
+        File(dir, "5.yfpaint.defekt").writeText("old")
+        File(dir, "9.yfpaint.defekt").writeText("alone")
+        unhideBroken(dir)
+        assertEquals("new", File(dir, "5.yfpaint").readText())
+        assertEquals("old", File(dir, "6.yfpaint").readText())
+        assertEquals("alone", File(dir, "9.yfpaint").readText())
+    }
+
+    @Test
     fun sizesReadNaturally() {
         assertEquals("900 B", sizeText(900))
         assertEquals("2 KB", sizeText(2048))

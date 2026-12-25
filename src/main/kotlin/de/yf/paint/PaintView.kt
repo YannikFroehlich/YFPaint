@@ -2036,7 +2036,7 @@ class PaintView(context: Context) : View(context) {
         }
         val g = guide?.copy()?.also { m.mapPoints(it.pts) }
         val gr = grid?.let { if (effectScale == 1f) it else it.scale(effectScale) }
-        load(Project(w, h, out, active, layerCount, paper, g, ruler?.copy()?.also { it.map(m) }, gr))
+        load(Project(w, h, out, active, layerCount, paper, g, ruler?.copy()?.also { it.map(m) }, gr, reference))
         onEdit()
     }
 

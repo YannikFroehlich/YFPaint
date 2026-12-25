@@ -51,9 +51,9 @@ Geschrieben in Kotlin, ohne UI-Framework: eine `Activity`, eine eigene `View`, z
 - **Teilen:** das Bild als PNG direkt an eine andere App schicken (Messenger, Mail, Drive), ohne es in `Bilder/YFPaint` abzulegen
 - **Öffnen:** `.yfpaint` und `.psd` (8 Bit RGB, mit Ebenen), jeweils als neues Bild in der Galerie
 - **Zeitraffer:** jedes Bild nimmt beim Malen kleine Einzelbilder auf; Export als MP4-Video (in `Filme/YFPaint`)
-- **Galerie-Backup:** alle Bilder samt Vorschau, Zeitraffer und Versionen in eine ZIP-Datei sichern (z. B. nach Downloads oder Google Drive) und wieder einlesen. Beim Wiederherstellen kommen nur fehlende Bilder dazu, nichts wird überschrieben. Eigene Pinsel, Paletten und Verläufe kommen mit ins Backup und werden beim Wiederherstellen ergänzt.
+- **Galerie-Backup:** alle Bilder samt Vorschau, Zeitraffer und Versionen in eine ZIP-Datei sichern (z. B. nach Downloads oder Google Drive) und wieder einlesen. Beim Wiederherstellen kommen nur fehlende Bilder dazu, nichts wird überschrieben. Eigene Pinsel, Paletten, Verläufe und importierte Schriften kommen mit ins Backup und werden beim Wiederherstellen ergänzt.
 - **Pinsel und Paletten übertragen:** Bildname oben links (oder Galerie → Archiv-Knopf) → „Pinsel und Paletten“ → „Exportieren“ schreibt eigene Pinsel, alle Paletten und eigene Verläufe in eine JSON-Datei, „Importieren“ liest sie auf einem anderen Gerät ein. Schon Vorhandenes wird übersprungen, gleichnamige andere Einträge bekommen eine Nummer („Kreide 2“); nichts wird überschrieben.
-- **Autosave:** das Bild wird zwei Sekunden nach jeder Änderung und beim Verlassen der App gesichert und beim Start wiederhergestellt
+- **Autosave:** das Bild wird zwei Sekunden nach jeder Änderung und beim Verlassen der App gesichert und beim Start wiederhergestellt. Klappt das Sichern nicht (z. B. Speicher voll), sagt die App es und versucht es alle 30 Sekunden erneut. Lässt sich das letzte Bild beim Start nicht laden, bleibt es in der Galerie, und die App bietet seine Versionen an
 - **Werkzeug merken:** Pinsel, Farbe, Größe, Palette und Referenzbild bleiben nach einem Neustart erhalten
 - **Niedrige Latenz:** der laufende Strich wird in einen Front-Buffer gezeichnet, dazu eine Bewegungsvorhersage
 
