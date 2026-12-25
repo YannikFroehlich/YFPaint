@@ -355,6 +355,12 @@ class PaintView(context: Context) : View(context) {
         layer: Layer, val before: List<Layer>, val after: List<Layer>, val activeBefore: Int, val activeAfter: Int,
         val groupsBefore: List<Group?>, val groupsAfter: List<Group?>,
     ) : Op(layer)
+    // The picture cropped, resized, extended or turned: every layer is a new one of the new size, undo puts the old ones
+    // back. m: how document points move (guide and ruler go along both ways); scale: the grid.
+    // ponytail: each step keeps all layers of the old size alive (as every Structure does with the ones it replaces);
+    // write them to a file if memory gets tight.
+    class Resize(layer: Layer, val before: Frame, val after: Frame, val m: Matrix, val scale: Float, val label: String) : Op(layer)
+    class Frame(val w: Int, val h: Int, val layers: List<Layer>, val active: Int, val groups: List<Group?>, val selMask: Bitmap?)
     // Selection change (new area, all, none, invert, soft edge). Draws nothing; undo puts the old mask back.
     // Masks are never changed in place, so keeping both references is enough.
     // ponytail: each step keeps its document-size mask alive (~5 MB at screen size); crop to bounds if memory gets tight.
@@ -964,11 +970,15 @@ class PaintView(context: Context) : View(context) {
         }
         floating?.let { f ->
             outline(canvas, f.place.outline(), zoom)
-            val h = f.place.handles
+            val h = f.place.handles(SHAPE_ROT_HANDLE_PX / zoom)
+            val knob = if (f.place.kind == TransformKind.FREE) 2 * Placement.ROTATE else -1
+            if (knob >= 0) outline(canvas, Path().apply { moveTo(h[8], h[9]); lineTo(h[knob], h[knob + 1]) }, zoom)
             handlePaint.color = Color.WHITE
             for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 9f / zoom, handlePaint)
-            handlePaint.color = 0xFF2060FF.toInt()
-            for (k in h.indices step 2) canvas.drawCircle(h[k], h[k + 1], 6f / zoom, handlePaint)
+            for (k in h.indices step 2) {
+                handlePaint.color = if (k == knob) 0xFFFF8800.toInt() else 0xFF2060FF.toInt()
+                canvas.drawCircle(h[k], h[k + 1], 6f / zoom, handlePaint)
+            }
         }
         shapeEdit?.let { sh ->
             // Fast 1-draw-call GPU vector preview while actively dragging a handle or moving the shape.
@@ -1303,7 +1313,7 @@ class PaintView(context: Context) : View(context) {
                     Mode.TRANSFORM -> {
                         lastX = pt[0]
                         lastY = pt[1]
-                        dragHandle = nearestHandle(floating?.place?.handles, e.getX(i), e.getY(i))
+                        dragHandle = floating?.place?.let { grabHandle(it, e.getX(i), e.getY(i)) } ?: -1
                     }
                     Mode.GUIDE -> {
                         lastX = pt[0]
@@ -1415,7 +1425,7 @@ class PaintView(context: Context) : View(context) {
                     }
                     Mode.TRANSFORM -> {
                         toDoc(e.getX(i), e.getY(i))
-                        floating?.place?.let { if (dragHandle >= 0) it.moveHandle(dragHandle, pt[0] - lastX, pt[1] - lastY) else it.moveAll(pt[0] - lastX, pt[1] - lastY) }
+                        floating?.place?.let { if (dragHandle >= 0) it.moveHandle(dragHandle, pt[0] + grabX, pt[1] + grabY) else it.moveAll(pt[0] - lastX, pt[1] - lastY) }
                         lastX = pt[0]
                         lastY = pt[1]
                     }
@@ -2018,38 +2028,81 @@ class PaintView(context: Context) : View(context) {
         restructure(layers.toMutableList().apply { set(active, n) }, active)
     }
 
-    // Crop and resize start a new history: every layer becomes a new one with the changed pixels as its base.
+    // Crop, resize, extend and turn: one undo step each (Resize).
     fun cropToSelection(): Boolean {
         commitSelection()
         val r = selMask?.let { Masks.bounds(it) } ?: return false
         val m = Matrix().apply { setTranslate(-r.left.toFloat(), -r.top.toFloat()) }
-        remap(r.width(), r.height(), m, 1f) { Bitmap.createBitmap(it, r.left, r.top, r.width(), r.height()) }
+        remap("Zuschneiden", r.width(), r.height(), m)
         return true
     }
 
-    fun resizeCanvas(w: Int, h: Int) =
-        remap(w, h, Matrix().apply { setScale(w.toFloat() / docW, h.toFloat() / docH) }, sqrt((w.toFloat() / docW) * (h.toFloat() / docH))) {
+    // The canvas grows or shrinks around the picture, whose pixels stay as they are. alignX, alignY: where the picture
+    // lies in the new canvas, 0 = left or top, 0.5 = middle, 1 = right or bottom.
+    fun extendCanvas(w: Int, h: Int, alignX: Float, alignY: Float) =
+        remap("Leinwandgröße", w, h, Matrix().apply { setTranslate(((w - docW) * alignX).roundToInt().toFloat(), ((h - docH) * alignY).roundToInt().toFloat()) })
+
+    // By 90°.
+    fun turnCanvas(clockwise: Boolean) = remap("Drehen", docH, docW, Matrix().apply {
+        setRotate(if (clockwise) 90f else -90f)
+        if (clockwise) postTranslate(docH.toFloat(), 0f) else postTranslate(0f, docW.toFloat())
+    }, effects = { it.turned(clockwise) })
+
+    fun resizeCanvas(w: Int, h: Int) {
+        val k = sqrt((w.toFloat() / docW) * (h.toFloat() / docH))
+        remap("Größe ändern", w, h, Matrix().apply { setScale(w.toFloat() / docW, h.toFloat() / docH) }, k, { it.scale(k) }) {
             Bitmap.createScaledBitmap(it, w, h, true)
         }
+    }
 
-    // m: how document points move (guide and ruler go along).
-    private fun remap(w: Int, h: Int, m: Matrix, effectScale: Float, f: (Bitmap) -> Bitmap) {
+    // m: how document points move. pixels: a layer's pixels in the new size; as they are, moved by m, if not given.
+    // Runs out of memory before anything is changed.
+    private fun remap(
+        label: String, w: Int, h: Int, m: Matrix, scale: Float = 1f, effects: (LayerEffects) -> LayerEffects = { it },
+        pixels: (Bitmap) -> Bitmap = { b -> Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { Canvas(it).drawBitmap(b, m, null) } },
+    ) {
         commitSelection()
+        fun changed(b: Bitmap) = pixels(b).let { if (it !== b && it.isMutable) it else it.copy(Bitmap.Config.ARGB_8888, true) }
         val out = layers.map { l ->
-            val px = f(l.bitmap).copy(Bitmap.Config.ARGB_8888, true)
-            Layer(l.name, px, filled = true).copyProps(l).also { n ->
-                n.effects = l.effects?.let { if (effectScale == 1f) it else it.scale(effectScale) }
+            Layer(l.name, changed(l.bitmap), filled = true).copyProps(l).also { n ->
+                n.reference = l.reference
+                n.effects = l.effects?.let(effects)
                 n.text = textOf(l)?.let { it.copy(matrix = Matrix(it.matrix).apply { postConcat(m) }) }
-                l.mask?.let { m ->
-                    val mp = f(m.bitmap).copy(Bitmap.Config.ARGB_8888, true)
-                    n.mask = Layer(m.name, mp, filled = true)
-                }
+                l.mask?.let { n.mask = Layer(it.name, changed(it.bitmap), filled = true) }
             }
         }
-        val g = guide?.copy()?.also { m.mapPoints(it.pts) }
-        val gr = grid?.let { if (effectScale == 1f) it else it.scale(effectScale) }
-        load(Project(w, h, out, active, layerCount, paper, g, ruler?.copy()?.also { it.map(m) }, gr, reference))
+        val groups = layers.map { it.group }
+        val op = Resize(
+            layers[active], Frame(docW, docH, layers.toList(), active, groups, selMask), Frame(w, h, out, active, groups, null), m, scale, label,
+        )
+        history.add(op)
+        redoStack.clear()
+        setFrame(op, after = true)
         onEdit()
+    }
+
+    private fun setFrame(op: Resize, after: Boolean) {
+        val f = if (after) op.after else op.before
+        val m = if (after) op.m else Matrix().also { op.m.invert(it) }
+        val k = if (after) op.scale else 1 / op.scale
+        viewAnim?.cancel()
+        flashAnim?.cancel()
+        cancelSelect()
+        cloneSrc = null // points into the picture as it was
+        cloneOffset = null
+        cloneEnd = null
+        polyPts = null
+        clearStackCaches()
+        clearEffectCaches()
+        docW = f.w
+        docH = f.h
+        docRect.set(0f, 0f, f.w.toFloat(), f.h.toFloat())
+        selMask = f.selMask
+        guide = guide?.copy()?.also { m.mapPoints(it.pts) }
+        ruler = ruler?.copy()?.also { it.map(m) }
+        if (k != 1f) grid = grid?.scale(k)
+        setLayers(f.layers, f.active, f.groups)
+        fit()
     }
 
     // A picture (imported image, text) as a new layer above the active one with its top-left at (x, y), then in free
@@ -2133,13 +2186,32 @@ class PaintView(context: Context) : View(context) {
         return Bitmap.createBitmap(docW, docH, Bitmap.Config.ALPHA_8).also { place.draw(Canvas(it), cropped, bitmapPaint) }
     }
 
-    // Index of the point in h (x, y pairs in document coordinates) within grab distance of screen point (sx, sy), or -1.
-    private fun nearestHandle(h: FloatArray?, sx: Float, sy: Float): Int {
+    // From the pen to the handle it grabbed, so the handle doesn't jump to the pen.
+    private var grabX = 0f
+    private var grabY = 0f
+
+    // The transform handle the pen (at pt in the document) grabs, or -1 to move the pixels. On small ones the handles
+    // lie close together: inside them they then only take a quarter of the shorter side, so the middle still moves.
+    private fun grabHandle(p: Placement, sx: Float, sy: Float): Int {
+        val zoom = docToScreen.mapRadius(1f)
+        val h = p.handles(SHAPE_ROT_HANDLE_PX / zoom)
+        val reach = if (!p.contains(pt[0], pt[1])) GRAB_PX else {
+            minOf(GRAB_PX, minOf(hypot(h[2] - h[0], h[3] - h[1]), hypot(h[4] - h[2], h[5] - h[3])) * zoom / 4)
+        }
+        return nearestHandle(h, sx, sy, reach).also {
+            if (it < 0) return@also
+            grabX = h[2 * it] - pt[0]
+            grabY = h[2 * it + 1] - pt[1]
+        }
+    }
+
+    // Index of the point in h (x, y pairs in document coordinates) within reach of screen point (sx, sy), or -1.
+    private fun nearestHandle(h: FloatArray?, sx: Float, sy: Float, reach: Float = GRAB_PX): Int {
         if (h == null) return -1
         val s = h.copyOf()
         docToScreen.mapPoints(s)
         var best = -1
-        var bestD = GRAB_PX
+        var bestD = reach
         for (k in s.indices step 2) {
             val d = hypot(s[k] - sx, s[k + 1] - sy)
             if (d < bestD) {
@@ -2453,6 +2525,7 @@ class PaintView(context: Context) : View(context) {
     // moved the selection along). Returns whether the op's layer needs its pixels rebuilt or redrawn.
     private fun undoState(op: Op): Boolean = when (op) {
         is Structure -> { setLayers(op.before, op.activeBefore, op.groupsBefore); false }
+        is Resize -> { setFrame(op, after = false); false }
         is Select -> { selMask = op.before; false }
         is Setting -> { op.set(false); invalidate(); false }
         is Transform -> { op.mask?.let { selMask = it }; true }
@@ -2461,6 +2534,7 @@ class PaintView(context: Context) : View(context) {
 
     private fun redoState(op: Op): Boolean = when (op) {
         is Structure -> { setLayers(op.after, op.activeAfter, op.groupsAfter); false }
+        is Resize -> { setFrame(op, after = true); false }
         is Select -> { selMask = op.after; false }
         is Setting -> { op.set(true); invalidate(); false }
         is Transform -> { op.mask?.let { selMask = transformMask(it, op.place) }; true }
@@ -2490,6 +2564,7 @@ class PaintView(context: Context) : View(context) {
             is Filter -> op.kind.label
             is Liquify -> "Verflüssigen"
             is Structure -> return "Ebenen geändert"
+            is Resize -> return op.label
             is Select -> return op.label
             is Setting -> return op.label
         }
@@ -4122,7 +4197,7 @@ class PaintView(context: Context) : View(context) {
         current = null
     }
 
-    private fun layerOps(l: Layer) = history.filter { it.layer === l && it !is Structure && it !is Select && it !is Setting }
+    private fun layerOps(l: Layer) = history.filter { it.layer === l && it !is Structure && it !is Resize && it !is Select && it !is Setting }
 
     // Pixels of a layer after its first n ops. All layers' checkpoints, oldest first; those of one layer have rising n.
     private class Checkpoint(val layer: Layer, val n: Int, val bitmap: Bitmap)
@@ -4367,7 +4442,7 @@ class PaintView(context: Context) : View(context) {
                 val w = LiquifyWalker(op.layer.bitmap, op.mode, op.radius, op.strength, op.mask)
                 for (p in op.points) w.add(p.x, p.y)
             }
-            is Structure, is Select, is Setting -> {}
+            is Structure, is Resize, is Select, is Setting -> {}
         }
     }
 }

@@ -4451,9 +4451,12 @@ class MainActivity : Activity() {
                     }))
                 },
                 Tile("Auf Auswahl zuschneiden", R.drawable.ic_crop) {
-                    if (!pv.cropToSelection()) note("Erst einen Bereich auswählen")
+                    changeCanvas { if (!pv.cropToSelection()) note("Erst einen Bereich auswählen") }
                 },
                 Tile("Größe ändern", R.drawable.ic_resize) { resizeDialog() },
+                Tile("Leinwand erweitern", R.drawable.ic_grow) { extendDialog() },
+                Tile("Nach rechts drehen", R.drawable.ic_rotate_right) { changeCanvas { pv.turnCanvas(clockwise = true) } },
+                Tile("Nach links drehen", R.drawable.ic_rotate_left) { changeCanvas { pv.turnCanvas(clockwise = false) } },
             ),
         ))
     }
@@ -4905,24 +4908,60 @@ class MainActivity : Activity() {
         }
         cardDialog(
             title = "Größe ändern",
-            subtitle = "Alle Ebenen werden skaliert. Der Undo-Verlauf beginnt danach neu.",
+            subtitle = "Alle Ebenen werden skaliert.",
             body = box,
             widthDp = 380,
             scrollable = false,
         ) {
             val w = wIn.text.toString().toIntOrNull() ?: 0
             val h = if (keepRatio) (w.toLong() * pv.docH / pv.docW).toInt() else hIn.text.toString().toIntOrNull() ?: 0
-            if (w !in 16..MAX_SIDE || h !in 16..MAX_SIDE || w.toLong() * h > MAX_PIXELS) {
-                note("Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", long = true)
-                return@cardDialog false
-            }
-            try {
-                pv.resizeCanvas(w, h)
-                true
-            } catch (e: OutOfMemoryError) {
-                note("Nicht genug Speicher für $w × $h", long = true)
-                false
-            }
+            sizeAllowed(w, h) && changeCanvas { pv.resizeCanvas(w, h) }
+        }
+    }
+
+    private fun sizeAllowed(w: Int, h: Int): Boolean {
+        val ok = w in 16..MAX_SIDE && h in 16..MAX_SIDE && w.toLong() * h <= MAX_PIXELS
+        if (!ok) note("Seiten 16 bis $MAX_SIDE px, höchstens ${MAX_PIXELS / 1_000_000} Megapixel", long = true)
+        return ok
+    }
+
+    // Every layer is made anew (and the old ones stay for undo): without the memory for that nothing changes.
+    private fun changeCanvas(change: () -> Unit): Boolean = try {
+        change()
+        true
+    } catch (e: OutOfMemoryError) {
+        note("Nicht genug Speicher", long = true)
+        false
+    }
+
+    // More (or less) room around the picture, without scaling it.
+    private fun extendDialog() {
+        val pv = paintView
+        val wIn = cardField(pv.docW.toString(), "Breite", InputType.TYPE_CLASS_NUMBER)
+        val hIn = cardField(pv.docH.toString(), "Höhe", InputType.TYPE_CLASS_NUMBER)
+        var x = 1
+        var y = 1
+        cardDialog(
+            title = "Leinwand erweitern",
+            subtitle = "Das Bild bleibt gleich groß. Kleinere Werte schneiden ab.",
+            body = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(wIn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(uiText(" × ", 16f, MUTED))
+                    addView(hIn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                })
+                addView(uiText("Das Bild liegt", 13f, MUTED).apply { setPadding(0, (12 * dp).toInt(), 0, (6 * dp).toInt()) })
+                addView(segmented(listOf("Links", "Mitte", "Rechts"), x) { x = it })
+                addView(segmented(listOf("Oben", "Mitte", "Unten"), y) { y = it },
+                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (8 * dp).toInt() })
+            },
+            widthDp = 380,
+        ) {
+            val w = wIn.text.toString().toIntOrNull() ?: 0
+            val h = hIn.text.toString().toIntOrNull() ?: 0
+            sizeAllowed(w, h) && changeCanvas { pv.extendCanvas(w, h, x / 2f, y / 2f) }
         }
     }
 

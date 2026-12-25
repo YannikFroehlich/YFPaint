@@ -6,6 +6,7 @@ import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -24,6 +25,7 @@ import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 // Undo in the real window, and times for undo and for long strokes off the wet path (instrumentation status "perf").
@@ -336,6 +338,77 @@ class ViewTest {
             pv.newPicture(1080, 1920, -1)
         }
         ui { a.finish() }
+    }
+
+    // Turning, extending and cropping are undo steps: size, pixels and the steps before and after them.
+    @Test
+    fun canvasSteps() {
+        val (a, pv) = open()
+        ui {
+            val b = Bitmap.createBitmap(40, 60, Bitmap.Config.ARGB_8888).apply { setPixel(3, 5, Color.RED) }
+            pv.load(PaintView.Project(40, 60, listOf(PaintView.Layer("", b, filled = true)), 0, 1))
+            fun red(): String {
+                val l = pv.layers[0].bitmap
+                assertEquals("${pv.docW} x ${pv.docH}", "${l.width} x ${l.height}")
+                val at = (0 until l.width * l.height).filter { l.getPixel(it % l.width, it / l.width) == Color.RED }
+                return "${pv.docW}x${pv.docH} " + at.joinToString { "${it % l.width},${it / l.width}" }
+            }
+            val steps = ArrayList<String>()
+            fun step(want: String, f: () -> Unit) {
+                f()
+                assertEquals(want, red())
+                steps += want
+            }
+            step("40x60 3,5") {}
+            step("60x40 54,3") { pv.turnCanvas(clockwise = true) }
+            step("80x50 64,8") { pv.extendCanvas(80, 50, 0.5f, 0.5f) }
+            step("50x80 8,15") { pv.turnCanvas(clockwise = false) }
+            step("80x80 38,15") { pv.extendCanvas(80, 80, 1f, 0f) }
+            for (s in steps.dropLast(1).reversed()) {
+                pv.undo()
+                assertEquals(s, red())
+            }
+            for (s in steps.drop(1)) {
+                pv.redo()
+                assertEquals(s, red())
+            }
+            // Painted before and after a step, then back to the start in one jump.
+            pv.goTo(0)
+            assertEquals(steps[0], red())
+            pv.selectAll()
+            pv.color = Color.BLUE
+            pv.fillSelection()
+            pv.turnCanvas(clockwise = true)
+            pv.clear()
+            assertEquals(0, pv.layers[0].bitmap.getPixel(9, 9))
+            pv.goTo(0)
+            assertEquals(steps[0], red())
+            pv.goTo(pv.historySize)
+            pv.undo()
+            assertEquals(Color.BLUE, pv.layers[0].bitmap.getPixel(9, 9))
+            assertEquals("60 x 40", "${pv.docW} x ${pv.docH}")
+            pv.newPicture(1080, 1920, -1)
+        }
+        ui { a.finish() }
+    }
+
+    @Test
+    fun freeTransformHandles() {
+        fun Placement.at(i: Int) = handles(10f).let { "${it[2 * i].roundToInt()},${it[2 * i + 1].roundToInt()}" }
+        val p = Placement(TransformKind.FREE, Rect(0, 0, 100, 50))
+        assertEquals("50,-10", p.at(Placement.ROTATE))
+        p.moveHandle(2, 200f, 100f) // a corner keeps the proportions, the opposite one stays
+        assertEquals("0,0 200,100", p.at(0) + " " + p.at(2))
+        p.moveHandle(7, 100f, 0f) // the left side stretches
+        assertEquals("100,0 200,100", p.at(0) + " " + p.at(2))
+        p.moveHandle(Placement.ROTATE, 500f, 51f) // up points right now, stuck to the angle
+        assertEquals("200,0 100,100", p.at(0) + " " + p.at(2))
+        assertEquals("210,50", p.at(Placement.ROTATE))
+        p.moveHandle(4, 260f, 50f) // the (former) top side, now on the right
+        assertEquals("260,0 100,100", p.at(0) + " " + p.at(2))
+        p.moveHandle(4, 0f, 50f) // never through the opposite side
+        assertEquals("104,0 100,100", p.at(0) + " " + p.at(2))
+        assertTrue(p.contains(102f, 50f) && !p.contains(110f, 50f))
     }
 
     @Test
