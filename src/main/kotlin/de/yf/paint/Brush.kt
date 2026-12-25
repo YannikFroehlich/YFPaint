@@ -58,6 +58,10 @@ data class Brush(
     // 0 = the line follows the pen exactly, 1 = strongest smoothing (smoothLast). Applied while recording the
     // points (PaintView.add), so strokes keep their smoothed points and replay as drawn.
     val smoothing: Float = 0f,
+    val tiltFlow: Float = 0f,       // how much a tilted pen lowers the flow
+    val colorJitter: Float = 0f,    // random hue, saturation and brightness of each stamp
+    // The brush takes up the colors it paints over: the share of them in its paint once it has moved a bit.
+    val mix: Float = 0f,
     // The stroke starts thin and swells to its width, and gets thin again towards its end: over how long, 0..1
     // (1 = 30 brush widths). Stored in the points (Point.k).
     val taperIn: Float = 0f,
@@ -85,7 +89,10 @@ data class Brush(
         return w * pt.k
     }
 
-    fun flowAt(pt: PaintView.Point, cv: Curves) = flow * (1 - pressureFlow * (1 - pressure(pt, cv)))
+    fun flowAt(pt: PaintView.Point, cv: Curves): Float {
+        val f = flow * (1 - pressureFlow * (1 - pressure(pt, cv)))
+        return if (useTilt) f * (1 - tiltFlow * pt.tilt.coerceIn(0f, 1f).pow(cv.tilt)) else f
+    }
 
     fun toJson(): JSONObject = JSONObject()
         .put("name", name).put("tip", tip.name).put("hardness", hardness.toDouble()).put("spacing", spacing.toDouble())
@@ -95,6 +102,7 @@ data class Brush(
         .put("pressureSize", pressureSize.toDouble()).put("minSize", minSize.toDouble()).put("pressureFlow", pressureFlow.toDouble())
         .put("tiltSize", tiltSize.toDouble()).put("velocitySize", velocitySize.toDouble()).put("grain", grain.toDouble())
         .put("smudge", smudge.toDouble()).put("smoothing", smoothing.toDouble())
+        .put("tiltFlow", tiltFlow.toDouble()).put("colorJitter", colorJitter.toDouble()).put("mix", mix.toDouble())
         .put("taperIn", taperIn.toDouble()).put("taperOut", taperOut.toDouble())
         .put("usePressure", usePressure).put("useTilt", useTilt).put("useSpeed", useSpeed)
         .apply {
@@ -118,6 +126,7 @@ data class Brush(
                 minSize = f("minSize", d.minSize), pressureFlow = f("pressureFlow", d.pressureFlow),
                 tiltSize = f("tiltSize", d.tiltSize), velocitySize = f("velocitySize", d.velocitySize),
                 grain = f("grain", d.grain), smudge = f("smudge", d.smudge), smoothing = f("smoothing", d.smoothing),
+                tiltFlow = f("tiltFlow", d.tiltFlow), colorJitter = f("colorJitter", d.colorJitter), mix = f("mix", d.mix),
                 taperIn = f("taperIn", d.taperIn), taperOut = f("taperOut", d.taperOut),
                 usePressure = o.optBoolean("usePressure", true), useTilt = o.optBoolean("useTilt", true),
                 useSpeed = o.optBoolean("useSpeed", true),
@@ -224,6 +233,8 @@ object Brushes {
             // Palette knife: a wide, hard edge across the stroke.
             Brush("Spachtel", spacing = 0.015f, flow = 0.9f, roundness = 0.1f, angle = 90f, followStroke = true, pressureSize = 0.1f, grain = 0.25f),
             Brush("Stupfpinsel", tip = Tip.BRISTLE, spacing = 0.3f, flow = 0.7f, angleJitter = 1f, sizeJitter = 0.25f, scatter = 0.15f, pressureSize = 0.4f, pressureFlow = 0.4f),
+            // Takes up the wet paint under it.
+            Brush("Mischpinsel", tip = Tip.BRISTLE, spacing = 0.04f, flow = 0.6f, followStroke = true, pressureSize = 0.4f, minSize = 0.4f, pressureFlow = 0.3f, smoothing = 0.3f, mix = 0.6f),
             Brush("Öl-Lasur", tip = Tip.BRISTLE, spacing = 0.02f, flow = 0.15f, opacity = 0.55f, followStroke = true, pressureSize = 0.3f, pressureFlow = 0.5f, smoothing = 0.3f),
         ),
         "Aquarell und Airbrush" to listOf(
@@ -281,6 +292,7 @@ object Brushes {
             Brush("Sprossen", spacing = 0.4f, roundness = 0.1f, angle = 90f, followStroke = true, pressureSize = 0f, smoothing = 0.5f),
             Brush("Konfetti", spacing = 0.7f, roundness = 0.45f, angleJitter = 1f, sizeJitter = 0.4f, scatter = 1.5f, pressureSize = 0f),
             Brush("Laub", spacing = 0.35f, flow = 0.85f, roundness = 0.4f, angleJitter = 1f, sizeJitter = 0.6f, flowJitter = 0.5f, scatter = 0.8f, pressureSize = 0.3f),
+            Brush("Herbstlaub", spacing = 0.4f, flow = 0.9f, roundness = 0.4f, angleJitter = 1f, sizeJitter = 0.6f, scatter = 0.8f, pressureSize = 0.3f, colorJitter = 0.5f),
             Brush("Grashalme", spacing = 0.15f, roundness = 0.06f, angle = 75f, angleJitter = 0.08f, sizeJitter = 0.6f, scatter = 0.1f, pressureSize = 0.4f),
             Brush("Schnee", hardness = 0.4f, spacing = 0.5f, sizeJitter = 0.85f, flowJitter = 0.4f, scatter = 2f, pressureSize = 0.2f),
             Brush("Regen", spacing = 0.4f, flow = 0.6f, roundness = 0.04f, angle = 105f, sizeJitter = 0.6f, flowJitter = 0.6f, scatter = 1.5f, pressureSize = 0f),
@@ -397,6 +409,10 @@ class StrokeRenderer {
         var next: Int = from?.next ?: 0          // next point index to draw
         var walked: Float = from?.walked ?: 0f   // stamp brushes: distance since the last stamp
         private var rnd: Long = from?.rnd ?: stroke.seed.toLong()
+        // Mixing brush: the color it carries now (red, green, blue, 0..255).
+        var paint: FloatArray? = from?.paint?.copyOf()
+        // Smudge: where a symmetric copy of the stroke puts its stamps; null = the stroke itself.
+        var map: Matrix? = null
         // Smudge: the paint the brush carries, n×n not premultiplied ARGB; NO_PAINT where it picked up nothing yet.
         var carry: IntArray? = null
         // Smudge: strength by squared distance from the stamp center, (distance / radius)² in FALLOFF_STEPS steps.
@@ -456,8 +472,24 @@ class StrokeRenderer {
     private val bounds = RectF()
     private var smudgePx = IntArray(0) // the layer pixels under one smudge stamp
     private var maskPx = IntArray(0) // the stroke's selection under it
+    private val hsv = FloatArray(3)
+    private val at = FloatArray(2)
+    // Smudge: told which pixels of the layer (left, top, right, bottom) each stamp may have changed.
+    var onSmudged: ((Int, Int, Int, Int) -> Unit)? = null
 
-    fun draw(canvas: Canvas, s: PaintView.Stroke) = drawMore(canvas, Cursor(s), complete = true)
+    // A smudge stroke in progress: a cursor for each symmetric copy.
+    class Smudge(val stroke: PaintView.Stroke) {
+        internal val cursors = (stroke.sym?.matrices ?: listOf(null)).map { m -> Cursor(stroke).also { it.map = m } }
+    }
+
+    // Goes on with a smudge stroke. All copies go from point to point together: where they cross, each works on what
+    // the others left, and that must not depend on how many points came at a time.
+    fun smudgeMore(s: Smudge, complete: Boolean, limit: Int = Int.MAX_VALUE) {
+        val canvas = s.stroke.layer.canvas
+        for (k in s.cursors[0].next + 1..minOf(s.stroke.points.size, limit)) {
+            for (c in s.cursors) drawMore(canvas, c, complete, limit = k)
+        }
+    }
 
     // A finished stroke as it ends up in its layer: its fill and symmetric copies, then stroke opacity, locked
     // transparency and grain applied once to all of it. The smudge brush works on the layer pixels directly,
@@ -466,14 +498,15 @@ class StrokeRenderer {
     fun drawFinished(canvas: Canvas, s: PaintView.Stroke, ink: Ink? = null) {
         val b = s.brush
         if (b.smudge > 0f && !s.erase) {
-            draw(canvas, s)
+            smudgeMore(Smudge(s), complete = true)
             return
         }
         val faded = b.opacity < 1f && !s.erase
         val atop = s.lockAlpha && !s.erase
         val grain = b.grain > 0f && !s.erase
         val clone = s.clone.takeIf { !s.erase }
-        val wrap = faded || atop || grain || clone != null
+        // A mixing brush reads the layer as it was before the stroke, so nothing may land there before the end.
+        val wrap = faded || atop || grain || clone != null || (b.mix > 0f && !s.erase)
         if (wrap) {
             strokeBounds(s, bounds)
             layerPaint.alpha = if (faded) (b.opacity * 255).toInt() else 255
@@ -648,8 +681,22 @@ class StrokeRenderer {
         val x = pt.x + (rx - 0.5f) * 2 * b.scatter * w
         val y = pt.y + (ry - 0.5f) * 2 * b.scatter * w
         if (tip == null) {
-            smudge(c, x, y, w)
+            at[0] = x
+            at[1] = y
+            c.map?.mapPoints(at)
+            smudge(c, at[0], at[1], w)
             return
+        }
+        if (!s.erase && (b.mix > 0f || b.colorJitter > 0f)) {
+            var color = if (b.mix > 0f) mixed(c, x, y, w) else s.color
+            if (b.colorJitter > 0f) {
+                Color.colorToHSV(color, hsv)
+                hsv[0] = (hsv[0] + (c.random() - 0.5f) * 120 * b.colorJitter + 360) % 360
+                hsv[1] = (hsv[1] + (c.random() - 0.5f) * b.colorJitter).coerceIn(0f, 1f)
+                hsv[2] = (hsv[2] + (c.random() - 0.5f) * b.colorJitter).coerceIn(0f, 1f)
+                color = Color.HSVToColor(hsv)
+            }
+            stampPaint.color = color
         }
         if (cull != null && !cull.intersects(x - w, y - w, x + w, y + w)) return
         stampPaint.alpha = (b.flowAt(pt, s.curves) * (1 - b.flowJitter * rFlow) * 255).toInt().coerceIn(1, 255)
@@ -658,6 +705,41 @@ class StrokeRenderer {
         matrix.postRotate(b.angle + (if (b.followStroke) dir else 0f) + b.angleJitter * 360f * rAngle)
         matrix.postTranslate(x, y)
         canvas.drawBitmap(tip, matrix, stampPaint)
+    }
+
+    // The color a mixing brush carries after going on to (x, y): towards what lies there on the layer, and back towards
+    // its own. Symmetric copies all use the colors under the stroke itself, so they stay exact mirror images.
+    private fun mixed(c: Cursor, x: Float, y: Float, w: Float): Int {
+        val s = c.stroke
+        val b = s.brush
+        val own = s.color
+        val p = c.paint ?: floatArrayOf((own shr 16 and 255).toFloat(), (own shr 8 and 255).toFloat(), (own and 255).toFloat()).also { c.paint = it }
+        val bmp = s.layer.bitmap
+        var a = 0f
+        var red = 0f
+        var green = 0f
+        var blue = 0f
+        // The middle and four points around it stand for all pixels under the tip.
+        for (k in 0..4) {
+            val px = (x + (if (k == 1) -0.3f else if (k == 2) 0.3f else 0f) * w).toInt()
+            val py = (y + (if (k == 3) -0.3f else if (k == 4) 0.3f else 0f) * w).toInt()
+            if (px !in 0 until bmp.width || py !in 0 until bmp.height) continue
+            val v = bmp.getPixel(px, py)
+            val va = (v ushr 24) / 255f
+            a += va
+            red += (v shr 16 and 255) * va
+            green += (v shr 8 and 255) * va
+            blue += (v and 255) * va
+        }
+        // Over about half its width the brush changes its paint, however close the stamps are.
+        val rate = (2 * maxOf(1f, w * b.spacing) / w.coerceAtLeast(1f)).coerceAtMost(1f)
+        val take = b.mix * rate * a / 5
+        val back = (1 - b.mix) * rate
+        fun next(now: Float, under: Float, own: Int) = now + (if (a > 0f) (under / a - now) * take else 0f) + (own - now) * back
+        p[0] = next(p[0], red, own shr 16 and 255)
+        p[1] = next(p[1], green, own shr 8 and 255)
+        p[2] = next(p[2], blue, own and 255)
+        return Color.rgb((p[0] + 0.5f).toInt().coerceIn(0, 255), (p[1] + 0.5f).toInt().coerceIn(0, 255), (p[2] + 0.5f).toInt().coerceIn(0, 255))
     }
 
     // Smudge: blend the paint picked up at the last stamp into the layer through a soft round mask, then pick up
@@ -718,7 +800,10 @@ class StrokeRenderer {
                 changed = true
             }
         }
-        if (changed) bmp.setPixels(px, 0, rw, x0, y0, rw, rh)
+        if (changed) {
+            bmp.setPixels(px, 0, rw, x0, y0, rw, rh)
+            onSmudged?.invoke(x0, y0, x1, y1)
+        }
         // Pick up what is under the brush now.
         for (j in 0 until rh) System.arraycopy(px, j * rw, carry, (y0 + j - top) * n + (x0 - left), rw)
     }
@@ -745,8 +830,8 @@ class StrokeRenderer {
 fun brushPreview(b: Brush, cv: Curves, w: Int, h: Int, color: Int): Bitmap {
     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val layer = PaintView.Layer("", bmp)
-    if (b.smudge > 0f) {
-        // Something to smudge: colored bands.
+    if (b.smudge > 0f || b.mix > 0f) {
+        // Something to smudge or to take up: colored bands.
         val p = Paint()
         listOf(0xFFE53935, 0xFF1E88E5, 0xFFFDD835, 0xFF43A047).forEachIndexed { i, c ->
             p.color = c.toInt()

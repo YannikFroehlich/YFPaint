@@ -153,6 +153,49 @@ class ViewTest {
         ui { a.finish() }
     }
 
+    // Group, merge, hide and delete several layers at once: right list, right look, exact undo and redo.
+    @Test
+    fun severalLayers() {
+        val (a, pv) = open()
+        ui {
+            fun layer(name: String, c: Int, x: Int) = PaintView.Layer(name, Bitmap.createBitmap(40, 10, Bitmap.Config.ARGB_8888).also {
+                Canvas(it).drawRect(x.toFloat(), 0f, x + 10f, 10f, Paint().apply { color = c })
+            }, filled = true)
+            pv.load(PaintView.Project(40, 10, listOf(layer("0", Color.RED, 0), layer("1", Color.GREEN, 10), layer("2", Color.BLUE, 20), layer("3", Color.BLACK, 30)), 1, 4))
+            val (l0, l1, l2, l3) = pv.layers.toList()
+            fun state() = pv.layers.joinToString(" ") { it.name + (if (it.group != null) "g" else "") + (if (it.visible) "" else "-") } + " active " + pv.layers[pv.active].name
+            fun step(expected: String, act: () -> Unit) {
+                val before = state()
+                act()
+                assertEquals(expected, state())
+                pv.undo()
+                pv.finishReplay()
+                assertEquals(before, state())
+                pv.redo()
+                pv.finishReplay()
+                assertEquals(expected, state())
+            }
+            step("1 0g 2g 3 active 1") { pv.groupLayers(listOf(l2, l0)) }
+            step("1 0g- 2g- 3 active 1") { pv.toggleLayers(listOf(l0, l2)) }
+            step("1 0g 2g 3 active 1") { pv.toggleLayers(listOf(l0, l2)) }
+            // One of a group and one below: goes above the group, never into it.
+            step("2g 3 1 active 1") { pv.placeLayers(listOf(l1), null, null); pv.undo(); pv.deleteLayers(listOf(l0)); pv.placeLayers(listOf(l1), l3, null) }
+            pv.undo()
+            pv.undo()
+            assertEquals("1 0g 2g 3 active 1", state())
+            pv.mergeLayers(listOf(l1, l0))
+            assertEquals("2g 1 3 active 1", state())
+            val m = pv.layers[1].bitmap
+            assertEquals(listOf(Color.RED, Color.GREEN, 0, 0), listOf(5, 15, 25, 35).map { m.getPixel(it, 5) })
+            pv.undo()
+            assertEquals("1 0g 2g 3 active 1", state())
+            pv.mergeLayers(listOf(l0, l2))
+            assertEquals("1 0g 3 active 0", state())
+            assertTrue(!pv.deleteLayers(pv.layers.toList()))
+        }
+        ui { a.finish() }
+    }
+
     @Test
     fun longStrokes() {
         val (a, pv) = open()
@@ -168,6 +211,17 @@ class ViewTest {
         stroke(a, pv, "eraser") { reset(); pv.eraser = true }
         stroke(a, pv, "Tusche below a layer") { reset(); pv.addLayer(); pv.active = 0; pv.brush = brush("Tusche") }
         stroke(a, pv, "Airbrush mirrored") { reset(); pv.symType = SymType.MIRROR_VH; pv.brush = brush("Airbrush"); pv.size = 120f }
+        fun halfBlue() {
+            pv.changeSelection(Bitmap.createBitmap(pv.docW, pv.docH, Bitmap.Config.ALPHA_8).also { Canvas(it).drawRect(0f, 0f, pv.docW / 2f, pv.docH.toFloat(), Paint()) }, "")
+            pv.color = Color.BLUE
+            pv.fillSelection()
+            pv.deselect()
+        }
+        ui { reset(); halfBlue() }
+        SystemClock.sleep(500) // until its GPU copy is there
+        stroke(a, pv, "smudge") { pv.brush = brush("Verwischen"); pv.size = 80f }
+        stroke(a, pv, "liquify") { pv.tool = Tool.LIQUIFY; pv.size = 120f }
+        ui { pv.tool = Tool.BRUSH }
         stroke(a, pv, "kaleidoscope") { reset(); pv.symType = SymType.KALEIDO; pv.symN = 6 }
         ui { reset() }
     }
@@ -235,6 +289,10 @@ class ViewTest {
         look("chalk in a selection") { half(); pv.brush = brush("Kreide") }
         look("marker mirrored") { pv.symType = SymType.MIRROR_V; pv.brush = brush("Marker") }
         look("thin ends, kaleidoscope") { pv.symType = SymType.KALEIDO; pv.symN = 3; pv.size = 20f; pv.brush = brush("Manga-Feder") }
+        fun halfRed() { half(); pv.fillSelection(); pv.deselect() }
+        look("smudge mirrored") { halfRed(); pv.symType = SymType.MIRROR_H; pv.brush = brush("Farbe ziehen") }
+        look("liquify") { halfRed(); pv.tool = Tool.LIQUIFY }
+        look("color mixing") { pv.tool = Tool.BRUSH; halfRed(); pv.color = Color.YELLOW; pv.brush = brush("Mischpinsel") }
         look("eraser on a layer mask") { pv.addMask(false); pv.eraser = true }
         ui { pv.newPicture(1080, 1920, -1) }
     }
@@ -254,7 +312,7 @@ class ViewTest {
             pv.size = w / 20f
         }
         val states = ArrayList<List<Int>>()
-        fun state() = ui { pv.layers.map(::pixels) }
+        fun state() = ui { pv.finishReplay(); pv.layers.map(::pixels) }
         val start = ui { pv.historyPos }
         states += state()
         fun step(f: () -> Unit) {
@@ -275,9 +333,12 @@ class ViewTest {
                 step { short() }
                 ui { pv.eraser = false; pv.brush = Brushes.presets.first { it.smudge > 0f } }
                 step { short() }
-                ui { pv.tool = Tool.LIQUIFY }
+                ui { pv.symType = SymType.MIRROR_VH }
                 step { short() }
-                ui { pv.tool = Tool.BRUSH }
+                ui { pv.symType = null; pv.tool = Tool.LIQUIFY }
+                step { short() }
+                ui { pv.tool = Tool.BRUSH; pv.brush = Brushes.presets.first { it.name == "Mischpinsel" }.copy(colorJitter = 0.3f) }
+                step { short() }
             }
         }
         assertEquals("every step is in the history", start + states.size - 1, ui { pv.historyPos })

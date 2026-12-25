@@ -95,14 +95,18 @@ import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import kotlin.concurrent.thread
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import org.json.JSONArray
 import org.json.JSONObject
 
 private const val JPEG_QUALITY = 92
+private const val QUICK_SLOTS = 6
+private const val QUICK_SIDE_DP = 200
 private const val REQ_SAVE = 1
 private const val REQ_OPEN = 2
 private const val REQ_IMPORT = 3
@@ -233,7 +237,9 @@ private val BRUSH_PARAMS = listOf(
         Param("Deckkraft", 0.05f, 1f, { it.opacity }, "Des ganzen Strichs") { b, v -> b.copy(opacity = v) },
         Param("Fluss", 0.01f, 1f, { it.flow }, "Je Abdruck, baut sich auf", applies = TIPPED) { b, v -> b.copy(flow = v) },
         Param("Fluss-Zufall", 0f, 1f, { it.flowJitter }, applies = TIPPED) { b, v -> b.copy(flowJitter = v) },
+        Param("Farb-Zufall", 0f, 1f, { it.colorJitter }, "Jeder Abdruck in etwas anderer Farbe", applies = TIPPED) { b, v -> b.copy(colorJitter = v) },
     ), "Wirkung" to listOf(
+        Param("Farbe mischen", 0f, 1f, { it.mix }, "Nimmt die Farbe auf, über die der Pinsel malt", applies = TIPPED) { b, v -> b.copy(mix = v) },
         Param("Körnung", 0f, 1f, { it.grain }, "Papierstruktur") { b, v -> b.copy(grain = v) },
         Param("Verwischen", 0f, 1f, { it.smudge }, "0 = malt Farbe") { b, v -> b.copy(smudge = v) },
     )),
@@ -244,6 +250,7 @@ private val BRUSH_PARAMS = listOf(
         Param("Druck → Fluss", 0f, 1f, { it.pressureFlow }, applies = { it.usePressure && TIPPED(it) }) { b, v -> b.copy(pressureFlow = v) },
     ), "Neigung" to listOf(
         Param("Neigung → Größe", 0f, 3f, { it.tiltSize }, applies = { it.useTilt }) { b, v -> b.copy(tiltSize = v) },
+        Param("Neigung → Fluss", 0f, 1f, { it.tiltFlow }, "Flach gehalten schwächer", applies = { it.useTilt && TIPPED(it) }) { b, v -> b.copy(tiltFlow = v) },
     ), "Tempo" to listOf(
         Param("Tempo → Größe", -1f, 1f, { it.velocitySize }, "Links dünner, rechts breiter", applies = { it.useSpeed }) { b, v -> b.copy(velocitySize = v) },
     )),
@@ -1227,6 +1234,7 @@ class MainActivity : Activity() {
             prefs.getFloat("curvePressure", 1f), prefs.getFloat("curveTilt", 1f), prefs.getFloat("curveVelocity", 1f),
         )
         paintView.fillTolerance = prefs.getFloat("fillTolerance", paintView.fillTolerance)
+        paintView.fillGap = prefs.getInt("fillGap", 0).coerceIn(0, MAX_FILL_GAP)
         paintView.fillAll = prefs.getBoolean("fillAll", paintView.fillAll)
         paintView.cloneAll = prefs.getBoolean("cloneAll", paintView.cloneAll)
         paintView.cloneAligned = prefs.getBoolean("cloneAligned", paintView.cloneAligned)
@@ -1236,6 +1244,8 @@ class MainActivity : Activity() {
         paintView.fingerPick = prefs.getBoolean("fingerPick", paintView.fingerPick)
         paintView.fingerRotate = prefs.getBoolean("fingerRotate", paintView.fingerRotate)
         paintView.tapGestures = prefs.getBoolean("tapGestures", paintView.tapGestures)
+        paintView.doubleTapMenu = prefs.getBoolean("doubleTapMenu", paintView.doubleTapMenu)
+        paintView.onQuickMenu = { x, y -> quickMenu(x, y) }
         paintView.penButton = PenButton.entries.find { it.name == prefs.getString("penButton", null) } ?: paintView.penButton
         val loadedPalettes = runCatching {
             val raw = prefs.getString("palettes", null) ?: error("none")
@@ -1370,12 +1380,6 @@ class MainActivity : Activity() {
 
     private fun shortcut(e: KeyEvent, plain: Boolean): Boolean {
         val pv = paintView
-        fun draw(t: Tool, eraser: Boolean = false, picking: Boolean = false) {
-            pv.cancelSelect()
-            pv.tool = t
-            pv.eraser = eraser
-            pv.picking = picking
-        }
         // By character: on many keyboards the brackets need AltGr.
         when (e.unicodeChar.toChar()) {
             '[' -> { pv.size = minOf(pv.size / 1.1f, pv.size - 1).coerceAtLeast(1f); return true }
@@ -1391,10 +1395,10 @@ class MainActivity : Activity() {
         }
         if (!plain || e.repeatCount > 0) return false
         when (e.keyCode) {
-            KeyEvent.KEYCODE_B -> draw(Tool.BRUSH)
-            KeyEvent.KEYCODE_E -> draw(pv.tool, eraser = true)
-            KeyEvent.KEYCODE_G -> draw(Tool.FILL)
-            KeyEvent.KEYCODE_I -> draw(pv.tool, eraser = pv.eraser, picking = true)
+            KeyEvent.KEYCODE_B -> useTool(Tool.BRUSH)
+            KeyEvent.KEYCODE_E -> useTool(pv.tool, eraser = true)
+            KeyEvent.KEYCODE_G -> useTool(Tool.FILL)
+            KeyEvent.KEYCODE_I -> useTool(pv.tool, eraser = pv.eraser, picking = true)
             KeyEvent.KEYCODE_L -> pv.startSelect(SelTool.LASSO)
             KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_NUMPAD_0 -> pv.fit(animate = true)
             KeyEvent.KEYCODE_F -> setFullscreen(!fullscreen)
@@ -2639,13 +2643,63 @@ class MainActivity : Activity() {
     private fun layerRowKey(l: PaintView.Layer, i: Int) = listOf<Any?>(
         i, i == paintView.active, l.name, l.opacity, l.blend, l.visible, l.lockAlpha, l.reference, l.clip,
         l.group != null, l.mask != null, paintView.editMask && i == paintView.active,
-        l.adjust?.kind, l.effects?.active == true, paintView.paper, paintView.docW, paintView.docH,
+        l.adjust?.kind, l.effects?.active == true, paintView.paper, paintView.docW, paintView.docH, picked?.contains(l),
     )
 
     private fun groupRowKey(g: PaintView.Group) = listOf<Any?>(
         g.name, paintView.layers.count { it.group === g }, g.opacity, g.blend, g.passThrough, g.visible, g.collapsed,
         g.collapsed && paintView.layers.getOrNull(paintView.active)?.group === g,
+        picked?.let { p -> paintView.layers.all { it.group !== g || it in p } },
     )
+
+    // Layers ticked in the panel to do something with all of them; null = the panel picks the active layer as usual.
+    private var picked: LinkedHashSet<PaintView.Layer>? = null
+
+    private fun pickLayers(on: Boolean) {
+        picked = if (on) linkedSetOf(paintView.layers[paintView.active]) else null
+        paintView.onChange()
+    }
+
+    // Adds these layers, or takes them out if they are all ticked already.
+    private fun togglePicked(ls: List<PaintView.Layer>) {
+        val p = picked ?: return
+        if (p.containsAll(ls)) p.removeAll(ls.toSet()) else p.addAll(ls)
+        paintView.onChange()
+    }
+
+    private fun fillLayerHeader(row: LinearLayout) {
+        val p = picked
+        val key = p?.size ?: -1
+        if (row.tag == key) return
+        row.tag = key
+        row.removeAllViews()
+        row.addView(uiText(if (p == null) "Ebenen" else "${p.size} ausgewählt", 14f, TEXT, medium = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        if (p == null) {
+            row.addView(iconButton(R.drawable.ic_select_all, "Mehrere Ebenen auswählen", 36) { pickLayers(true) })
+            row.addView(iconButton(R.drawable.ic_plus, "Neue Ebene", 36) { paintView.addLayer(); paintView.onChange() })
+        } else {
+            row.addView(iconButton(R.drawable.ic_more, "Mit den ausgewählten Ebenen", 36) { pickedMenu(it) })
+            row.addView(iconButton(R.drawable.ic_x, "Auswahl beenden", 36) { pickLayers(false) })
+        }
+    }
+
+    private fun pickedMenu(anchor: View) {
+        val pv = paintView
+        val ls = pv.layers.filter { it in picked.orEmpty() }
+        if (ls.isEmpty()) return note("Erst Ebenen antippen")
+        // These end the picking: the layers are gone or somewhere else then.
+        fun last(label: String, icon: Int, danger: Boolean = false, action: () -> Unit) = Tile(label, icon, danger = danger) {
+            picked = null
+            action()
+        }
+        gridMenu(anchor, listOf((if (ls.size == 1) "1 Ebene" else "${ls.size} Ebenen") to listOfNotNull(
+            last("Gruppieren", R.drawable.ic_folder) { pv.groupLayers(ls) },
+            last("Zu einer Ebene vereinen", R.drawable.ic_merge) { changeCanvas { pv.mergeLayers(ls) } }.takeIf { ls.size > 1 },
+            last("Transformieren", R.drawable.ic_move) { pv.startTransform(TransformKind.FREE, only = ls) },
+            Tile("Ein- oder ausblenden", R.drawable.ic_eye) { pv.toggleLayers(ls) },
+            last("Löschen", R.drawable.ic_trash, danger = true) { if (!pv.deleteLayers(ls)) note("Eine Ebene muss bleiben") },
+        )))
+    }
 
     private fun refreshLayers() {
         if (!::layerPanel.isInitialized || !layersOpen || paintView.docW == 0 || draggingRow) return
@@ -2663,11 +2717,11 @@ class MainActivity : Activity() {
             layerList.addView(LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding((10 * dp).toInt(), 0, 0, (4 * dp).toInt())
-                addView(uiText("Ebenen", 14f, TEXT, medium = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                addView(iconButton(R.drawable.ic_plus, "Neue Ebene", 36) { paintView.addLayer(); paintView.onChange() })
             })
         }
         val layers = paintView.layers
+        picked?.retainAll(layers.toSet()) // undone or deleted meanwhile
+        fillLayerHeader(layerList.getChildAt(0) as LinearLayout)
         val keys = ArrayList<Any>()
         for (i in layers.indices.reversed()) {
             val g = layers[i].group
@@ -2927,8 +2981,13 @@ class MainActivity : Activity() {
     private fun fillGroupRow(row: LinearLayout, g: PaintView.Group) {
         val pv = paintView
         val n = pv.layers.count { it.group === g }
-        rowBase(row, g.collapsed && pv.layers.getOrNull(pv.active)?.group === g, indent = false)
-        row.setOnClickListener { g.collapsed = !g.collapsed; pv.onEdit() }
+        val members = pv.layers.filter { it.group === g }
+        rowBase(row, picked?.containsAll(members) ?: (g.collapsed && pv.layers.getOrNull(pv.active)?.group === g), indent = false)
+        row.setOnClickListener {
+            if (picked != null) return@setOnClickListener togglePicked(members)
+            g.collapsed = !g.collapsed
+            pv.onEdit()
+        }
         dragRow(row, g) { groupMenu(row, g) }
         // Chevron and folder together are as wide as a layer's thumbnail.
         row.addView(ImageView(this).apply {
@@ -2955,8 +3014,9 @@ class MainActivity : Activity() {
         val l = paintView.layers[i]
         val tw = (48 * dp).toInt()
         val th = (tw * paintView.docH / paintView.docW).coerceIn(1, 2 * tw)
-        rowBase(row, i == paintView.active, l.group != null)
+        rowBase(row, picked?.contains(l) ?: (i == paintView.active), l.group != null)
         row.setOnClickListener {
+            if (picked != null) return@setOnClickListener togglePicked(listOf(l))
             paintView.active = i
             paintView.flashLayer(l)
             paintView.onChange()
@@ -4057,6 +4117,110 @@ class MainActivity : Activity() {
         showCard(dialog, card, if (wide) 860 else 560)
     }
 
+    // What a place in the quick menu can do.
+    private enum class Quick(val label: String, val icon: Int, val run: MainActivity.() -> Unit) {
+        FLIP("Ansicht spiegeln", R.drawable.ic_flip, { paintView.flipView() }),
+        NEW_LAYER("Neue Ebene", R.drawable.ic_plus, { paintView.addLayer() }),
+        INVERT("Auswahl umkehren", R.drawable.ic_swap, { paintView.invertSelection() }),
+        PICK("Pipette", R.drawable.ic_pipette, { useTool(paintView.tool, picking = true) }),
+        ERASER("Radierer", R.drawable.ic_eraser, { useTool(paintView.tool, eraser = !paintView.eraser) }),
+        FIT("Einpassen", R.drawable.ic_fit, { paintView.fit(animate = true) }),
+        UNDO("Rückgängig", R.drawable.ic_undo, { paintView.undo() }),
+        REDO("Wiederholen", R.drawable.ic_redo, { paintView.redo() }),
+        BRUSH("Pinsel", R.drawable.ic_brush, { useTool(Tool.BRUSH) }),
+        FILL("Füllen", R.drawable.ic_fill, { useTool(Tool.FILL) }),
+        LASSO("Lasso-Auswahl", R.drawable.ic_lasso, { paintView.startSelect(SelTool.LASSO) }),
+        DESELECT("Auswahl aufheben", R.drawable.ic_x, { paintView.deselect() }),
+        TRANSFORM("Transformieren", R.drawable.ic_move, { paintView.startTransform(TransformKind.FREE) }),
+        DUPLICATE("Ebene duplizieren", R.drawable.ic_copy, { paintView.duplicateLayer() }),
+        MERGE("Nach unten vereinen", R.drawable.ic_merge, { paintView.mergeDown() }),
+        GRAY("Tonwert-Check", R.drawable.ic_eye, { paintView.grayscalePreview = !paintView.grayscalePreview }),
+        FULLSCREEN("Vollbild", R.drawable.ic_fullscreen, { setFullscreen(!fullscreen) }),
+    }
+
+    // The places from the top, clockwise.
+    private fun quickSlots(): MutableList<Quick> {
+        val saved = prefs.getString("quickMenu", null)?.split(',').orEmpty()
+        return MutableList(QUICK_SLOTS) { i -> Quick.entries.find { it.name == saved.getOrNull(i) } ?: Quick.entries[i] }
+    }
+
+    // Around a point of the picture view: a tap on a place does it, one beside them closes the menu.
+    private fun quickMenu(x: Float, y: Float) {
+        lateinit var pop: PopupWindow
+        val side = (QUICK_SIDE_DP * dp).toInt()
+        val button = 52
+        val ring = FrameLayout(this).apply {
+            quickSlots().forEachIndexed { i, q ->
+                val a = 2 * Math.PI * i / QUICK_SLOTS
+                val r = (side - button * dp) / 2
+                addView(iconButton(q.icon, q.label, button) {
+                    pop.dismiss()
+                    q.run(this@MainActivity)
+                    paintView.onChange()
+                }.apply {
+                    background = rounded(SURFACE, button / 2f, BORDER)
+                    elevation = 6 * dp
+                }, FrameLayout.LayoutParams((button * dp).toInt(), (button * dp).toInt()).apply {
+                    leftMargin = (r + r * sin(a)).roundToInt()
+                    topMargin = (r - r * cos(a)).roundToInt()
+                })
+            }
+            setOnClickListener { pop.dismiss() }
+        }
+        val at = IntArray(2).also { paintView.getLocationInWindow(it) }
+        pop = PopupWindow(ring, side, side, true).apply {
+            animationStyle = 0
+            enterTransition = Pop()
+            exitTransition = Pop()
+            showAtLocation(
+                paintView, Gravity.NO_GRAVITY,
+                (at[0] + x.toInt() - side / 2).coerceIn(0, maxOf(0, paintView.rootView.width - side)),
+                (at[1] + y.toInt() - side / 2).coerceIn(0, maxOf(0, paintView.rootView.height - side)),
+            )
+        }
+    }
+
+    // Which action sits on which place: a tap on one picks another.
+    private fun quickMenuDialog() {
+        val slots = quickSlots()
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun fill() {
+            box.removeAllViews()
+            slots.forEachIndexed { i, q ->
+                box.addView(uiText("${i + 1}. ${q.label}", 15f, TEXT).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    setCompoundDrawablesRelativeWithIntrinsicBounds(menuIcon(q.icon), null, null, null)
+                    compoundDrawablePadding = (12 * dp).toInt()
+                    foreground = highlight(8f)
+                    setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+                    setOnClickListener { row ->
+                        gridMenu(row, listOf("Platz ${i + 1}" to Quick.entries.map { o ->
+                            Tile(o.label, o.icon, selected = o == q) {
+                                slots[i] = o
+                                prefs.edit().putString("quickMenu", slots.joinToString(",") { it.name }).apply()
+                                fill()
+                            }
+                        }))
+                    }
+                }, LinearLayout.LayoutParams(MATCH_PARENT, (48 * dp).toInt()))
+            }
+        }
+        fill()
+        cardDialog(
+            title = "Schnellmenü belegen",
+            subtitle = "Platz 1 liegt oben, die anderen folgen im Uhrzeigersinn.",
+            body = box, widthDp = 420, okLabel = "Fertig", cancelLabel = null,
+        )
+    }
+
+    // Goes on with this tool; ends selecting.
+    private fun useTool(t: Tool, eraser: Boolean = false, picking: Boolean = false) {
+        paintView.cancelSelect()
+        paintView.tool = t
+        paintView.eraser = eraser
+        paintView.picking = picking
+    }
+
     // App settings: what fingers and the pen's side button do, pen calibration, light or dark. Every change applies
     // and is saved at once. over: a dialog under this one (the gallery), closed too when the design changes.
     private fun settings(over: Dialog? = null) {
@@ -4097,6 +4261,19 @@ class MainActivity : Activity() {
                 pv.tapGestures = it
                 prefs.edit().putBoolean("tapGestures", it).apply()
             }, gap(12))
+            addView(switchRow("Doppelt tippen: Schnellmenü", pv.doubleTapMenu, "Wenn ein Finger nicht malt") {
+                pv.doubleTapMenu = it
+                prefs.edit().putBoolean("doubleTapMenu", it).apply()
+            }, gap(12))
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(uiText("Schnellmenü", 14f, TEXT))
+                    addView(uiText("$QUICK_SLOTS Plätze rund um Stift oder Finger, frei belegbar", 12f, MUTED))
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(pill("Belegen", R.drawable.ic_grid, primary = false) { quickMenuDialog() })
+            }, gap(14))
 
             addView(section("Stift"), gap(24))
             addView(uiText("Seitentaste beim Malen", 14f, TEXT), gap(10))
@@ -4968,12 +5145,12 @@ class MainActivity : Activity() {
     // Settings for fill, clone stamp, shapes and liquify (smoothing is per brush, in the brush editor).
     private fun toolOptions() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        fun slider(label: String, value: Float, set: (Float) -> Unit) {
+        fun slider(label: String, value: Float, text: (Float) -> String = { "${(it * 100).roundToInt()}${Typography.nbsp}%" }, set: (Float) -> Unit) {
             val valText = uiText("", 13f, TEXT, medium = true).apply {
                 gravity = Gravity.END
                 fontFeatureSettings = "tnum"
             }
-            fun show(v: Float) { valText.text = "${(v * 100).roundToInt()}${Typography.nbsp}%" }
+            fun show(v: Float) { valText.text = text(v) }
             show(value)
             box.addView(LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -4987,6 +5164,10 @@ class MainActivity : Activity() {
         }
         fun gap(v: View) = v.apply { setPadding(0, (6 * dp).toInt(), 0, (6 * dp).toInt()) }
         slider("Füllen & Zauberstab · Toleranz", paintView.fillTolerance) { paintView.fillTolerance = it }
+        slider("Füllen & Zauberstab · Lücken schließen", paintView.fillGap / MAX_FILL_GAP.toFloat(), {
+            val px = (it * MAX_FILL_GAP).roundToInt()
+            if (px == 0) "Aus" else "$px${Typography.nbsp}px"
+        }) { paintView.fillGap = (it * MAX_FILL_GAP).roundToInt() }
         box.addView(gap(switchRow("Bild als Ganzes füllen", paintView.fillAll, "Liest alle sichtbaren Ebenen (Füllen, Zauberstab, Farbbereich), außer eine Ebene ist als Referenz markiert") { paintView.fillAll = it }))
         box.addView(gap(switchRow("Klonstempel · Alle Ebenen", paintView.cloneAll, "Liest alle sichtbaren Ebenen statt nur die aktive") { paintView.cloneAll = it }))
         box.addView(gap(switchRow("Klonstempel · Abstand behalten", paintView.cloneAligned, "Aus: jeder Strich beginnt wieder an der Quelle") { paintView.cloneAligned = it }))
@@ -5724,6 +5905,7 @@ class MainActivity : Activity() {
             .putFloat("curveTilt", paintView.curves.tilt)
             .putFloat("curveVelocity", paintView.curves.velocity)
             .putFloat("fillTolerance", paintView.fillTolerance)
+            .putInt("fillGap", paintView.fillGap)
             .putBoolean("fillAll", paintView.fillAll)
             .putBoolean("cloneAll", paintView.cloneAll)
             .putBoolean("cloneAligned", paintView.cloneAligned)

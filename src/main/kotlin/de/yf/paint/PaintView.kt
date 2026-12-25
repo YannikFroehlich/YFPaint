@@ -169,7 +169,9 @@ private const val MIN_CHECKPOINT_BYTES = 128L shl 20
 private const val MAX_CHECKPOINT_BYTES = 512L shl 20
 // Holding the pen still this long at the end of a stroke turns it into a line, ellipse, rectangle or triangle.
 private const val SHAPE_HOLD_MS = 450L
-// A flood fill still running after this long says so in a note.
+// Undo and redo that would take at least this long run on a thread.
+private const val SLOW_REPLAY_MS = 100L
+// A flood fill (or undo) still running after this long says so in a note.
 private const val FILL_NOTE_MS = 300L
 // Dragging a fill sideways this far changes its tolerance by 100 %.
 private const val FILL_DRAG_DP = 400
@@ -197,7 +199,7 @@ private const val SIDE_BUTTON_MASK =
 enum class FingerDrag(val label: String) { AUTO("Automatisch"), DRAW("Zeichnen"), PAN("Verschieben"), NONE("Nichts") }
 
 // What the pen's side button does while drawing.
-enum class PenButton(val label: String) { ERASE("Radieren"), PICK("Farbe aufnehmen"), NONE("Nichts") }
+enum class PenButton(val label: String) { ERASE("Radieren"), PICK("Pipette"), MENU("Schnellmenü"), NONE("Nichts") }
 
 class PaintView(context: Context) : View(context) {
     // DRAW: paint with the current tool. SELECT: draw a selection. TRANSFORM: move/distort/warp floating pixels.
@@ -402,6 +404,8 @@ class PaintView(context: Context) : View(context) {
     // pen while it is down. null = no polygon started.
     private var polyPts: ArrayList<Point>? = null
     var fillTolerance = 0.1f
+    // Fill and wand: holes in the lines up to this many px don't let the fill out; 0 = off.
+    var fillGap = 0
     // Fill, wand, color range: true = the picture as seen (all visible layers), false = the active layer only.
     var fillAll = false
     var shapeFill = false
@@ -411,6 +415,13 @@ class PaintView(context: Context) : View(context) {
     var fingerRotate = true // two fingers also rotate the view (always rotate floating pixels)
     var tapGestures = true  // two-finger tap = undo, three = redo
     var penButton = PenButton.ERASE
+    var doubleTapMenu = true // two quick taps with one finger open the quick menu, when the finger doesn't draw
+    // Asks for the quick menu at a point of this view.
+    var onQuickMenu: (Float, Float) -> Unit = { _, _ -> }
+    // End and place of the last single tap with one finger; 0 = none.
+    private var lastTapEnd = 0L
+    private var lastTapX = 0f
+    private var lastTapY = 0f
     private var sideButtonHeld = false
     // True while the eraser is selected OR temporarily held via the stylus side button.
     val erasingActive get() = eraser || (sideButtonHeld && penButton == PenButton.ERASE)
@@ -700,7 +711,10 @@ class PaintView(context: Context) : View(context) {
     private var lastSY = 0f
     private var lastT = 0L
     // Smudge strokes are drawn straight into their layer as they go, since they read its pixels. null = normal stroke.
-    private var direct: StrokeRenderer.Cursor? = null
+    private var direct: StrokeRenderer.Smudge? = null
+    // How the layer that a smudge or liquify stroke changes gets onto the screen; null = drawn as it is, all of it again
+    // in every frame (its GPU copy wasn't there when the stroke started).
+    private var liveTiles: LiveTiles? = null
     // The settled start of `current` while this view shows it (not the wet layer, not smudge).
     private var ink: Ink? = null
     private var lastX = 0f
@@ -744,7 +758,13 @@ class PaintView(context: Context) : View(context) {
     }
 
     private val path = Path()
-    private val strokeRenderer = StrokeRenderer()
+    private val strokeRenderer = StrokeRenderer().apply { onSmudged = { l, t, r, b -> markLive(l, t, r, b) } }
+    private fun markLive(l: Int, t: Int, r: Int, b: Int) = liveTiles?.mark(l, t, r, b) ?: Unit
+
+    // Before a smudge or liquify stroke changes the first pixel of b.
+    private fun startLive(b: Bitmap) {
+        liveTiles = gpu[b]?.takeIf { it.first == b.generationId && isHardwareAccelerated }?.let { LiveTiles(b, it.second) }
+    }
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val layerPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val maskPaint = Paint().apply { blendMode = BlendMode.DST_IN }
@@ -1224,6 +1244,7 @@ class PaintView(context: Context) : View(context) {
                 }
                 // Palm rejection: fingers that don't draw only navigate. AUTO: one finger draws until a pen was used.
                 if (pointerId != -1 || (!samsungPenBtn && tool == MotionEvent.TOOL_TYPE_FINGER && (!fingerDraws || navIds != null))) return true
+                finishReplay()
                 requestUnbufferedDispatch(e)
                 pointerId = e.getPointerId(i)
                 activePen = samsungPenBtn || tool != MotionEvent.TOOL_TYPE_FINGER
@@ -1262,6 +1283,11 @@ class PaintView(context: Context) : View(context) {
                             pointerId = -1
                             return true
                         }
+                        if (sideButton && penButton == PenButton.MENU) {
+                            pointerId = -1
+                            onQuickMenu(e.getX(i), e.getY(i))
+                            return true
+                        }
                         val erase = erasingActive || tool == MotionEvent.TOOL_TYPE_ERASER
                         val l = paintTarget()
                         startX = pt[0]
@@ -1278,7 +1304,8 @@ class PaintView(context: Context) : View(context) {
                                 val op = Liquify(l, liquifyMode, size, liquifyStrength, selMask)
                                 liquify = op
                                 l.base // before the walker changes the bitmap
-                                liquifyWalker = LiquifyWalker(l.bitmap, op.mode, op.radius, op.strength, op.mask)
+                                startLive(l.bitmap)
+                                liquifyWalker = LiquifyWalker(l.bitmap, op.mode, op.radius, op.strength, op.mask, ::markLive)
                                 liquifyAdd(pt[0], pt[1])
                             }
                             t == Tool.FILL -> {
@@ -1356,6 +1383,7 @@ class PaintView(context: Context) : View(context) {
                             }
                             toDoc(e.getX(i), e.getY(i))
                             liquifyAdd(pt[0], pt[1])
+                            liveTiles?.update()
                         }
                         tool == Tool.LASSO -> {
                             for (h in 0 until e.historySize) lassoAdd(e.getHistoricalX(i, h), e.getHistoricalY(i, h))
@@ -1522,7 +1550,19 @@ class PaintView(context: Context) : View(context) {
             tapDown[e.getPointerId(i)] = PointF(e.getX(i), e.getY(i))
             tapFingers = maxOf(tapFingers, e.pointerCount)
         }
-        if (tapGestures && e.actionMasked == MotionEvent.ACTION_UP && !tapMoved && e.eventTime - tapStart < TAP_MS) {
+        if (e.actionMasked != MotionEvent.ACTION_UP) return
+        val tap = !tapMoved && e.eventTime - tapStart < TAP_MS
+        // Twice with one finger, where a finger doesn't paint: the quick menu.
+        val once = tap && tapFingers == 1 && doubleTapMenu && !fingerDraws && mode == Mode.DRAW && !picking
+        if (once && tapStart - lastTapEnd < ViewConfiguration.getDoubleTapTimeout() && hypot(e.x - lastTapX, e.y - lastTapY) < GRAB_PX * 2) {
+            lastTapEnd = 0L
+            onQuickMenu(e.x, e.y)
+            return
+        }
+        lastTapEnd = if (once) e.eventTime else 0L
+        lastTapX = e.x
+        lastTapY = e.y
+        if (tapGestures && tap) {
             when (tapFingers) {
                 2 -> undo()
                 3 -> redo()
@@ -1892,6 +1932,7 @@ class PaintView(context: Context) : View(context) {
 
     // Small copy for filter previews: the whole picture, or just the layer the filter would change.
     fun previewSource(whole: Boolean, maxW: Int): Bitmap {
+        finishReplay()
         val src = if (whole) export() else target().bitmap
         val s = minOf(1f, maxW.toFloat() / docW)
         return Bitmap.createScaledBitmap(src, maxOf(1, (docW * s).toInt()), maxOf(1, (docH * s).toInt()), true)
@@ -2141,12 +2182,13 @@ class PaintView(context: Context) : View(context) {
 
     // Lifts the selected pixels of the active layer (or all of it) so they can be moved, distorted or warped; with
     // transformScope those of its group or of all layers, which then move as one.
-    // whole: only the active layer, all of it even if there is a selection.
-    fun startTransform(kind: TransformKind, whole: Boolean = false) {
+    // whole: only the active layer, all of it even if there is a selection. only: these layers, whatever the scope.
+    fun startTransform(kind: TransformKind, whole: Boolean = false, only: List<Layer>? = null) {
         commitSelection()
         cancelSelect()
         val a = layers[active]
         val ls = when {
+            only != null -> only
             whole -> listOf(a)
             transformScope == TransformScope.GROUP && a.group != null -> layers.filter { it.group === a.group }
             transformScope == TransformScope.ALL -> layers.toList()
@@ -2167,6 +2209,7 @@ class PaintView(context: Context) : View(context) {
     // Puts floating pixels down where they are; the selection moves along. Several layers: one Transform each,
     // undone together.
     fun commitSelection() {
+        finishReplay()
         commitShape()
         val f = floating ?: return
         floating = null
@@ -2232,6 +2275,7 @@ class PaintView(context: Context) : View(context) {
 
     // The picture's color (paper and all visible layers, opaque) at a document point, clamped to the picture.
     private fun docColor(x: Float, y: Float): Int {
+        finishReplay()
         val b = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
         Canvas(b).apply {
             translate(-x.coerceIn(0f, docW - 1f), -y.coerceIn(0f, docH - 1f))
@@ -2450,6 +2494,65 @@ class PaintView(context: Context) : View(context) {
         restructure(list, r.first)
     }
 
+    // --- Several layers at once (picked in the panel) ---
+
+    // The list without `gone`, and where in it something can go in place of the topmost of them: never into the middle
+    // of a group.
+    private fun without(gone: List<Layer>): Pair<List<Layer>, Int> {
+        val top = layers.indexOfLast { it in gone }
+        val rest = layers.filter { it !in gone }
+        var at = layers.subList(0, top).count { it !in gone }
+        while (at in 1 until rest.size && rest[at].group != null && rest[at - 1].group === rest[at].group) at++
+        return rest to at
+    }
+
+    // Into one new group, at the place of the topmost.
+    fun groupLayers(ls: List<Layer>) {
+        val picked = layers.filter { it in ls }
+        if (picked.isEmpty()) return
+        val (rest, at) = without(picked)
+        val g = Group("Gruppe ${layers.mapNotNull { it.group }.distinct().size + 1}")
+        val list = rest.take(at) + picked + rest.drop(at)
+        restructure(list, list.indexOf(layers[active]), list.map { if (it in picked) g else it.group })
+    }
+
+    // As they look together, without the layers between them, into one layer at the place of the topmost. It stays in
+    // their group if they are all in the same one.
+    fun mergeLayers(ls: List<Layer>) {
+        commitSelection()
+        val picked = layers.filter { it in ls }
+        if (picked.size < 2) return
+        val g = picked[0].group.takeIf { g -> picked.all { it.group === g } }
+        val b = Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888)
+        drawLayers(Canvas(b), picked, live = false, g, withPaper = false)
+        val (rest, at) = if (g == null) without(picked) else {
+            layers.filter { it !in picked } to layers.subList(0, layers.indexOf(picked.last())).count { it !in picked }
+        }
+        val l = Layer(picked[0].name, b, filled = true).also { it.group = g }
+        val list = rest.take(at) + l + rest.drop(at)
+        restructure(list, at)
+    }
+
+    // A picture keeps at least one layer.
+    fun deleteLayers(ls: List<Layer>): Boolean {
+        val rest = layers.filter { it !in ls }
+        if (rest.isEmpty()) return false
+        val below = layers.subList(0, active + 1).count { it !in ls }
+        restructure(rest, (below - 1).coerceIn(0, rest.lastIndex))
+        return true
+    }
+
+    // Hides them all, or shows them all if none is visible.
+    fun toggleLayers(ls: List<Layer>) {
+        val picked = layers.filter { it in ls }
+        if (picked.isEmpty()) return
+        val old = picked.map { it.visible }
+        val show = old.none { it }
+        setting(picked[0], (if (show) "Einblenden" else "Ausblenden") + " · ${picked.size} Ebenen", old, picked.map { show }) { v ->
+            picked.forEachIndexed { i, l -> l.visible = v[i] }
+        }
+    }
+
     fun toggleVisible() {
         commitSelection()
         layers[active].visible = !layers[active].visible
@@ -2471,8 +2574,65 @@ class PaintView(context: Context) : View(context) {
         onEdit()
     }
 
+    // Undo, redo and jumps change the layer list and settings at once. The pixels follow on a thread when that takes long
+    // (filters, liquify); until then the screen shows the layers as they were, and whatever reads or changes pixels
+    // waits for it first (finishReplay, from commitSelection and where a touch starts to paint).
+    private class Replay(val layers: Set<Layer>, val thread: Thread, val done: () -> Unit)
+    private var replay: Replay? = null
+    private val replayNote = Runnable { onNote("Wird berechnet…") }
+
+    private fun replay(layers: Set<Layer>, slow: Boolean, work: () -> Unit, done: () -> Unit) {
+        if (!slow) {
+            work()
+            done()
+            return
+        }
+        lateinit var r: Replay
+        r = Replay(layers, Thread {
+            work()
+            post { if (replay === r) finishReplay() }
+        }, done)
+        replay = r
+        postDelayed(replayNote, FILL_NOTE_MS)
+        r.thread.start()
+    }
+
+    fun finishReplay() {
+        val r = replay ?: return
+        r.thread.join()
+        replay = null
+        removeCallbacks(replayNote)
+        r.done()
+        invalidate()
+    }
+
+    // About how long drawing these ops again takes, in ms. Filters are timed with their result at hand, so they don't count.
+    private fun replayMs(ops: List<Op>) = ops.sumOf { if (it is Filter || it is Liquify) SLOW_REPLAY_MS else it.renderMs.coerceAtLeast(0) }
+
+    private fun rebuildAll(layers: Set<Layer>, done: () -> Unit) = replay(
+        layers,
+        slow = layers.sumOf { l -> layerOps(l).let { ops -> replayMs(ops.drop(checkpoints.lastOrNull { it.layer === l && it.n <= ops.size }?.n ?: 0)) } } >= SLOW_REPLAY_MS,
+        work = { layers.forEach(::rebuild) },
+        done = done,
+    )
+
+    // Draws these ops, which are in the history already, each with its layer's ops up to it.
+    private fun redraw(ops: List<Pair<Op, List<Op>>>, done: () -> Unit) = replay(
+        ops.map { it.first.layer }.toSet(),
+        slow = replayMs(ops.map { it.first }) >= SLOW_REPLAY_MS,
+        work = {
+            for ((op, before) in ops) {
+                saveUndoPatch(op)
+                render(op.layer.canvas, op)
+                checkpoint(op.layer, before)
+            }
+        },
+        done = done,
+    )
+
     // Undo while pixels float puts them back where they were.
     fun undo() {
+        finishReplay()
         val f = floating
         if (f != null) {
             floating = null
@@ -2492,33 +2652,36 @@ class PaintView(context: Context) : View(context) {
         }
         if (history.isEmpty()) return
         val batch = history.last().batch
+        val touched = LinkedHashSet<Layer>()
         var op: Op
         do {
             op = history.removeAt(history.lastIndex)
             redoStack.add(op)
-            if (undoState(op) && !restoreUndoPatch(op)) rebuild(op.layer)
+            if (undoState(op) && !restoreUndoPatch(op)) touched += op.layer
         } while (batch != null && history.lastOrNull()?.batch === batch)
-        if (op !is Select) onEdit()
-        onNote("Rückgängig: " + stepLabel(history.size))
+        rebuildAll(touched) {
+            invalidate()
+            if (op !is Select) onEdit()
+            onNote("Rückgängig: " + stepLabel(history.size))
+        }
     }
 
     fun redo() {
         commitSelection()
         if (redoStack.isEmpty()) return
         val batch = redoStack.last().batch
+        val ops = ArrayList<Pair<Op, List<Op>>>()
         var op: Op
         do {
             op = redoStack.removeAt(redoStack.lastIndex)
             history.add(op)
-            if (redoState(op)) {
-                saveUndoPatch(op)
-                render(op.layer.canvas, op)
-                checkpoint(op.layer)
-                invalidate()
-            }
+            if (redoState(op)) ops += op to layerOps(op.layer)
         } while (batch != null && redoStack.lastOrNull()?.batch === batch)
-        if (op !is Select) onEdit()
-        onNote("Wiederholen: " + stepLabel(history.size - 1))
+        redraw(ops) {
+            invalidate()
+            if (op !is Select) onEdit()
+            onNote("Wiederholen: " + stepLabel(history.size - 1))
+        }
     }
 
     // What undo and redo change besides layer pixels: the layer list, layer settings and the selection (a transform
@@ -2583,18 +2746,17 @@ class PaintView(context: Context) : View(context) {
             dropUndoPatch(op)
             if (undoState(op)) touched += op.layer
         }
-        touched.forEach { rebuild(it) }
+        val ops = ArrayList<Pair<Op, List<Op>>>()
         while (history.size < n && redoStack.isNotEmpty()) {
             val op = redoStack.removeAt(redoStack.lastIndex)
             history.add(op)
-            if (redoState(op)) {
-                saveUndoPatch(op)
-                render(op.layer.canvas, op)
-                checkpoint(op.layer)
-            }
+            if (redoState(op)) ops += op to layerOps(op.layer)
         }
-        invalidate()
-        onEdit()
+        val done = {
+            invalidate()
+            onEdit()
+        }
+        if (touched.isEmpty()) redraw(ops, done) else rebuildAll(touched, done) // back or forth, never both
     }
 
     // Clears the selection of the active layer (or its mask), or all of it. A history entry, so undo brings it back.
@@ -2614,6 +2776,7 @@ class PaintView(context: Context) : View(context) {
     // Small picture as seen, for gallery thumbnails and timelapse frames. Unlike export() it leaves a floating
     // selection alone (it shows where it was lifted from).
     fun preview(maxSide: Int): Bitmap {
+        finishReplay()
         val s = minOf(1f, maxSide.toFloat() / maxOf(docW, docH))
         return Bitmap.createBitmap(maxOf(1, (docW * s).toInt()), maxOf(1, (docH * s).toInt()), Bitmap.Config.ARGB_8888).also {
             Canvas(it).apply {
@@ -2671,6 +2834,7 @@ class PaintView(context: Context) : View(context) {
 
     // Replaces the picture. Undo history and selection start empty; loaded pixels are each layer's base.
     fun load(p: Project) {
+        finishReplay()
         viewAnim?.cancel()
         flashAnim?.cancel()
         flash = null
@@ -3617,6 +3781,7 @@ class PaintView(context: Context) : View(context) {
 
     // A layer's (or mask's) pixels over the whole document, from its GPU copy or small copy where one is used.
     private fun drawPixels(canvas: Canvas, b: Bitmap, paint: Paint?) {
+        if (hwFrame) liveTiles?.takeIf { it.layer === b }?.let { return it.draw(canvas, paint) }
         val s = shown(b)
         if (s.width == b.width && s.height == b.height) canvas.drawBitmap(s, 0f, 0f, paint) else canvas.drawBitmap(s, null, docRect, paint)
     }
@@ -3628,6 +3793,8 @@ class PaintView(context: Context) : View(context) {
         val live = (if (direct != null) current?.layer else liquify?.layer)?.bitmap
         if (b === live) return b
         gpuUsed += b
+        // Being drawn again on a thread: what was there before, until it is done.
+        if (replay?.layers?.any { it.bitmap === b } == true) return gpu[b]?.second ?: b
         gpu[b]?.let { (g, copy) -> if (g == b.generationId) return copy }
         // The copy is made after this frame: made during onDraw, it left the whole window black in release builds.
         if (gpuStale.add(b)) {
@@ -3664,6 +3831,7 @@ class PaintView(context: Context) : View(context) {
         liquify = null
         liquifyWalker = null
         direct = null
+        liveTiles = null
         current = null
         ink = null
         preview = null
@@ -3674,6 +3842,7 @@ class PaintView(context: Context) : View(context) {
         if (shapeDrag != -1) shapeEdit?.let { sh -> shapeStroke?.let { ss -> applyShapePoints(ss, sh) } }
         shapeDrag = -1
         if (shapeStroke == null) shapeEdit = null
+        invalidate()
         selDragging = false
         if (selTool == SelTool.LASSO) selPts = null // a polygon keeps its corners between touches
         removeCallbacks(holdToShape)
@@ -3733,14 +3902,14 @@ class PaintView(context: Context) : View(context) {
     }
 
     // The wet layer floats above everything, so it is only exact when nothing changes how the stroke looks
-    // in the finished picture: no eraser, no layer transparency, no smudge, no symmetry, no filled shape,
+    // in the finished picture: no eraser, no layer transparency, no smudge, no color mixing, no symmetry, no filled shape,
     // no selection, no blend mode, no locked transparency, no clipping, no visible layer above, no group opacity or blend mode.
     // Stroke opacity and grain it applies itself, like drawFinished.
     private fun wetExact(s: Stroke): Boolean {
         val idx = layers.indexOf(s.layer)
         if (idx < 0) return false
         val above = layers.subList(idx + 1, layers.size)
-        return !grayscalePreview && !s.erase && !s.lockAlpha && s.brush.smudge == 0f && s.clone == null &&
+        return !grayscalePreview && !s.erase && !s.lockAlpha && s.brush.smudge == 0f && s.brush.mix == 0f && s.clone == null &&
             s.sym == null && !s.fill && s.mask == null && s.layer.mask == null &&
             s.layer.opacity == 1f && !s.layer.clip && s.layer.effects?.active != true &&
             s.layer.blend == BlendMode.SRC_OVER && above.none { it.visible } &&
@@ -3948,11 +4117,11 @@ class PaintView(context: Context) : View(context) {
 
     private fun startBrush(e: MotionEvent, i: Int, l: Layer, erase: Boolean, clone: Clone? = null) {
         val smudge = brush.smudge > 0f && !erase && clone == null
-        // Smudge works on the layer pixels where the pen is, so it has no symmetric copies. Neither has the clone
-        // stamp, which reads one offset; its brush only gives the shape, so no smudge either.
+        // The clone stamp reads one offset, so it has no symmetric copies; its brush only gives the shape, so no
+        // smudge either.
         val s = Stroke(
-            l, color, size, if (clone != null) strokeBrush().copy(smudge = 0f) else strokeBrush(), erase,
-            lockAlpha = l.lockAlpha, curves = curves, sym = if (smudge || clone != null) null else currentSym(),
+            l, color, size, if (clone != null) strokeBrush().copy(smudge = 0f, mix = 0f) else strokeBrush(), erase,
+            lockAlpha = l.lockAlpha, curves = curves, sym = if (clone != null) null else currentSym(),
             mask = selMask, clone = clone,
         )
         current = s
@@ -3976,7 +4145,9 @@ class PaintView(context: Context) : View(context) {
         holdY = e.getY(i)
         postDelayed(holdToShape, SHAPE_HOLD_MS)
         if (smudge) {
-            direct = StrokeRenderer.Cursor(s)
+            l.canvas // its base, before the pixels change
+            startLive(l.bitmap)
+            direct = StrokeRenderer.Smudge(s)
             drawDirect()
         }
         taperLine(s, drawing = true)
@@ -4033,6 +4204,7 @@ class PaintView(context: Context) : View(context) {
     private fun runFill(f: LiveFill) {
         val first = f.shown == null
         val tol = fillTolerance
+        val gap = fillGap
         f.busy = true
         val slow = Runnable { onNote("Wird berechnet…") }
         postDelayed(slow, FILL_NOTE_MS)
@@ -4040,7 +4212,9 @@ class PaintView(context: Context) : View(context) {
         val h = docH
         Thread {
             val r = runCatching {
-                val (b, left, top) = if (first) floodFill(f.px, w, h, f.x, f.y, tol)!! else {
+                val (b, left, top) = if (gap > 0) {
+                    gapFill(f.px, w, h, f.x, f.y, tol, gap).let { Triple(it.bitmap(), it.left, it.top) }
+                } else if (first) floodFill(f.px, w, h, f.x, f.y, tol)!! else {
                     val flood = f.flood ?: Flood(f.px, w, h, f.x, f.y).also { f.flood = it }
                     flood.area(tol).let { Triple(it.bitmap(), it.left, it.top) }
                 }
@@ -4149,11 +4323,15 @@ class PaintView(context: Context) : View(context) {
         val w = docW
         val h = docH
         val tol = fillTolerance
+        val gap = fillGap
         flooding = true
         val slow = Runnable { onNote("Wird berechnet…") }
         postDelayed(slow, FILL_NOTE_MS)
         Thread {
-            val r = runCatching { floodFill(px, w, h, x.toInt(), y.toInt(), tol) }
+            val r = runCatching {
+                if (gap == 0) floodFill(px, w, h, x.toInt(), y.toInt(), tol)
+                else gapFill(px, w, h, x.toInt(), y.toInt(), tol, gap).let { Triple(it.bitmap(), it.left, it.top) }
+            }
             post {
                 removeCallbacks(slow)
                 flooding = false
@@ -4173,7 +4351,8 @@ class PaintView(context: Context) : View(context) {
     // Smudged pixels can't be taken back, so points that may still move wait (finishStroke draws the last ones).
     private fun drawDirect() {
         val d = direct ?: return
-        strokeRenderer.drawMore(d.stroke.layer.canvas, d, complete = false, limit = settled(d.stroke))
+        strokeRenderer.smudgeMore(d, complete = false, limit = settled(d.stroke))
+        liveTiles?.update()
     }
 
     private fun finishStroke(s: Stroke) {
@@ -4187,7 +4366,7 @@ class PaintView(context: Context) : View(context) {
             push(s)
         } else {
             // Already in the layer up to the last point; draw the rest and record it.
-            strokeRenderer.drawMore(s.layer.canvas, d, complete = true)
+            strokeRenderer.smudgeMore(d, complete = true)
             history.add(s)
             redoStack.clear()
             checkpoint(s.layer)
@@ -4345,7 +4524,6 @@ class PaintView(context: Context) : View(context) {
             render(canvas, ops[i])
             if (i in planned) saveCheckpoint(l, i + 1)
         }
-        invalidate()
     }
 
     private fun planCheckpoints(ops: List<Op>, start: Int): Set<Int> =
