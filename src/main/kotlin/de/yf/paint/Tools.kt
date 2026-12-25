@@ -866,6 +866,9 @@ fun sanitizeFontFileName(raw: String): String {
     return "$base.$ext"
 }
 
+// Whether a name (from a backup, so untrusted) is a plain font file name as sanitizeFontFileName makes them.
+fun isFontFile(name: String) = Regex("""[A-Za-z0-9_-][A-Za-z0-9._ -]{0,60}\.(ttf|otf)""").matches(name)
+
 // What a text layer was made of, so the text can be edited again: textBitmap's input, its size (w × h, margin pad)
 // and where it sits in the document (matrix, from that bitmap into the document).
 data class TextSpec(

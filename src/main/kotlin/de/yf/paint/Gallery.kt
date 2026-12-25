@@ -33,6 +33,15 @@ sealed interface GalleryEntry {
 
 fun stackFile(picturesDir: File, id: String) = File(picturesDir, "$id.stack")
 
+// Pictures hidden as <id>.yfpaint.defekt get their name back, or the next free id where a new picture took theirs.
+fun unhideBroken(picturesDir: File) {
+    for (f in picturesDir.listFiles { f -> f.name.endsWith(".yfpaint.defekt") }.orEmpty()) {
+        var id = f.name.removeSuffix(".yfpaint.defekt").toLongOrNull() ?: continue
+        while (File(picturesDir, "$id.yfpaint").exists()) id++
+        f.renameTo(File(picturesDir, "$id.yfpaint"))
+    }
+}
+
 fun cleanStackName(name: String?) = name?.trim()?.replace(Regex("\\s+"), " ")?.take(STACK_NAME_MAX)?.ifEmpty { null }
 
 fun stackOf(picturesDir: File, id: String): String? =

@@ -45,6 +45,7 @@ jobs:
         run: |
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+      - run: bash gradlew testDebugUnitTest
       # Without the key (pull requests from forks) only the debug build is checked.
       - run: bash gradlew ${{ env.KEYSTORE_BASE64 != '' && 'assembleRelease' || 'assembleDebug' }}
       - name: Publish SemVer release

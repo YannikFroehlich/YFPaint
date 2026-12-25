@@ -21,6 +21,8 @@ class TextAndTimelapseTest {
         assertEquals("Display_Font.otf", sanitizeFontFileName("C:\\Fonts\\Display:Font.OTF"))
         assertEquals("name.ttf", sanitizeFontFileName("weird/name.exe"))
         assertTrue(sanitizeFontFileName("...").endsWith(".ttf"))
+        for (raw in listOf("MyFont-Regular.ttf", "Display:Font.OTF", "...", "ä ö.ttf")) assertTrue(raw, isFontFile(sanitizeFontFileName(raw)))
+        for (bad in listOf("../a.ttf", "a/b.ttf", "a\\b.otf", ".ttf", "a.ttf.tmp", "a.png")) assertTrue(bad, !isFontFile(bad))
     }
 
     @Test

@@ -120,6 +120,11 @@ private val SORT_ICONS = mapOf(
     GallerySort.SIZE to R.drawable.ic_resize,
 )
 private val BACKUP_NAME = Regex("""\d+(\.yfpaint|\.png|\.name|\.stack|-frames/(\d+\.jpg|\.paused)|-versions/\d+\.(yfpaint|png|name))""")
+// Imported fonts in a backup (FONT_DIR/<file>), named as sanitizeFontFileName leaves them.
+private const val FONT_DIR = "fonts"
+private const val MAX_FONT_BYTES = 20L * 1024 * 1024
+// After a failed autosave the next try comes this much later (it warns again if it fails too).
+private const val SAVE_RETRY_MS = 30_000L
 // Versions: one when you leave a changed picture (other picture, app in background) and at most every
 // VERSION_EVERY_MS while painting. The newest MAX_AUTO_VERSIONS automatic ones are kept, named ones until deleted.
 private const val VERSION_EVERY_MS = 10 * 60_000L
@@ -1141,7 +1146,7 @@ class MainActivity : Activity() {
     // Camera photo target while the camera app is open.
     // ponytail: lost if Android kills the app while the camera is open; keep it in onSaveInstanceState if that happens.
     private var pendingPhoto: Uri? = null
-    private val fontsDir by lazy { File(filesDir, "fonts").apply { mkdirs() } }
+    private val fontsDir by lazy { File(filesDir, FONT_DIR).apply { mkdirs() } }
     private var pendingFontImport: ((String) -> Unit)? = null
     private var textSize = 96f
     private var textFamily = "sans-serif"
@@ -1281,15 +1286,36 @@ class MainActivity : Activity() {
             val result = runCatching { if (startFile.exists()) startFile.inputStream().use { readProject(it) } else null }
             runOnUiThread {
                 result.onSuccess { p -> p?.let { paintView.load(it) } }.onFailure {
-                    // Keep the broken file aside (not listed in the gallery) instead of overwriting it on the next autosave.
-                    startFile.renameTo(File(picturesDir, "$currentId.yfpaint.defekt"))
-                    note("Letztes Bild konnte nicht geladen werden", long = true)
+                    // Broken, or only too big for the memory free right now: the file stays in the gallery, and the
+                    // empty start canvas gets an id of its own, so autosave can't overwrite it.
+                    val failed = currentId
+                    setCurrent(newId())
+                    blank = true
+                    if (versionList(failed).isEmpty()) {
+                        note("Letztes Bild konnte nicht geladen werden. Es liegt weiter in der Galerie.", long = true)
+                    } else {
+                        cardDialog(
+                            title = "Bild nicht geladen",
+                            body = uiText(
+                                "„${nameOf(failed) ?: "Ohne Namen"}“ ließ sich nicht öffnen (${it.message ?: it.javaClass.simpleName}). " +
+                                    "Es liegt weiter in der Galerie. Du kannst auch eine frühere Version öffnen.",
+                                14f, MUTED,
+                            ),
+                            okLabel = "Versionen",
+                            okIcon = R.drawable.ic_history,
+                            cancelLabel = "Schließen",
+                        ) { versionsDialog(failed); true }
+                    }
                 }
                 restored = true
                 importShared()
             }
         }
-        autosaveQueue.execute { runCatching { purgeExpiredTrash(trashDir) } }
+        autosaveQueue.execute {
+            runCatching { purgeExpiredTrash(trashDir) }
+            // Up to 1.6.1 a picture that failed to load was hidden as <id>.yfpaint.defekt: back into the gallery.
+            runCatching { unhideBroken(picturesDir) }
+        }
         // Recreated, or reopened from recents with the share that started it: that picture came in already.
         if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) sharedUri = sharedImage(intent)
     }
@@ -5604,14 +5630,27 @@ class MainActivity : Activity() {
                         paintView.post { paintView.rememberPng(b, gen, png) }
                     }
                 }
-                tmp.renameTo(pictureFile(id))
+                check(tmp.renameTo(pictureFile(id))) { "Datei nicht ersetzbar" }
                 thumbFile(id).outputStream().use { thumb.compress(Bitmap.CompressFormat.PNG, 100, it) }
                 if (version) addVersion(id, now, versionName)
             } catch (e: Throwable) {
                 Log.w("YFPaint", "autosave failed", e)
+                File(picturesDir, "$id.tmp").delete()
+                runOnUiThread { saveFailed(id, version, e) }
             }
             thumb.recycle()
         }
+    }
+
+    // The last good save is still there, but new strokes are not: say so, and try again until it works.
+    private fun saveFailed(id: String, version: Boolean, e: Throwable) {
+        if (isFinishing || isDestroyed) return
+        val full = picturesDir.usableSpace < 50_000_000L
+        note(if (full) "Nicht gespeichert: Speicher voll. Bitte Platz schaffen." else "Nicht gespeichert: ${e.message ?: e.javaClass.simpleName}", long = true)
+        if (id != currentId) return
+        if (version) changedSinceVersion = true
+        paintView.removeCallbacks(autosaveSoon)
+        paintView.postDelayed(autosaveSoon, SAVE_RETRY_MS)
     }
 
     // Save queue: copies the saved picture into its versions, then drops the oldest automatic ones.
@@ -6639,6 +6678,18 @@ class MainActivity : Activity() {
         }
     }
 
+    // Stores a font once Android can load it.
+    private fun keepFont(bytes: ByteArray, dest: File) {
+        val tmp = File(fontsDir, "${dest.name}.tmp")
+        try {
+            tmp.writeBytes(bytes)
+            Typeface.createFromFile(tmp)
+            check(tmp.renameTo(dest)) { "Schrift nicht gespeichert" }
+        } finally {
+            tmp.delete()
+        }
+    }
+
     // The rest of input, at most max bytes (else it throws): for small untrusted files.
     private fun readLimited(input: java.io.InputStream, max: Long): ByteArray {
         val out = java.io.ByteArrayOutputStream()
@@ -6705,6 +6756,12 @@ class MainActivity : Activity() {
                             f.inputStream().use { it.copyTo(zip) }
                             zip.closeEntry()
                         }
+                        // Text layers name their font file; without it the text would come back in another font.
+                        for (f in fontsDir.listFiles { f -> isFontFile(f.name) }.orEmpty()) {
+                            zip.putNextEntry(java.util.zip.ZipEntry("$FONT_DIR/${f.name}"))
+                            f.inputStream().use { it.copyTo(zip) }
+                            zip.closeEntry()
+                        }
                     }
                 } ?: error("Datei nicht beschreibbar")
                 "Galerie gesichert: ${pictures(n)}"
@@ -6733,6 +6790,13 @@ class MainActivity : Activity() {
                             if (name == Library.LIBRARY_ENTRY) {
                                 // Broken or too large: the pictures still come back.
                                 library = runCatching { Library.decode(String(readLimited(zip, Library.MAX_BYTES))) }.getOrNull()
+                                continue
+                            }
+                            if (name.startsWith("$FONT_DIR/")) {
+                                // A font that is here already stays; a broken one is skipped, the pictures still come back.
+                                val font = name.removePrefix("$FONT_DIR/")
+                                val dest = File(fontsDir, font)
+                                if (isFontFile(font) && !dest.exists()) runCatching { keepFont(readLimited(zip, MAX_FONT_BYTES), dest) }
                                 continue
                             }
                             if (e.isDirectory || !BACKUP_NAME.matches(name)) continue
@@ -7107,7 +7171,7 @@ class MainActivity : Activity() {
                         contentResolver.openInputStream(uri)?.use { input ->
                             tmp.outputStream().use { out -> input.copyTo(out) }
                         } ?: error("Datei nicht lesbar")
-                        require(tmp.length() in 1..(20L * 1024 * 1024)) { "Schriftdatei zu groß" }
+                        require(tmp.length() in 1..MAX_FONT_BYTES) { "Schriftdatei zu groß" }
                         // Validate that Android can load the font before keeping it.
                         Typeface.createFromFile(tmp)
                         if (!tmp.renameTo(dest)) {
