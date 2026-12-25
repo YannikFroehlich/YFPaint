@@ -56,6 +56,10 @@ import android.view.MotionEvent
 import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
+import android.view.KeyboardShortcutGroup
+import android.view.KeyboardShortcutInfo
+import android.view.Menu
 import android.view.View
 import android.view.PixelCopy
 import android.view.ViewConfiguration
@@ -86,7 +90,9 @@ import android.widget.TextView
 import androidx.core.content.FileProvider
 import java.io.File
 import java.util.WeakHashMap
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -96,6 +102,7 @@ import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
 
+private const val JPEG_QUALITY = 92
 private const val REQ_SAVE = 1
 private const val REQ_OPEN = 2
 private const val REQ_IMPORT = 3
@@ -1105,7 +1112,7 @@ class MainActivity : Activity() {
     // One thread, saves run in order: an older snapshot can never overwrite a newer one.
     private val autosaveQueue = Executors.newSingleThreadExecutor()
     private var restored = false
-    private var sharedUri: Uri? = null // shared to YFPaint, waiting for importShared()
+    private var incoming: Intent? = null // pictures shared to YFPaint or a file opened with it, waiting for takeIncoming()
     private val prefs by lazy { getSharedPreferences("tools", MODE_PRIVATE) }
     // snapshot() commits a floating selection, so while one floats the save waits instead of interrupting it.
     private val autosaveSoon = object : Runnable {
@@ -1308,7 +1315,7 @@ class MainActivity : Activity() {
                     }
                 }
                 restored = true
-                importShared()
+                takeIncoming()
             }
         }
         autosaveQueue.execute {
@@ -1317,41 +1324,113 @@ class MainActivity : Activity() {
             runCatching { unhideBroken(picturesDir) }
         }
         // Recreated, or reopened from recents with the share that started it: that picture came in already.
-        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) sharedUri = sharedImage(intent)
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) incoming = intent
     }
 
     // singleTask: a picture shared from another app comes here, to the running instance, not to a second one.
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        sharedImage(intent)?.let {
-            sharedUri = it
-            importShared()
-        }
+        incoming = intent
+        takeIncoming()
     }
 
+    // Pictures another app shared to YFPaint ("Teilen"): each a new layer in the open picture, like "Bild importieren".
+    // A .yfpaint or .psd opened from a file manager: a new gallery picture. Both once the last picture is restored
+    // (which calls this again) and laid out.
     @Suppress("DEPRECATION") // getParcelableExtra(String, Class) needs API 33
-    private fun sharedImage(i: Intent?): Uri? =
-        if (i?.action == Intent.ACTION_SEND) i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) else null
-
-    // A picture another app shared to YFPaint ("Teilen"): a new layer in the open picture, like "Bild importieren",
-    // once the picture is restored (which calls this again) and laid out.
-    private fun importShared() {
-        val uri = sharedUri ?: return
+    private fun takeIncoming() {
+        val i = incoming ?: return
         if (!restored) return
         if (paintView.docW == 0) {
-            paintView.post { importShared() }
+            paintView.post { takeIncoming() }
             return
         }
-        sharedUri = null
-        importImage(uri, "Geteilt")
+        incoming = null
+        when (i.action) {
+            Intent.ACTION_SEND -> i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { importImages(listOf(it), "Geteilt") }
+            Intent.ACTION_SEND_MULTIPLE -> importImages(i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty(), "Geteilt")
+            Intent.ACTION_VIEW -> i.data?.let { openFile(it) }
+        }
     }
+
+    // Shortcuts for a hardware keyboard. Here and not in onKeyDown, so a focused button doesn't take the space bar.
+    // Dialogs and menus have windows of their own; what is typed there never comes here.
+    override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+        val plain = !e.isCtrlPressed && !e.isAltPressed && !e.isMetaPressed
+        if (e.keyCode == KeyEvent.KEYCODE_SPACE && (plain || e.action == KeyEvent.ACTION_UP)) {
+            paintView.spacePan = e.action == KeyEvent.ACTION_DOWN
+            return true
+        }
+        if (e.action == KeyEvent.ACTION_DOWN && restored && !paintView.busy && shortcut(e, plain)) {
+            paintView.onChange()
+            return true
+        }
+        return super.dispatchKeyEvent(e)
+    }
+
+    private fun shortcut(e: KeyEvent, plain: Boolean): Boolean {
+        val pv = paintView
+        fun draw(t: Tool, eraser: Boolean = false, picking: Boolean = false) {
+            pv.cancelSelect()
+            pv.tool = t
+            pv.eraser = eraser
+            pv.picking = picking
+        }
+        // By character: on many keyboards the brackets need AltGr.
+        when (e.unicodeChar.toChar()) {
+            '[' -> { pv.size = minOf(pv.size / 1.1f, pv.size - 1).coerceAtLeast(1f); return true }
+            ']' -> { pv.size = maxOf(pv.size * 1.1f, pv.size + 1).coerceAtMost(MAX_SIZE.toFloat()); return true }
+        }
+        if (e.isCtrlPressed && !e.isAltPressed) {
+            when {
+                e.keyCode == KeyEvent.KEYCODE_Z && !e.isShiftPressed -> pv.undo()
+                e.keyCode == KeyEvent.KEYCODE_Z || e.keyCode == KeyEvent.KEYCODE_Y -> pv.redo()
+                else -> return false
+            }
+            return true
+        }
+        if (!plain || e.repeatCount > 0) return false
+        when (e.keyCode) {
+            KeyEvent.KEYCODE_B -> draw(Tool.BRUSH)
+            KeyEvent.KEYCODE_E -> draw(pv.tool, eraser = true)
+            KeyEvent.KEYCODE_G -> draw(Tool.FILL)
+            KeyEvent.KEYCODE_I -> draw(pv.tool, eraser = pv.eraser, picking = true)
+            KeyEvent.KEYCODE_L -> pv.startSelect(SelTool.LASSO)
+            KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_NUMPAD_0 -> pv.fit(animate = true)
+            KeyEvent.KEYCODE_F -> setFullscreen(!fullscreen)
+            else -> return false
+        }
+        return true
+    }
+
+    // Android's own list of an app's shortcuts (Meta + /).
+    override fun onProvideKeyboardShortcuts(data: MutableList<KeyboardShortcutGroup>, menu: Menu?, deviceId: Int) {
+        val ctrl = KeyEvent.META_CTRL_ON
+        data += KeyboardShortcutGroup("YFPaint", listOf(
+            KeyboardShortcutInfo("Rückgängig", KeyEvent.KEYCODE_Z, ctrl),
+            KeyboardShortcutInfo("Wiederholen", KeyEvent.KEYCODE_Z, ctrl or KeyEvent.META_SHIFT_ON),
+            KeyboardShortcutInfo("Pinsel", KeyEvent.KEYCODE_B, 0),
+            KeyboardShortcutInfo("Radierer", KeyEvent.KEYCODE_E, 0),
+            KeyboardShortcutInfo("Füllen", KeyEvent.KEYCODE_G, 0),
+            KeyboardShortcutInfo("Pipette", KeyEvent.KEYCODE_I, 0),
+            KeyboardShortcutInfo("Lasso-Auswahl", KeyEvent.KEYCODE_L, 0),
+            KeyboardShortcutInfo("Pinsel kleiner", '[', 0),
+            KeyboardShortcutInfo("Pinsel größer", ']', 0),
+            KeyboardShortcutInfo("Bild verschieben (halten)", KeyEvent.KEYCODE_SPACE, 0),
+            KeyboardShortcutInfo("Einpassen", KeyEvent.KEYCODE_0, 0),
+            KeyboardShortcutInfo("Vollbild", KeyEvent.KEYCODE_F, 0),
+        ))
+    }
+
+    // The picture's name as a file name, without extension.
+    private fun fileName() = (nameOf(currentId) ?: "Zeichnung").replace(Regex("[^\\p{L}\\p{N} _-]"), "_").take(60)
 
     // The picture as PNG to another app (chat, mail, Drive) through the share sheet. The file lies in the cache and is
     // handed out by FileProvider (androidx.core, which graphics-core brings along); sharing the same name again
     // replaces it.
     private fun sharePicture() {
         val bitmap = paintView.export()
-        val name = (nameOf(currentId) ?: "Zeichnung").replace(Regex("[^\\p{L}\\p{N} _-]"), "_").take(60)
+        val name = fileName()
         thread {
             val result = runCatching {
                 val file = File(File(cacheDir, "share").apply { mkdirs() }, "$name.png")
@@ -5546,14 +5625,28 @@ class MainActivity : Activity() {
     }
 
     // Image file as a new layer, scaled down to fit the picture, centered, in free transform.
-    private fun importImage(uri: Uri, name: String) {
+    private fun importImage(uri: Uri, name: String) = importImages(listOf(uri), name)
+
+    // Each picture as a layer of its own, the first one at the bottom. The last one is in free transform.
+    private fun importImages(uris: List<Uri>, name: String) {
+        if (uris.isEmpty()) return
         val w = paintView.docW
         val h = paintView.docH
-        background("Importiert: mit dem Stift verschieben, zwei Finger drehen/skalieren, Auswahl ▸ Fertig", "Import fehlgeschlagen") {
-            val b = decodeImage(uri, w, h)
-            runOnUiThread {
-                paintView.placeImage(b, (w - b.width) / 2f, (h - b.height) / 2f, name)
-                b.recycle()
+        val done = if (uris.size == 1) "Importiert" else "${uris.size} Bilder als Ebenen importiert"
+        background("$done: mit dem Stift verschieben, zwei Finger drehen/skalieren, Auswahl ▸ Fertig", "Import fehlgeschlagen") {
+            uris.forEachIndexed { k, uri ->
+                val b = decodeImage(uri, w, h)
+                // One after the other: the next picture is only read once this one is in, and stops here without memory for it.
+                val placed = FutureTask {
+                    paintView.placeImage(b, (w - b.width) / 2f, (h - b.height) / 2f, if (uris.size == 1) name else "$name ${k + 1}")
+                    b.recycle()
+                }
+                runOnUiThread(placed)
+                try {
+                    placed.get()
+                } catch (e: ExecutionException) {
+                    throw e.cause ?: e
+                }
             }
         }
     }
@@ -6855,23 +6948,83 @@ class MainActivity : Activity() {
             Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type).putExtra(Intent.EXTRA_TITLE, name),
             req,
         )
-        fun image(format: Bitmap.CompressFormat, ext: String, mime: String) {
-            val bitmap = paintView.export()
-            background("Gespeichert in Bilder/YFPaint", "Speichern fehlgeschlagen") { saveImage(bitmap, format, ext, mime) }
-        }
+        val name = fileName()
         gridMenu(anchor, listOf(
-            "Bild (in Bilder/YFPaint)" to listOf(
-                Tile("PNG", R.drawable.ic_image) { image(Bitmap.CompressFormat.PNG, "png", "image/png") },
-                Tile("JPEG", R.drawable.ic_image) { image(Bitmap.CompressFormat.JPEG, "jpg", "image/jpeg") },
-                Tile("WebP", R.drawable.ic_image) { image(Bitmap.CompressFormat.WEBP_LOSSLESS, "webp", "image/webp") },
-            ),
+            "Bild (in Bilder/YFPaint)" to ImageType.entries.map { t -> Tile(t.label, R.drawable.ic_image) { exportImage(t) } } +
+                Tile("Mit Optionen…", R.drawable.ic_settings) { exportDialog() },
             "Mit Ebenen" to listOf(
-                Tile("PSD (Photoshop)", R.drawable.ic_layers) { create("image/vnd.adobe.photoshop", "Zeichnung.psd", REQ_PSD) },
-                Tile("Ebenen als PNGs (ZIP)", R.drawable.ic_archive) { create("application/zip", "Zeichnung-Ebenen.zip", REQ_ZIP) },
-                Tile("Projekt (.yfpaint)", R.drawable.ic_file) { create("application/octet-stream", "Zeichnung.yfpaint", REQ_SAVE) },
+                Tile("PSD (Photoshop)", R.drawable.ic_layers) { create("image/vnd.adobe.photoshop", "$name.psd", REQ_PSD) },
+                Tile("Ebenen als PNGs (ZIP)", R.drawable.ic_archive) { create("application/zip", "$name-Ebenen.zip", REQ_ZIP) },
+                Tile("Projekt (.yfpaint)", R.drawable.ic_file) { create("application/octet-stream", "$name.yfpaint", REQ_SAVE) },
             ),
             "Video (in Filme/YFPaint)" to listOf(Tile("Zeitraffer", R.drawable.ic_video) { timelapseDialog() }),
         ))
+    }
+
+    private enum class ImageType(val label: String, val format: Bitmap.CompressFormat, val ext: String, val mime: String) {
+        PNG("PNG", Bitmap.CompressFormat.PNG, "png", "image/png"),
+        JPEG("JPEG", Bitmap.CompressFormat.JPEG, "jpg", "image/jpeg"),
+        WEBP("WebP", Bitmap.CompressFormat.WEBP_LOSSLESS, "webp", "image/webp"),
+    }
+
+    // paper = false: transparent where nothing is painted (JPEG can't). percent: size of the picture.
+    private fun exportImage(t: ImageType, paper: Boolean = true, percent: Int = 100, quality: Int = JPEG_QUALITY) {
+        val name = fileName()
+        val full = paintView.export(paper || t == ImageType.JPEG)
+        background("Gespeichert in Bilder/YFPaint", "Speichern fehlgeschlagen") {
+            val b = if (percent == 100) full else {
+                Bitmap.createScaledBitmap(full, scaled(full.width, percent), scaled(full.height, percent), true)
+            }
+            saveImage(b, name, t, quality)
+        }
+    }
+
+    private fun scaled(side: Int, percent: Int) = (side * percent / 100f).roundToInt().coerceAtLeast(1)
+
+    // Format, transparency, JPEG quality and size; kept for the next time.
+    private fun exportDialog() {
+        val pv = paintView
+        var type = ImageType.entries.find { it.name == prefs.getString("exportType", null) } ?: ImageType.PNG
+        var clear = prefs.getBoolean("exportClear", true)
+        var quality = prefs.getInt("exportQuality", JPEG_QUALITY).coerceIn(10, 100)
+        var percent = prefs.getInt("exportPercent", 100).coerceIn(10, 100)
+        val gap = (12 * dp).toInt()
+        val qualityLabel = uiText("", 13f, MUTED).apply { setPadding(0, gap, 0, 0) }
+        val sizeLabel = uiText("", 13f, MUTED).apply { setPadding(0, gap, 0, 0) }
+        fun show() {
+            qualityLabel.text = "Qualität $quality %"
+            sizeLabel.text = "Größe $percent % · ${scaled(pv.docW, percent)} × ${scaled(pv.docH, percent)} px"
+        }
+        show()
+        val clearRow = switchRow("Durchsichtiger Hintergrund", clear, "Ohne die Papierfarbe") { clear = it }.apply { setPadding(0, gap, 0, 0) }
+        val qualitySlider = modernSlider(max = 100, min = 10, progress = quality, label = "JPEG-Qualität") { quality = it; show() }
+        fun forType() {
+            val jpeg = type == ImageType.JPEG
+            clearRow.visibility = if (jpeg) View.GONE else View.VISIBLE
+            qualityLabel.visibility = if (jpeg) View.VISIBLE else View.GONE
+            qualitySlider.visibility = qualityLabel.visibility
+        }
+        forType()
+        cardDialog(
+            title = "Bild exportieren",
+            subtitle = "„${fileName()}“ in Bilder/YFPaint",
+            body = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(segmented(ImageType.entries.map { it.label }, type.ordinal) { type = ImageType.entries[it]; forType() })
+                addView(clearRow)
+                addView(qualityLabel)
+                addView(qualitySlider)
+                addView(sizeLabel)
+                addView(modernSlider(max = 100, min = 10, progress = percent, label = "Größe in Prozent") { percent = it; show() })
+            },
+            widthDp = 380,
+            okLabel = "Exportieren",
+        ) {
+            prefs.edit().putString("exportType", type.name).putBoolean("exportClear", clear)
+                .putInt("exportQuality", quality).putInt("exportPercent", percent).apply()
+            exportImage(type, paper = !clear, percent = percent, quality = quality)
+            true
+        }
     }
 
     private fun timelapseDialog() {
@@ -7093,33 +7246,7 @@ class MainActivity : Activity() {
                     contentResolver.openOutputStream(uri, "wt")?.use { writeProject(it, project) } ?: error("Datei nicht beschreibbar")
                 }
             }
-            // .yfpaint or .psd (told apart by the first bytes), as a new gallery picture.
-            REQ_OPEN -> background("Geöffnet als neues Bild in der Galerie", "Öffnen fehlgeschlagen") {
-                val project = contentResolver.openInputStream(uri)?.use { raw ->
-                    val input = java.io.BufferedInputStream(raw)
-                    input.mark(4)
-                    val magic = ByteArray(4).also { input.read(it) }
-                    input.reset()
-                    if (String(magic, Charsets.ISO_8859_1) == "8BPS") readPsd(input) else readProject(input)
-                } ?: error("Datei nicht lesbar")
-                // The file name (without extension) becomes the picture's name in the gallery.
-                val title = runCatching {
-                    contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                        if (c.moveToFirst()) c.getString(0)?.substringBeforeLast('.') else null
-                    }
-                }.getOrNull()
-                runOnUiThread {
-                    saveAutosave(leaving = true)
-                    val id = newId()
-                    setCurrent(id)
-                    paintView.load(project)
-                    paintView.onEdit()
-                    autosaveQueue.execute {
-                        runCatching { setName(id, title) }
-                        runOnUiThread { if (id == currentId) showTitle() }
-                    }
-                }
-            }
+            REQ_OPEN -> openFile(uri)
             REQ_PSD, REQ_ZIP -> {
                 val project = paintView.snapshot()
                 val merged = paintView.export()
@@ -7562,6 +7689,34 @@ class MainActivity : Activity() {
         }, 312, beside)
     }
 
+    // .yfpaint or .psd (told apart by the first bytes), as a new gallery picture.
+    private fun openFile(uri: Uri) = background("Geöffnet als neues Bild in der Galerie", "Öffnen fehlgeschlagen") {
+        val project = contentResolver.openInputStream(uri)?.use { raw ->
+            val input = java.io.BufferedInputStream(raw)
+            input.mark(4)
+            val magic = ByteArray(4).also { input.read(it) }
+            input.reset()
+            if (String(magic, Charsets.ISO_8859_1) == "8BPS") readPsd(input) else readProject(input)
+        } ?: error("Datei nicht lesbar")
+        // The file name (without extension) becomes the picture's name in the gallery.
+        val title = runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0)?.substringBeforeLast('.') else null
+            }
+        }.getOrNull()
+        runOnUiThread {
+            saveAutosave(leaving = true)
+            val id = newId()
+            setCurrent(id)
+            paintView.load(project)
+            paintView.onEdit()
+            autosaveQueue.execute {
+                runCatching { setName(id, title) }
+                runOnUiThread { if (id == currentId) showTitle() }
+            }
+        }
+    }
+
     // Slow file work runs off the UI thread; the result shows as a toast.
     // Throwable, not Exception: a huge or broken file can run out of memory, and the current picture must stay untouched.
     private fun background(done: String, failed: String, work: () -> Unit) {
@@ -7578,14 +7733,20 @@ class MainActivity : Activity() {
 
     // Pictures/YFPaint via MediaStore; needs no storage permission on Android 10+.
     // JPEG has no transparency; export() already puts the paper under everything.
-    private fun saveImage(bitmap: Bitmap, format: Bitmap.CompressFormat, ext: String, mime: String) {
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "yfpaint_${System.currentTimeMillis()}.$ext")
-            put(MediaStore.Images.Media.MIME_TYPE, mime)
+    private fun saveImage(bitmap: Bitmap, name: String, type: ImageType, quality: Int) {
+        fun insert(name: String) = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "$name.${type.ext}")
+            put(MediaStore.Images.Media.MIME_TYPE, type.mime)
             put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/YFPaint")
+        })
+        // MediaStore numbers a name that is taken ("Drache (2).png"), but gives up after some 30 of them.
+        val uri = runCatching { insert(name) }.getOrNull() ?: insert("$name ${System.currentTimeMillis()}") ?: error("MediaStore insert failed")
+        try {
+            val out = contentResolver.openOutputStream(uri) ?: error("cannot open output stream")
+            check(out.use { bitmap.compress(type.format, if (type == ImageType.JPEG) quality else 100, it) }) { "cannot write" }
+        } catch (e: Throwable) {
+            contentResolver.delete(uri, null, null) // no half picture in the gallery app
+            throw e
         }
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("MediaStore insert failed")
-        contentResolver.openOutputStream(uri)?.use { bitmap.compress(format, if (format == Bitmap.CompressFormat.JPEG) 92 else 100, it) }
-            ?: error("cannot open output stream")
     }
 }

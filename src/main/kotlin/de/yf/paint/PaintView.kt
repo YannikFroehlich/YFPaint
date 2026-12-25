@@ -1159,6 +1159,12 @@ class PaintView(context: Context) : View(context) {
         if (selTool == SelTool.ELLIPSE) addOval(r, Path.Direction.CW) else addRect(r, Path.Direction.CW)
     }
 
+    // While the space bar is held, whatever touches the picture moves it.
+    var spacePan = false
+
+    // A stroke, fill or drag is under way: nothing may change the picture or the tool under it.
+    val busy get() = pointerId != -1
+
     override fun onTouchEvent(e: MotionEvent): Boolean {
         // Samsung One UI sends custom MotionEvent actions (211-214) when the S Pen side button is held while touching.
         val rawAction = e.actionMasked
@@ -1198,9 +1204,14 @@ class PaintView(context: Context) : View(context) {
                     postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
                 }
                 // Any further pointer (second finger, pen) ends a one-finger pan.
-                panId = if (oneFinger && fingerDrag == FingerDrag.PAN) e.getPointerId(i) else -1
+                val held = spacePan && e.pointerCount == 1
+                panId = if (held || (oneFinger && fingerDrag == FingerDrag.PAN)) e.getPointerId(i) else -1
                 panX = e.getX(i)
                 panY = e.getY(i)
+                if (held) {
+                    removeCallbacks(longPress)
+                    return true
+                }
                 // Palm rejection: fingers that don't draw only navigate. AUTO: one finger draws until a pen was used.
                 if (pointerId != -1 || (!samsungPenBtn && tool == MotionEvent.TOOL_TYPE_FINGER && (!fingerDraws || navIds != null))) return true
                 requestUnbufferedDispatch(e)
@@ -1686,6 +1697,7 @@ class PaintView(context: Context) : View(context) {
         super.onWindowFocusChanged(hasWindowFocus)
         if (!hasWindowFocus) {
             hovering = false
+            spacePan = false
             removeCallbacks(clearSideButton)
             setSideButtonHeld(false)
         }
@@ -2518,9 +2530,10 @@ class PaintView(context: Context) : View(context) {
         push(Clear(l, selMask))
     }
 
-    fun export(): Bitmap {
+    // withPaper = false: transparent where nothing is painted.
+    fun export(withPaper: Boolean = true): Bitmap {
         commitSelection()
-        return Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888).also { composite(Canvas(it), live = false) }
+        return Bitmap.createBitmap(docW, docH, Bitmap.Config.ARGB_8888).also { composite(Canvas(it), live = false, withPaper = withPaper) }
     }
 
     // Small picture as seen, for gallery thumbnails and timelapse frames. Unlike export() it leaves a floating
