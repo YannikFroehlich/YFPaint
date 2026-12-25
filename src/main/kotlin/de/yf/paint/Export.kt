@@ -24,8 +24,6 @@ import java.io.OutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-private const val MAX_SIDE = 8192
-private const val MAX_PIXELS = 4096L * 4096
 private const val MAX_LAYERS = 100
 
 // Photoshop's blend mode keys.
