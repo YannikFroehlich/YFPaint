@@ -901,14 +901,15 @@ fun gapFill(px: IntArray, w: Int, h: Int, x: Int, y: Int, tolerance: Float, gap:
         }
         queue[tail++] = i
     }
-    // Spreads the labels of the pixels in the queue over neighbors that are unlabeled and `into`; stops at `until`.
-    fun spread(into: (Int) -> Boolean, until: (Int) -> Boolean = { false }): Int {
+    // Spreads the labels of the pixels in the queue over unlabeled neighbors with a distance over `above`, at most
+    // `around` px away from the start; stops at the first with a distance over `until`.
+    fun spread(above: Int, around: Int = Int.MAX_VALUE, until: Int = Int.MAX_VALUE): Int {
         while (head < tail) {
             val i = queue[head++]
-            if (until(i)) return i
+            if (d[i] > until) return i
             val xx = i % w
             fun step(j: Int) {
-                if (label[j] == 0.toByte() && into(j)) {
+                if (label[j] == 0.toByte() && d[j] > above && abs(j % w - x) <= around && abs(j / w - y) <= around) {
                     label[j] = label[i]
                     put(j)
                 }
@@ -928,14 +929,14 @@ fun gapFill(px: IntArray, w: Int, h: Int, x: Int, y: Int, tolerance: Float, gap:
     }
     var reach = 3 * ((minOf(gap, MAX_FILL_GAP) + 1) / 2)
     begin(start)
-    var seed = spread({ d[it] > 0 && abs(it % w - x) <= reach && abs(it / w - y) <= reach }) { d[it] > reach }
+    var seed = spread(0, around = reach, until = reach)
     label.fill(0)
     if (seed < 0) {
         reach = minOf(reach, d[start] - 1)
         seed = start
     }
     begin(seed)
-    spread({ d[it] > reach })
+    spread(reach)
     // Every other place where the ball fits is outside.
     for (i in label.indices) if (label[i] == 0.toByte() && d[i] > reach) label[i] = 2
     head = 0
@@ -945,7 +946,7 @@ fun gapFill(px: IntArray, w: Int, h: Int, x: Int, y: Int, tolerance: Float, gap:
         fun open(j: Int) = label[j] == 0.toByte() && d[j] > 0
         if ((xx > 0 && open(i - 1)) || (xx < w - 1 && open(i + 1)) || (i >= w && open(i - w)) || (i < w * (h - 1) && open(i + w))) put(i)
     }
-    spread({ d[it] > 0 })
+    spread(0)
     label[start] = 1
     var minX = x
     var maxX = x

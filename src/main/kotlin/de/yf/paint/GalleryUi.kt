@@ -267,6 +267,7 @@ internal fun MainActivity.gallery() {
         }
     }
     dialog.setOnDismissListener {
+        galleryDialog = null
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null && backRegistered) {
             runCatching { dialog.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback) }
             backRegistered = false
@@ -577,6 +578,7 @@ internal fun MainActivity.gallery() {
             marginEnd = -gap / 2
         })
     }) })
+    galleryDialog = dialog
     dialog.show()
     // The cards come in one after another; from then on the grid animates changes.
     for (k in 0 until grid.childCount) grid.getChildAt(k).apply {

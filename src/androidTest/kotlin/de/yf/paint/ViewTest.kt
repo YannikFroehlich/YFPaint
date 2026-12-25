@@ -231,6 +231,14 @@ class ViewTest {
         ui { reset() }
     }
 
+    // How long a fill with gap closing takes on a picture of the usual size.
+    @Test
+    fun gapFillTime() {
+        val px = IntArray(1752 * 2800) { if (it % 1752 % 400 == 0 || it / 1752 % 700 == 0) Color.BLACK else 0 }
+        val times = (1..5).map { val t = System.nanoTime(); gapFill(px, 1752, 2800, 200, 300, 0.1f, 38); (System.nanoTime() - t) / 1_000_000 }
+        report("gap fill: $times ms")
+    }
+
     @Test
     fun undo() {
         val (a, pv) = open()

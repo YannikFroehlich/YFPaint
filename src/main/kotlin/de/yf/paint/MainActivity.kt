@@ -1,6 +1,7 @@
 package de.yf.paint
 
 import android.app.Activity
+import android.app.Dialog
 import android.content.ClipboardManager
 import android.content.Intent
 import android.animation.Animator
@@ -290,6 +291,7 @@ class MainActivity : Activity() {
     internal val autosaveQueue = Executors.newSingleThreadExecutor()
     internal var restored = false
     private var incoming: Intent? = null // pictures shared to YFPaint or a file opened with it, waiting for takeIncoming()
+    internal var galleryDialog: Dialog? = null
     internal val prefs by lazy { getSharedPreferences("tools", MODE_PRIVATE) }
     // snapshot() commits a floating selection, so while one floats the save waits instead of interrupting it.
     internal val autosaveSoon = object : Runnable {
@@ -505,6 +507,8 @@ class MainActivity : Activity() {
             return
         }
         incoming = null
+        // The result is on the canvas, which an open gallery would hide.
+        if (i.action != Intent.ACTION_MAIN) galleryDialog?.dismiss()
         when (i.action) {
             Intent.ACTION_SEND -> i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { importImages(listOf(it), "Geteilt") }
             Intent.ACTION_SEND_MULTIPLE -> importImages(i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty(), "Geteilt")
