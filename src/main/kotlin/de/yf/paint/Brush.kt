@@ -77,6 +77,9 @@ data class Brush(
     val paper: BrushShape? = null,
     val custom: Boolean = false,
 ) {
+    // Stamps in different colors: where symmetric copies cross, the order matters, so all copies go from point to point
+    // together, however many points come at a time.
+    val colorful get() = !smooth && smudge == 0f && (mix > 0f || colorJitter > 0f)
     val smooth get() = spacing == 0f && smudge == 0f
 
     private fun pressure(pt: PaintView.Point, cv: Curves) = if (usePressure) pt.p.coerceIn(0f, 1f).pow(cv.pressure) else 1f
@@ -515,14 +518,24 @@ class StrokeRenderer {
         }
         ink?.draw(canvas)
         val copies = s.sym?.matrices ?: listOf(null)
+        val together = s.outline && copies.size > 1 && b.colorful && !s.erase
         for (m in copies) {
             if (m != null) {
                 canvas.save()
                 canvas.concat(m)
             }
             if (s.fill) fillShape(canvas, s)
-            if (s.outline) drawMore(canvas, Cursor(s, ink?.cursor), complete = true)
+            if (s.outline && !together) drawMore(canvas, Cursor(s, ink?.cursor), complete = true)
             if (m != null) canvas.restore()
+        }
+        if (together) {
+            val cursors = copies.map { Cursor(s, ink?.cursor) }
+            for (k in cursors[0].next + 1..s.points.size) for ((i, c) in cursors.withIndex()) {
+                canvas.save()
+                canvas.concat(copies[i])
+                drawMore(canvas, c, complete = true, limit = k)
+                canvas.restore()
+            }
         }
         if (clone != null) {
             // Where the source has no pixels (off the layer) the shape goes; inside, the pixels take its place.

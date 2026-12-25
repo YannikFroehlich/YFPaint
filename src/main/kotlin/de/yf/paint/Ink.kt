@@ -78,11 +78,26 @@ class Ink(
     }
 
     private fun add(more: List<PaintView.Point>): Done {
+        stroke.points.addAll(more)
+        if (matrices.size > 1 && stroke.brush.colorful && !stroke.erase) {
+            for (k in drawn.next + 1..stroke.points.size) addTo(k)
+        } else {
+            addTo(stroke.points.size)
+        }
+        for (t in tiles.values) if (t.changed) {
+            // The old copy is dropped, not recycled: a frame still being drawn may use it.
+            t.gpu = t.bitmap.copy(Bitmap.Config.HARDWARE, false) ?: t.bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            t.changed = false
+        }
+        return Done(StrokeRenderer.Cursor(stroke, drawn), tiles.values.mapNotNull { t -> t.gpu?.let { t.rect to it } })
+    }
+
+    // Draws the stroke's first `limit` points, as far as they aren't yet, in all copies.
+    private fun addTo(limit: Int) {
         // A curve reaches back to the middle between the two points before it.
         val from = maxOf(0, drawn.next - 2)
-        stroke.points.addAll(more)
         val area = RectF()
-        for ((i, p) in stroke.points.subList(from, stroke.points.size).withIndex()) {
+        for ((i, p) in stroke.points.subList(from, limit).withIndex()) {
             if (i == 0) area.set(p.x, p.y, p.x, p.y) else area.union(p.x, p.y)
         }
         area.inset(-reach, -reach)
@@ -100,20 +115,14 @@ class Ink(
                     cull.inset(-1f, -1f)
                     t.canvas.save()
                     t.canvas.concat(m)
-                    renderer.drawMore(t.canvas, StrokeRenderer.Cursor(stroke, drawn), complete = false, cull = cull)
+                    renderer.drawMore(t.canvas, StrokeRenderer.Cursor(stroke, drawn), complete = false, limit = limit, cull = cull)
                     t.canvas.restore()
                     t.changed = true
                 }
             }
         }
         // Moves the cursor on without drawing: nothing lies in this rect.
-        renderer.drawMore(Canvas(), drawn, complete = false, cull = NOWHERE)
-        for (t in tiles.values) if (t.changed) {
-            // The old copy is dropped, not recycled: a frame still being drawn may use it.
-            t.gpu = t.bitmap.copy(Bitmap.Config.HARDWARE, false) ?: t.bitmap.copy(Bitmap.Config.ARGB_8888, false)
-            t.changed = false
-        }
-        return Done(StrokeRenderer.Cursor(stroke, drawn), tiles.values.mapNotNull { t -> t.gpu?.let { t.rect to it } })
+        renderer.drawMore(Canvas(), drawn, complete = false, limit = limit, cull = NOWHERE)
     }
 
     fun draw(canvas: Canvas) {

@@ -178,19 +178,24 @@ class ViewTest {
             step("1 0g 2g 3 active 1") { pv.groupLayers(listOf(l2, l0)) }
             step("1 0g- 2g- 3 active 1") { pv.toggleLayers(listOf(l0, l2)) }
             step("1 0g 2g 3 active 1") { pv.toggleLayers(listOf(l0, l2)) }
-            // One of a group and one below: goes above the group, never into it.
-            step("2g 3 1 active 1") { pv.placeLayers(listOf(l1), null, null); pv.undo(); pv.deleteLayers(listOf(l0)); pv.placeLayers(listOf(l1), l3, null) }
-            pv.undo()
+            step("1 2g 3 active 1") { pv.deleteLayers(listOf(l0)) }
             pv.undo()
             assertEquals("1 0g 2g 3 active 1", state())
+            // One of a group and one below: goes beside the group, never into it.
             pv.mergeLayers(listOf(l1, l0))
-            assertEquals("2g 1 3 active 1", state())
-            val m = pv.layers[1].bitmap
+            assertEquals("1 2g 3 active 1", state())
+            val m = pv.layers[0].bitmap
             assertEquals(listOf(Color.RED, Color.GREEN, 0, 0), listOf(5, 15, 25, 35).map { m.getPixel(it, 5) })
             pv.undo()
             assertEquals("1 0g 2g 3 active 1", state())
             pv.mergeLayers(listOf(l0, l2))
             assertEquals("1 0g 3 active 0", state())
+            pv.undo()
+            // The middle one of a group and the lowest layer: above the whole group.
+            pv.groupLayers(listOf(l0, l2, l3))
+            assertEquals("1 0g 2g 3g active 1", state())
+            pv.mergeLayers(listOf(l1, l2))
+            assertEquals("0g 3g 1 active 1", state())
             assertTrue(!pv.deleteLayers(pv.layers.toList()))
         }
         ui { a.finish() }
