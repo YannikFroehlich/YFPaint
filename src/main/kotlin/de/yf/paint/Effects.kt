@@ -62,6 +62,12 @@ data class LayerEffects(
         ),
     )
 
+    // The shadow turns along when the whole picture does.
+    fun turned(clockwise: Boolean): LayerEffects = copy(
+        shadow = if (clockwise) shadow.copy(offsetX = -shadow.offsetY, offsetY = shadow.offsetX)
+        else shadow.copy(offsetX = shadow.offsetY, offsetY = -shadow.offsetX),
+    )
+
     companion object {
         const val MAX_SHADOW_BLUR = 80f
         const val MAX_SHADOW_OFFSET = 100f

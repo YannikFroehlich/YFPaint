@@ -103,9 +103,8 @@ class WetLayer(context: Context) {
             val tail = s.emptyCopy()
             tail.points.addAll(pts.subList(start, pts.size))
             tail.points.addAll(prediction)
-            val tc = StrokeRenderer.Cursor(tail)
+            val tc = StrokeRenderer.Cursor(tail, c) // with its randomness, so the tail's stamps look like the real ones
             tc.next = c.next - start
-            tc.walked = c.walked
             renderer.drawMore(canvas, tc, complete = true)
             grow(predDoc, tail.points, reach)
         }

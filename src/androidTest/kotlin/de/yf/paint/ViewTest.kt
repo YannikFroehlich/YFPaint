@@ -6,6 +6,7 @@ import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -24,6 +25,7 @@ import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 // Undo in the real window, and times for undo and for long strokes off the wet path (instrumentation status "perf").
@@ -151,6 +153,54 @@ class ViewTest {
         ui { a.finish() }
     }
 
+    // Group, merge, hide and delete several layers at once: right list, right look, exact undo and redo.
+    @Test
+    fun severalLayers() {
+        val (a, pv) = open()
+        ui {
+            fun layer(name: String, c: Int, x: Int) = PaintView.Layer(name, Bitmap.createBitmap(40, 10, Bitmap.Config.ARGB_8888).also {
+                Canvas(it).drawRect(x.toFloat(), 0f, x + 10f, 10f, Paint().apply { color = c })
+            }, filled = true)
+            pv.load(PaintView.Project(40, 10, listOf(layer("0", Color.RED, 0), layer("1", Color.GREEN, 10), layer("2", Color.BLUE, 20), layer("3", Color.BLACK, 30)), 1, 4))
+            val (l0, l1, l2, l3) = pv.layers.toList()
+            fun state() = pv.layers.joinToString(" ") { it.name + (if (it.group != null) "g" else "") + (if (it.visible) "" else "-") } + " active " + pv.layers[pv.active].name
+            fun step(expected: String, act: () -> Unit) {
+                val before = state()
+                act()
+                assertEquals(expected, state())
+                pv.undo()
+                pv.finishReplay()
+                assertEquals(before, state())
+                pv.redo()
+                pv.finishReplay()
+                assertEquals(expected, state())
+            }
+            step("1 0g 2g 3 active 1") { pv.groupLayers(listOf(l2, l0)) }
+            step("1 0g- 2g- 3 active 1") { pv.toggleLayers(listOf(l0, l2)) }
+            step("1 0g 2g 3 active 1") { pv.toggleLayers(listOf(l0, l2)) }
+            step("1 2g 3 active 1") { pv.deleteLayers(listOf(l0)) }
+            pv.undo()
+            assertEquals("1 0g 2g 3 active 1", state())
+            // One of a group and one below: goes beside the group, never into it.
+            pv.mergeLayers(listOf(l1, l0))
+            assertEquals("1 2g 3 active 1", state())
+            val m = pv.layers[0].bitmap
+            assertEquals(listOf(Color.RED, Color.GREEN, 0, 0), listOf(5, 15, 25, 35).map { m.getPixel(it, 5) })
+            pv.undo()
+            assertEquals("1 0g 2g 3 active 1", state())
+            pv.mergeLayers(listOf(l0, l2))
+            assertEquals("1 0g 3 active 0", state())
+            pv.undo()
+            // The middle one of a group and the lowest layer: above the whole group.
+            pv.groupLayers(listOf(l0, l2, l3))
+            assertEquals("1 0g 2g 3g active 1", state())
+            pv.mergeLayers(listOf(l1, l2))
+            assertEquals("0g 3g 1 active 1", state())
+            assertTrue(!pv.deleteLayers(pv.layers.toList()))
+        }
+        ui { a.finish() }
+    }
+
     @Test
     fun longStrokes() {
         val (a, pv) = open()
@@ -166,8 +216,27 @@ class ViewTest {
         stroke(a, pv, "eraser") { reset(); pv.eraser = true }
         stroke(a, pv, "Tusche below a layer") { reset(); pv.addLayer(); pv.active = 0; pv.brush = brush("Tusche") }
         stroke(a, pv, "Airbrush mirrored") { reset(); pv.symType = SymType.MIRROR_VH; pv.brush = brush("Airbrush"); pv.size = 120f }
+        fun halfBlue() {
+            pv.changeSelection(Bitmap.createBitmap(pv.docW, pv.docH, Bitmap.Config.ALPHA_8).also { Canvas(it).drawRect(0f, 0f, pv.docW / 2f, pv.docH.toFloat(), Paint()) }, "")
+            pv.color = Color.BLUE
+            pv.fillSelection()
+            pv.deselect()
+        }
+        ui { reset(); halfBlue() }
+        SystemClock.sleep(500) // until its GPU copy is there
+        stroke(a, pv, "smudge") { pv.brush = brush("Verwischen"); pv.size = 80f }
+        stroke(a, pv, "liquify") { pv.tool = Tool.LIQUIFY; pv.size = 120f }
+        ui { pv.tool = Tool.BRUSH }
         stroke(a, pv, "kaleidoscope") { reset(); pv.symType = SymType.KALEIDO; pv.symN = 6 }
         ui { reset() }
+    }
+
+    // How long a fill with gap closing takes on a picture of the usual size.
+    @Test
+    fun gapFillTime() {
+        val px = IntArray(1752 * 2800) { if (it % 1752 % 400 == 0 || it / 1752 % 700 == 0) Color.BLACK else 0 }
+        val times = (1..5).map { val t = System.nanoTime(); gapFill(px, 1752, 2800, 200, 300, 0.1f, 38); (System.nanoTime() - t) / 1_000_000 }
+        report("gap fill: $times ms")
     }
 
     @Test
@@ -233,6 +302,10 @@ class ViewTest {
         look("chalk in a selection") { half(); pv.brush = brush("Kreide") }
         look("marker mirrored") { pv.symType = SymType.MIRROR_V; pv.brush = brush("Marker") }
         look("thin ends, kaleidoscope") { pv.symType = SymType.KALEIDO; pv.symN = 3; pv.size = 20f; pv.brush = brush("Manga-Feder") }
+        fun halfRed() { half(); pv.fillSelection(); pv.deselect() }
+        look("smudge mirrored") { halfRed(); pv.symType = SymType.MIRROR_H; pv.brush = brush("Farbe ziehen") }
+        look("liquify") { halfRed(); pv.tool = Tool.LIQUIFY }
+        look("color mixing") { pv.tool = Tool.BRUSH; halfRed(); pv.color = Color.YELLOW; pv.brush = brush("Mischpinsel") }
         look("eraser on a layer mask") { pv.addMask(false); pv.eraser = true }
         ui { pv.newPicture(1080, 1920, -1) }
     }
@@ -252,7 +325,7 @@ class ViewTest {
             pv.size = w / 20f
         }
         val states = ArrayList<List<Int>>()
-        fun state() = ui { pv.layers.map(::pixels) }
+        fun state() = ui { pv.finishReplay(); pv.layers.map(::pixels) }
         val start = ui { pv.historyPos }
         states += state()
         fun step(f: () -> Unit) {
@@ -273,9 +346,12 @@ class ViewTest {
                 step { short() }
                 ui { pv.eraser = false; pv.brush = Brushes.presets.first { it.smudge > 0f } }
                 step { short() }
-                ui { pv.tool = Tool.LIQUIFY }
+                ui { pv.symType = SymType.MIRROR_VH }
                 step { short() }
-                ui { pv.tool = Tool.BRUSH }
+                ui { pv.symType = null; pv.tool = Tool.LIQUIFY }
+                step { short() }
+                ui { pv.tool = Tool.BRUSH; pv.brush = Brushes.presets.first { it.name == "Mischpinsel" }.copy(colorJitter = 0.3f) }
+                step { short() }
             }
         }
         assertEquals("every step is in the history", start + states.size - 1, ui { pv.historyPos })
@@ -336,6 +412,77 @@ class ViewTest {
             pv.newPicture(1080, 1920, -1)
         }
         ui { a.finish() }
+    }
+
+    // Turning, extending and cropping are undo steps: size, pixels and the steps before and after them.
+    @Test
+    fun canvasSteps() {
+        val (a, pv) = open()
+        ui {
+            val b = Bitmap.createBitmap(40, 60, Bitmap.Config.ARGB_8888).apply { setPixel(3, 5, Color.RED) }
+            pv.load(PaintView.Project(40, 60, listOf(PaintView.Layer("", b, filled = true)), 0, 1))
+            fun red(): String {
+                val l = pv.layers[0].bitmap
+                assertEquals("${pv.docW} x ${pv.docH}", "${l.width} x ${l.height}")
+                val at = (0 until l.width * l.height).filter { l.getPixel(it % l.width, it / l.width) == Color.RED }
+                return "${pv.docW}x${pv.docH} " + at.joinToString { "${it % l.width},${it / l.width}" }
+            }
+            val steps = ArrayList<String>()
+            fun step(want: String, f: () -> Unit) {
+                f()
+                assertEquals(want, red())
+                steps += want
+            }
+            step("40x60 3,5") {}
+            step("60x40 54,3") { pv.turnCanvas(clockwise = true) }
+            step("80x50 64,8") { pv.extendCanvas(80, 50, 0.5f, 0.5f) }
+            step("50x80 8,15") { pv.turnCanvas(clockwise = false) }
+            step("80x80 38,15") { pv.extendCanvas(80, 80, 1f, 0f) }
+            for (s in steps.dropLast(1).reversed()) {
+                pv.undo()
+                assertEquals(s, red())
+            }
+            for (s in steps.drop(1)) {
+                pv.redo()
+                assertEquals(s, red())
+            }
+            // Painted before and after a step, then back to the start in one jump.
+            pv.goTo(0)
+            assertEquals(steps[0], red())
+            pv.selectAll()
+            pv.color = Color.BLUE
+            pv.fillSelection()
+            pv.turnCanvas(clockwise = true)
+            pv.clear()
+            assertEquals(0, pv.layers[0].bitmap.getPixel(9, 9))
+            pv.goTo(0)
+            assertEquals(steps[0], red())
+            pv.goTo(pv.historySize)
+            pv.undo()
+            assertEquals(Color.BLUE, pv.layers[0].bitmap.getPixel(9, 9))
+            assertEquals("60 x 40", "${pv.docW} x ${pv.docH}")
+            pv.newPicture(1080, 1920, -1)
+        }
+        ui { a.finish() }
+    }
+
+    @Test
+    fun freeTransformHandles() {
+        fun Placement.at(i: Int) = handles(10f).let { "${it[2 * i].roundToInt()},${it[2 * i + 1].roundToInt()}" }
+        val p = Placement(TransformKind.FREE, Rect(0, 0, 100, 50))
+        assertEquals("50,-10", p.at(Placement.ROTATE))
+        p.moveHandle(2, 200f, 100f) // a corner keeps the proportions, the opposite one stays
+        assertEquals("0,0 200,100", p.at(0) + " " + p.at(2))
+        p.moveHandle(7, 100f, 0f) // the left side stretches
+        assertEquals("100,0 200,100", p.at(0) + " " + p.at(2))
+        p.moveHandle(Placement.ROTATE, 500f, 51f) // up points right now, stuck to the angle
+        assertEquals("200,0 100,100", p.at(0) + " " + p.at(2))
+        assertEquals("210,50", p.at(Placement.ROTATE))
+        p.moveHandle(4, 260f, 50f) // the (former) top side, now on the right
+        assertEquals("260,0 100,100", p.at(0) + " " + p.at(2))
+        p.moveHandle(4, 0f, 50f) // never through the opposite side
+        assertEquals("104,0 100,100", p.at(0) + " " + p.at(2))
+        assertTrue(p.contains(102f, 50f) && !p.contains(110f, 50f))
     }
 
     @Test

@@ -22,6 +22,34 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="image/*" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <!-- A .yfpaint or .psd tapped in a file manager. Nobody registers a type for .yfpaint, so it comes as
+                 octet-stream (then the first bytes decide whether it is one) or is known by its name only. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="image/vnd.adobe.photoshop" />
+                <data android:mimeType="image/x-photoshop" />
+                <data android:mimeType="application/photoshop" />
+                <data android:mimeType="application/x-photoshop" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.yfpaint" />
+                <data android:pathPattern=".*\\..*\\.yfpaint" />
+                <data android:pathPattern=".*\\.psd" />
+                <data android:pathPattern=".*\\..*\\.psd" />
+            </intent-filter>
         </activity>
         <!-- "Teilen": the PNG in cache/share/, readable only by the app the user shares it with -->
         <provider

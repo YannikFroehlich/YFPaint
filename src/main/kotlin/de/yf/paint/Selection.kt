@@ -13,6 +13,8 @@ import android.graphics.Rect
 import android.graphics.Shader
 import java.nio.ByteBuffer
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 enum class SelTool(val label: String) {
@@ -214,11 +216,38 @@ class Placement(val kind: TransformKind, val r: Rect) {
     var changed = false
     private val m = Matrix()
 
-    // Points the pen can drag; FREE has none (move with the pen, scale and rotate with two fingers).
-    val handles: FloatArray get() = when (kind) {
-        TransformKind.FREE -> FloatArray(0)
+    // Points the pen can drag, x and y in turn. FREE: corners 0..3 (from the top left, clockwise), side middles 4..7
+    // (from the top) and the knob that turns it (ROTATE), rotDist beyond the top side.
+    fun handles(rotDist: Float): FloatArray = when (kind) {
+        TransformKind.FREE -> freePoints().also {
+            matrix.mapPoints(it)
+            val dx = it[8] - it[12]
+            val dy = it[9] - it[13]
+            val len = hypot(dx, dy).coerceAtLeast(1e-3f)
+            it[16] = it[8] + dx / len * rotDist
+            it[17] = it[9] + dy / len * rotDist
+        }
         TransformKind.DISTORT -> poly
         TransformKind.WARP -> mesh
+    }
+
+    // The handles before the matrix; the knob's place is still empty.
+    private fun freePoints(): FloatArray {
+        val cx = r.exactCenterX()
+        val cy = r.exactCenterY()
+        return floatArrayOf(
+            r.left.f, r.top.f, r.right.f, r.top.f, r.right.f, r.bottom.f, r.left.f, r.bottom.f,
+            cx, r.top.f, r.right.f, cy, cx, r.bottom.f, r.left.f, cy, 0f, 0f,
+        )
+    }
+
+    // Whether document point (x, y) lies on the pixels' rect (FREE only).
+    fun contains(x: Float, y: Float): Boolean {
+        val inv = Matrix()
+        val p = floatArrayOf(x, y)
+        if (kind != TransformKind.FREE || !matrix.invert(inv)) return false
+        inv.mapPoints(p)
+        return p[0] in r.left.f..r.right.f && p[1] in r.top.f..r.bottom.f
     }
 
     fun copy() = Placement(kind, Rect(r)).also {
@@ -282,11 +311,39 @@ class Placement(val kind: TransformKind, val r: Rect) {
         changed = true
     }
 
-    fun moveHandle(i: Int, dx: Float, dy: Float) {
-        val h = handles
-        h[i * 2] += dx
-        h[i * 2 + 1] += dy
+    // Drags handle i to document point (x, y). FREE: a corner keeps the proportions, a side stretches; what lies
+    // opposite stays where it is.
+    fun moveHandle(i: Int, x: Float, y: Float) {
         changed = true
+        if (kind != TransformKind.FREE) {
+            val h = handles(0f)
+            h[i * 2] = x
+            h[i * 2 + 1] = y
+            return
+        }
+        val p = freePoints()
+        if (i == ROTATE) {
+            val c = floatArrayOf(r.exactCenterX(), r.exactCenterY(), p[8], p[9]).also { matrix.mapPoints(it) }
+            val now = Math.toDegrees(atan2(c[3] - c[1], c[2] - c[0]).toDouble()).toFloat()
+            var to = Math.toDegrees(atan2(y - c[1], x - c[0]).toDouble()).toFloat()
+            // Sticks to multiples of 45° when close.
+            val near = (to / 45).roundToInt() * 45f
+            if (abs(to - near) < ROTATE_STICK_DEG) to = near
+            matrix.postRotate(to - now, c[0], c[1])
+            return
+        }
+        val inv = Matrix()
+        if (!matrix.invert(inv)) return
+        val q = floatArrayOf(x, y).also { inv.mapPoints(it) }
+        val o = if (i < 4) (i + 2) % 4 else (i - 2) % 4 + 4 // the one opposite
+        val ax = p[o * 2]
+        val ay = p[o * 2 + 1]
+        val vx = p[i * 2] - ax
+        val vy = p[i * 2 + 1] - ay
+        // How far along the line from the opposite handle; never through it, and never too small to grab again.
+        val v = floatArrayOf(vx, vy).also { matrix.mapVectors(it) }
+        val s = (((q[0] - ax) * vx + (q[1] - ay) * vy) / (vx * vx + vy * vy)).coerceAtLeast(MIN_SIDE / hypot(v[0], v[1]).coerceAtLeast(1e-3f))
+        matrix.preScale(if (i < 4 || vx != 0f) s else 1f, if (i < 4 || vy != 0f) s else 1f, ax, ay)
     }
 
     // Mirror around the middle of where the pixels are now.
@@ -304,4 +361,11 @@ class Placement(val kind: TransformKind, val r: Rect) {
     }
 
     private val Int.f get() = toFloat()
+
+    companion object {
+        const val ROTATE = 8
+        private const val ROTATE_STICK_DEG = 2.5f
+        // Smallest side (px in the document) a handle can make.
+        private const val MIN_SIDE = 4f
+    }
 }
