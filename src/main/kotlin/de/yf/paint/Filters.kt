@@ -303,6 +303,8 @@ enum class LiquifyMode(val label: String) { PUSH("Schieben"), BLOAT("Aufblähen"
 class LiquifyWalker(
     private val bmp: Bitmap, private val mode: LiquifyMode, private val radius: Float, private val strength: Float,
     private val mask: Bitmap?,
+    // Told which pixels (left, top, right, bottom) each dab changed.
+    private val onChanged: ((Int, Int, Int, Int) -> Unit)? = null,
 ) {
     private var lastX = Float.NaN
     private var lastY = Float.NaN
@@ -371,6 +373,7 @@ class LiquifyWalker(
             out[j * rw + i] = sample(src, rw, rh, sx - x0 - 0.5f, sy - y0 - 0.5f, out[j * rw + i])
         }
         bmp.setPixels(out, 0, rw, x0, y0, rw, rh)
+        onChanged?.invoke(x0, y0, x1, y1)
     }
 
     // Bilinear sample, weighted by alpha so transparent neighbors don't darken the color. Outside the region: keep.

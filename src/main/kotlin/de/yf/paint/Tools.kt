@@ -817,22 +817,148 @@ class Flood(private val px: IntArray, private val w: Int, private val h: Int, x:
             }
             stacks[v] = null
         }
-        val left = maxOf((0..tol).minOf { minX[it] } - 1, 0)
-        val top = maxOf((0..tol).minOf { minY[it] } - 1, 0)
-        val bw = minOf((0..tol).maxOf { maxX[it] } + 1, w - 1) - left + 1
-        val bh = minOf((0..tol).maxOf { maxY[it] } + 1, h - 1) - top + 1
-        val out = IntArray(bw * bh)
-        fun on(i: Int) = level[i].toInt() in 1..tol + 1
-        for (j in 0 until bh) for (i in 0 until bw) {
-            val gx = left + i
-            val gy = top + j
-            val g = gy * w + gx
-            if (on(g) || (gx > 0 && on(g - 1)) || (gx < w - 1 && on(g + 1)) || (gy > 0 && on(g - w)) || (gy < h - 1 && on(g + w))) {
-                out[j * bw + i] = 0xFF000000.toInt()
-            }
+        return grown(w, h, (0..tol).minOf { minX[it] }, (0..tol).minOf { minY[it] }, (0..tol).maxOf { maxX[it] }, (0..tol).maxOf { maxY[it] }) {
+            level[it].toInt() in 1..tol + 1
         }
-        return Area(left, top, bw, bh, out)
     }
+}
+
+// The pixels that are `on` (all within these bounds) grown by 1 px, cropped.
+private inline fun grown(w: Int, h: Int, minX: Int, minY: Int, maxX: Int, maxY: Int, on: (Int) -> Boolean): Flood.Area {
+    val left = maxOf(minX - 1, 0)
+    val top = maxOf(minY - 1, 0)
+    val bw = minOf(maxX + 1, w - 1) - left + 1
+    val bh = minOf(maxY + 1, h - 1) - top + 1
+    val out = IntArray(bw * bh)
+    for (j in 0 until bh) for (i in 0 until bw) {
+        val gx = left + i
+        val gy = top + j
+        val g = gy * w + gx
+        if (on(g) || (gx > 0 && on(g - 1)) || (gx < w - 1 && on(g + 1)) || (gy > 0 && on(g - w)) || (gy < h - 1 && on(g + w))) {
+            out[j * bw + i] = 0xFF000000.toInt()
+        }
+    }
+    return Flood.Area(left, top, bw, bh, out)
+}
+
+// Largest gap gapFill can close, in px.
+const val MAX_FILL_GAP = 40
+
+// Flood fill that doesn't run out through holes in the lines up to `gap` px wide. Like a ball rolling through the
+// area: it reaches what it can without coming closer to a line than half the gap. Everything else (corners, the holes
+// themselves) goes to the area it is nearest to, so in a hole the fill meets the outside in the middle. A start closer to
+// a line than that begins at the nearest place where the ball fits; where there is none, smaller gaps are closed.
+// Like floodFill otherwise: tolerance as there, grown by 1 px, touches only its arguments.
+fun gapFill(px: IntArray, w: Int, h: Int, x: Int, y: Int, tolerance: Float, gap: Int): Flood.Area {
+    val start = y * w + x
+    val target = px[start]
+    val tol = (tolerance * 255).roundToInt()
+    fun near(c: Int) = abs((c ushr 24) - (target ushr 24)) <= tol &&
+        abs((c shr 16 and 255) - (target shr 16 and 255)) <= tol &&
+        abs((c shr 8 and 255) - (target shr 8 and 255)) <= tol &&
+        abs((c and 255) - (target and 255)) <= tol
+    // Distance to the nearest pixel that isn't near, 3 per step and 4 per diagonal one, up to FAR. The picture's edge
+    // is no line.
+    val far = 127
+    val d = ByteArray(w * h) { if (near(px[it])) far.toByte() else 0 }
+    for (yy in 0 until h) for (xx in 0 until w) {
+        val i = yy * w + xx
+        var v = d[i].toInt()
+        if (v == 0) continue
+        if (xx > 0) v = minOf(v, d[i - 1] + 3)
+        if (yy > 0) {
+            v = minOf(v, d[i - w] + 3)
+            if (xx > 0) v = minOf(v, d[i - w - 1] + 4)
+            if (xx < w - 1) v = minOf(v, d[i - w + 1] + 4)
+        }
+        d[i] = v.toByte()
+    }
+    for (yy in h - 1 downTo 0) for (xx in w - 1 downTo 0) {
+        val i = yy * w + xx
+        var v = d[i].toInt()
+        if (v == 0) continue
+        if (xx < w - 1) v = minOf(v, d[i + 1] + 3)
+        if (yy < h - 1) {
+            v = minOf(v, d[i + w] + 3)
+            if (xx < w - 1) v = minOf(v, d[i + w + 1] + 4)
+            if (xx > 0) v = minOf(v, d[i + w - 1] + 4)
+        }
+        d[i] = v.toByte()
+    }
+    // First in, first out, so areas grow evenly. from: labels as they were set before.
+    val label = ByteArray(w * h)
+    var queue = IntArray(4096)
+    var head = 0
+    var tail = 0
+    fun put(i: Int) {
+        if (tail == queue.size) {
+            // Room at the front again, or a bigger one.
+            val next = if (head > queue.size / 2) queue else IntArray(queue.size * 2)
+            System.arraycopy(queue, head, next, 0, tail - head)
+            queue = next
+            tail -= head
+            head = 0
+        }
+        queue[tail++] = i
+    }
+    // Spreads the labels of the pixels in the queue over unlabeled neighbors with a distance over `above`, at most
+    // `around` px away from the start; stops at the first with a distance over `until`.
+    fun spread(above: Int, around: Int = Int.MAX_VALUE, until: Int = Int.MAX_VALUE): Int {
+        while (head < tail) {
+            val i = queue[head++]
+            if (d[i] > until) return i
+            val xx = i % w
+            fun step(j: Int) {
+                if (label[j] == 0.toByte() && d[j] > above && abs(j % w - x) <= around && abs(j / w - y) <= around) {
+                    label[j] = label[i]
+                    put(j)
+                }
+            }
+            if (xx > 0) step(i - 1)
+            if (xx < w - 1) step(i + 1)
+            if (i >= w) step(i - w)
+            if (i < w * (h - 1)) step(i + w)
+        }
+        return -1
+    }
+    fun begin(i: Int) {
+        head = 0
+        tail = 0
+        label[i] = 1
+        put(i)
+    }
+    var reach = 3 * ((minOf(gap, MAX_FILL_GAP) + 1) / 2)
+    begin(start)
+    var seed = spread(0, around = reach, until = reach)
+    label.fill(0)
+    if (seed < 0) {
+        reach = minOf(reach, d[start] - 1)
+        seed = start
+    }
+    begin(seed)
+    spread(reach)
+    // Every other place where the ball fits is outside.
+    for (i in label.indices) if (label[i] == 0.toByte() && d[i] > reach) label[i] = 2
+    head = 0
+    tail = 0
+    for (i in label.indices) if (label[i] != 0.toByte()) {
+        val xx = i % w
+        fun open(j: Int) = label[j] == 0.toByte() && d[j] > 0
+        if ((xx > 0 && open(i - 1)) || (xx < w - 1 && open(i + 1)) || (i >= w && open(i - w)) || (i < w * (h - 1) && open(i + w))) put(i)
+    }
+    spread(0)
+    label[start] = 1
+    var minX = x
+    var maxX = x
+    var minY = y
+    var maxY = y
+    for (i in label.indices) if (label[i] == 1.toByte()) {
+        minX = minOf(minX, i % w)
+        maxX = maxOf(maxX, i % w)
+        minY = minOf(minY, i / w)
+        maxY = maxOf(maxY, i / w)
+    }
+    return grown(w, h, minX, minY, maxX, maxY) { label[it] == 1.toByte() }
 }
 
 enum class TextAlign(val label: String) {

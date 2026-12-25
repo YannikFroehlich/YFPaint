@@ -12,8 +12,6 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-private const val MAX_SIDE = 8192
-
 // .yfpaint file = zip with project.json plus one PNG per layer (layer0.png = bottom).
 // A layer that carries its PNG (Layer.png, from snapshot(forSave = true)) is written as it is; every other one is
 // encoded and handed to encoded.

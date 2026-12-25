@@ -73,6 +73,13 @@ class InkTest {
         check(b, 24f, erase = false, sym = Symmetry(SymType.KALEIDO, 5, w / 2f, h / 2f), lock = true)
     }
 
+    // Stamps in many colors, also where symmetric copies cross.
+    @Test
+    fun colorfulBrushes() = Brushes.presets.filter { it.colorful }.forEach { b ->
+        check(b, 24f, erase = false, sym = null)
+        check(b, 24f, erase = false, sym = Symmetry(SymType.KALEIDO, 5, w / 2f, h / 2f), lock = true)
+    }
+
     @Test
     fun thinEnds() = check(Brushes.presets[0].copy(taperIn = 0.5f, taperOut = 0.7f, smoothing = 0.8f), 12f, erase = false, sym = null)
 
